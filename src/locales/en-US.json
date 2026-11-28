@@ -253,6 +253,23 @@
     "addSmartSplit": "Add Smart Split",
     "savedToast": "Preset saved",
     "validationError": "Workflow validation error",
+    "validation": {
+      "emptyPresetName": "Preset name cannot be empty",
+      "emptyNodes": "Workflow must contain at least one node",
+      "emptyNodeId": "Pipeline node ID cannot be empty",
+      "duplicateNodeId": "Duplicate pipeline node ID: {id}",
+      "extractOrder": "Extract Audio must appear once before ASR and LLM steps",
+      "asrOrder": "Speech Recognition must appear once before Smart Split and LLM steps",
+      "singleSmartSplit": "Workflow can contain at most one Smart Split node",
+      "smartSplitBeforeLlm": "Smart Split must be placed before all LLM transform nodes",
+      "smartSplitRequiresConfig": "Smart Split node requires LLM configuration",
+      "smartSplitRequiresAsr": "Smart Split requires an upstream ASR node",
+      "llmRequiresConfig": "LLM node '{id}' requires configuration",
+      "invalidTemperature": "{label}: temperature must be between 0.0 and 2.0",
+      "invalidBatchSize": "{label}: batch size must be at least 1",
+      "invalidConcurrency": "{label}: concurrency must be at least 1",
+      "invalidMaxLineChars": "{label}: max line chars must be at least 1"
+    },
     "emptyCustomNodes": "No custom LLM nodes yet",
     "nodeName": "Node Name",
     "nodeKind": "Node Kind",
@@ -353,7 +370,11 @@
     "saveMirrors": "Save Mirrors & Proxy",
     "mirrorsSaved": "Mirrors and proxy saved",
     "hardwareEncoders": "Hardware H.264 Encoders",
-    "noEncoders": "None detected"
+    "noEncoders": "None detected",
+    "refreshStatus": "Refresh",
+    "expectedSha256": "Expected SHA-256 (64 hex chars)",
+    "sha256Placeholder": "Optional in mock mode; required for real verified downloads",
+    "sha256InvalidError": "Please enter a valid 64-character SHA-256 checksum before downloading"
   },
   "settings": {
     "title": "Settings",

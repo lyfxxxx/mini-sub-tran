@@ -273,12 +273,18 @@ async function submitBatchExport(): Promise<void> {
           <template v-if="batchStats.totalsByCurrency.length > 0">
             <span v-for="(amt, idx) in batchStats.totalsByCurrency" :key="amt.currency">
               <span v-if="idx > 0"> + </span>
-              {{
-                t('cost.estimatedRange', {
-                  min: formatCurrency(amt.estimated_min, amt.currency),
-                  max: formatCurrency(amt.estimated_max, amt.currency),
-                })
-              }}
+              <template v-if="amt.estimated_max > 0">
+                {{
+                  t('cost.estimatedRange', {
+                    min: formatCurrency(amt.estimated_min, amt.currency),
+                    max: formatCurrency(amt.estimated_max, amt.currency),
+                  })
+                }}
+              </template>
+              <template v-else-if="amt.actual_spent > 0">
+                {{ formatCurrency(amt.actual_spent, amt.currency) }}
+              </template>
+              <template v-else>—</template>
             </span>
           </template>
           <template v-else>{{ t('cost.localFree') }}</template>

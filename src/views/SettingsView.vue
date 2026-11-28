@@ -3,7 +3,7 @@ import { reactive, ref, watch } from 'vue';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import { Check, FolderOpen, HardDrive, Save, Trash2 } from 'lucide-vue-next';
 import { isMockRuntime } from '@/api/client';
-import type { ExportFormat, ThemeMode } from '@/bindings';
+import type { AppSettings, ExportFormat, ThemeMode } from '@/bindings';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import { SUPPORTED_UI_LOCALES, useI18n } from '@/composables/useI18n';
 import { ACCENT_PRESETS, normalizeHexColor, useTheme } from '@/composables/useTheme';
@@ -23,7 +23,7 @@ const draft = reactive({
   ui_language: configStore.settings.ui_language,
   default_target_language: configStore.settings.default_target_language,
   theme_mode: configStore.settings.theme_mode as ThemeMode,
-  accent_color: configStore.settings.accent_color,
+  accent_color: normalizeHexColor(configStore.settings.accent_color),
   default_export_dir: configStore.settings.default_export_dir ?? '',
   default_export_format: configStore.settings.default_export_format as ExportFormat,
   cloud_concurrency: configStore.settings.cloud_concurrency,
@@ -34,63 +34,91 @@ const draft = reactive({
   minimize_to_tray_on_close: configStore.settings.minimize_to_tray_on_close,
 });
 
-const customHexInput = ref(configStore.settings.accent_color);
+const customHexInput = ref(normalizeHexColor(configStore.settings.accent_color));
 const saving = ref(false);
+const clearingCache = ref(false);
 const savedToast = ref(false);
-let saveSeq = 0;
+let activeSavePromise: Promise<void> | null = null;
+let pendingFlush = false;
+let pendingToast = false;
+let suppressWatchSync = false;
+
+function hydrateDraftFromSettings(s: AppSettings): void {
+  const normalizedAccent = normalizeHexColor(s.accent_color);
+  draft.ui_language = s.ui_language;
+  draft.default_target_language = s.default_target_language;
+  draft.theme_mode = s.theme_mode;
+  draft.accent_color = normalizedAccent;
+  customHexInput.value = normalizedAccent;
+  draft.default_export_dir = s.default_export_dir ?? '';
+  draft.default_export_format = s.default_export_format;
+  draft.cloud_concurrency = s.cloud_concurrency;
+  draft.usd_to_cny_rate = s.usd_to_cny_rate !== null ? String(s.usd_to_cny_rate) : '';
+  draft.minimize_to_tray_on_close = s.minimize_to_tray_on_close;
+}
 
 watch(
   () => configStore.settings,
   (s) => {
-    draft.ui_language = s.ui_language;
-    draft.default_target_language = s.default_target_language;
-    draft.theme_mode = s.theme_mode;
-    if (normalizeHexColor(s.accent_color) !== normalizeHexColor(draft.accent_color)) {
-      draft.accent_color = s.accent_color;
-      customHexInput.value = s.accent_color;
+    if (suppressWatchSync || saving.value || pendingFlush) {
+      return;
     }
-    draft.default_export_dir = s.default_export_dir ?? '';
-    draft.default_export_format = s.default_export_format;
-    draft.cloud_concurrency = s.cloud_concurrency;
-    draft.usd_to_cny_rate = s.usd_to_cny_rate !== null ? String(s.usd_to_cny_rate) : '';
-    draft.minimize_to_tray_on_close = s.minimize_to_tray_on_close;
+    hydrateDraftFromSettings(s);
   },
   { deep: true, immediate: true },
 );
 
 async function persistSettings(showToast = false): Promise<void> {
-  const seq = ++saveSeq;
-  saving.value = true;
-  appStore.clearError();
-  try {
-    const parsedRate = draft.usd_to_cny_rate.trim()
-      ? Number.parseFloat(draft.usd_to_cny_rate)
-      : null;
-    await configStore.saveSettings({
-      ...cloneData(configStore.settings),
-      ui_language: draft.ui_language,
-      default_target_language: draft.default_target_language.trim() || 'zh-CN',
-      theme_mode: draft.theme_mode,
-      accent_color: normalizeHexColor(draft.accent_color),
-      default_export_dir: draft.default_export_dir.trim() || null,
-      default_export_format: draft.default_export_format,
-      cloud_concurrency: Math.max(1, draft.cloud_concurrency || 1),
-      usd_to_cny_rate:
-        parsedRate !== null && Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : null,
-      minimize_to_tray_on_close: draft.minimize_to_tray_on_close,
-    });
-    if (showToast && seq === saveSeq) {
-      savedToast.value = true;
-    }
-  } catch (err) {
-    if (seq === saveSeq) {
-      appStore.setError(err);
-    }
-  } finally {
-    if (seq === saveSeq) {
-      saving.value = false;
-    }
+  if (showToast) {
+    pendingToast = true;
   }
+  if (activeSavePromise) {
+    pendingFlush = true;
+    return activeSavePromise;
+  }
+
+  const run = async (): Promise<void> => {
+    saving.value = true;
+    suppressWatchSync = true;
+    appStore.clearError();
+    try {
+      do {
+        pendingFlush = false;
+        const wantToast = pendingToast;
+        pendingToast = false;
+        const parsedRate = draft.usd_to_cny_rate.trim()
+          ? Number.parseFloat(draft.usd_to_cny_rate)
+          : null;
+        await configStore.saveSettings({
+          ...cloneData(configStore.settings),
+          ui_language: draft.ui_language,
+          default_target_language: draft.default_target_language.trim() || 'zh-CN',
+          theme_mode: draft.theme_mode,
+          accent_color: normalizeHexColor(draft.accent_color),
+          default_export_dir: draft.default_export_dir.trim() || null,
+          default_export_format: draft.default_export_format,
+          cloud_concurrency: Math.max(1, draft.cloud_concurrency || 1),
+          usd_to_cny_rate:
+            parsedRate !== null && Number.isFinite(parsedRate) && parsedRate > 0
+              ? parsedRate
+              : null,
+          minimize_to_tray_on_close: draft.minimize_to_tray_on_close,
+        });
+        if (wantToast && !pendingFlush) {
+          savedToast.value = true;
+        }
+      } while (pendingFlush);
+    } catch (err) {
+      appStore.setError(err);
+    } finally {
+      saving.value = false;
+      suppressWatchSync = false;
+      activeSavePromise = null;
+    }
+  };
+
+  activeSavePromise = run();
+  return activeSavePromise;
 }
 
 function onUiLanguageChange(event: Event): void {
@@ -140,11 +168,17 @@ async function chooseExportDir(): Promise<void> {
 }
 
 async function clearAllCache(): Promise<void> {
+  if (clearingCache.value) {
+    return;
+  }
+  clearingCache.value = true;
   appStore.clearError();
   try {
     await configStore.clearCache(null);
   } catch (err) {
     appStore.setError(err);
+  } finally {
+    clearingCache.value = false;
   }
 }
 </script>
@@ -378,7 +412,8 @@ async function clearAllCache(): Promise<void> {
       <button
         type="button"
         data-testid="clear-cache-btn"
-        class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] border border-hairline text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+        :disabled="clearingCache"
+        class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] border border-hairline text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
         @click="clearAllCache"
       >
         <Trash2 class="w-3.5 h-3.5" />

@@ -36,6 +36,9 @@ watch(
     } else if (trimmed.length > 0) {
       selectValue.value = CUSTOM_SENTINEL;
       customValue.value = next;
+    } else {
+      selectValue.value = CUSTOM_SENTINEL;
+      customValue.value = '';
     }
   },
 );
@@ -46,10 +49,7 @@ function onSelectChange(event: Event): void {
   const next = (event.target as HTMLSelectElement).value;
   selectValue.value = next;
   if (next === CUSTOM_SENTINEL) {
-    const trimmed = customValue.value.trim();
-    if (trimmed) {
-      emit('update:modelValue', trimmed);
-    }
+    emit('update:modelValue', customValue.value.trim());
     return;
   }
   customValue.value = '';
@@ -59,11 +59,12 @@ function onSelectChange(event: Event): void {
 function onCustomInput(event: Event): void {
   const next = (event.target as HTMLInputElement).value;
   customValue.value = next;
-  if (next.trim().length > 0) {
+  const trimmed = next.trim();
+  if (trimmed.length > 0) {
     selectValue.value = CUSTOM_SENTINEL;
-    emit('update:modelValue', next.trim());
-  } else if (isPresetLanguage(props.modelValue)) {
-    selectValue.value = props.modelValue;
+    emit('update:modelValue', trimmed);
+  } else if (selectValue.value === CUSTOM_SENTINEL) {
+    emit('update:modelValue', '');
   }
 }
 </script>

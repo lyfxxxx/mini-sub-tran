@@ -65,6 +65,7 @@ const llmTestMsg = ref<string | null>(null);
 const llmTestError = ref<string | null>(null);
 const llmSaving = ref(false);
 const llmSaveNotice = ref<string | null>(null);
+let llmTestSeq = 0;
 
 function toModelForm(m: LlmModelConfig): LlmModelForm {
   return {
@@ -84,6 +85,8 @@ function toModelForm(m: LlmModelConfig): LlmModelForm {
 }
 
 function loadLlmDraft(provider: LlmProviderDto): void {
+  llmTestSeq++;
+  llmTesting.value = false;
   selectedLlmId.value = provider.id;
   llmDraft.id = provider.id;
   llmDraft.name = provider.name;
@@ -100,6 +103,8 @@ function loadLlmDraft(provider: LlmProviderDto): void {
 }
 
 function startNewLlmProvider(): void {
+  llmTestSeq++;
+  llmTesting.value = false;
   const id = `llm-${Date.now()}`;
   selectedLlmId.value = id;
   llmDraft.id = id;
@@ -159,6 +164,7 @@ watch(
 );
 
 async function testLlmConnection(): Promise<void> {
+  const seq = ++llmTestSeq;
   llmTesting.value = true;
   llmTestMsg.value = null;
   llmTestError.value = null;
@@ -173,14 +179,22 @@ async function testLlmConnection(): Promise<void> {
       api_key: llmDraft.api_key.trim() ? llmDraft.api_key.trim() : null,
       supports_thinking: matchedModel?.supports_thinking ?? false,
     });
+    if (seq !== llmTestSeq) {
+      return;
+    }
     llmTestMsg.value = `${t('models.testSuccess')} (${res.message})`;
   } catch (err) {
+    if (seq !== llmTestSeq) {
+      return;
+    }
     llmTestError.value =
       err instanceof CoreClientError
         ? translateCoreError(err.payload)
         : translateCoreError({ error_code: 'other', params: { detail: String(err) } });
   } finally {
-    llmTesting.value = false;
+    if (seq === llmTestSeq) {
+      llmTesting.value = false;
+    }
   }
 }
 
@@ -218,10 +232,11 @@ async function saveLlmProvider(): Promise<void> {
         };
       });
 
+    const savedId = llmDraft.id.trim();
     await configStore.saveProvider({
       provider: {
         kind: 'llm',
-        id: llmDraft.id.trim(),
+        id: savedId,
         name: llmDraft.name.trim(),
         base_url: llmDraft.base_url.trim(),
         models,
@@ -230,7 +245,13 @@ async function saveLlmProvider(): Promise<void> {
       },
       api_key: llmDraft.api_key.trim() ? llmDraft.api_key.trim() : null,
     });
-    llmDraft.isNew = false;
+    const persisted = configStore.llmProviders.find((p) => p.id === savedId);
+    if (persisted) {
+      loadLlmDraft(persisted);
+    } else {
+      llmDraft.isNew = false;
+      llmDraft.api_key = '';
+    }
     llmSaveNotice.value = t('models.providerSaved');
   } catch (err) {
     appStore.setError(err);
@@ -273,8 +294,11 @@ const lastAsrTestFailed = ref(false);
 const asrTestError = ref<string | null>(null);
 const asrTestSuccess = ref<string | null>(null);
 const asrSaveNotice = ref<string | null>(null);
+let asrTestSeq = 0;
 
 function loadAsrDraft(provider: AsrProviderDto): void {
+  asrTestSeq++;
+  testingAsr.value = false;
   selectedAsrId.value = provider.id;
   asrDraft.id = provider.id;
   asrDraft.name = provider.name;
@@ -295,6 +319,8 @@ function loadAsrDraft(provider: AsrProviderDto): void {
 }
 
 function startNewAsrProvider(): void {
+  asrTestSeq++;
+  testingAsr.value = false;
   const id = `asr-${Date.now()}`;
   selectedAsrId.value = id;
   asrDraft.id = id;
@@ -331,6 +357,8 @@ watch(
 watch(
   [() => asrDraft.base_url, () => asrDraft.model],
   () => {
+    asrTestSeq++;
+    testingAsr.value = false;
     if (lastAsrTestFailed.value) {
       lastAsrTestFailed.value = false;
       asrTestError.value = null;
@@ -340,6 +368,7 @@ watch(
 );
 
 async function testAsrConnection(): Promise<void> {
+  const seq = ++asrTestSeq;
   testingAsr.value = true;
   asrTestError.value = null;
   asrTestSuccess.value = null;
@@ -353,16 +382,24 @@ async function testAsrConnection(): Promise<void> {
       api_key: asrDraft.api_key.trim() ? asrDraft.api_key.trim() : null,
       supports_thinking: null,
     });
+    if (seq !== asrTestSeq) {
+      return;
+    }
     lastAsrTestFailed.value = false;
     asrTestSuccess.value = `${t('models.testSuccess')} (${res.timestamp_granularity ?? 'segment'})`;
   } catch (err) {
+    if (seq !== asrTestSeq) {
+      return;
+    }
     lastAsrTestFailed.value = true;
     asrTestError.value =
       err instanceof CoreClientError
         ? translateCoreError(err.payload)
         : translateCoreError({ error_code: 'other', params: { detail: String(err) } });
   } finally {
-    testingAsr.value = false;
+    if (seq === asrTestSeq) {
+      testingAsr.value = false;
+    }
   }
 }
 
@@ -387,10 +424,11 @@ async function saveAsrProvider(): Promise<void> {
     const parsedPrice = asrDraft.price_per_minute.trim()
       ? Number.parseFloat(asrDraft.price_per_minute)
       : null;
+    const savedId = asrDraft.id.trim();
     await configStore.saveProvider({
       provider: {
         kind: 'asr',
-        id: asrDraft.id.trim(),
+        id: savedId,
         name: asrDraft.name.trim(),
         base_url: asrDraft.base_url.trim(),
         model: asrDraft.model.trim(),
@@ -401,7 +439,13 @@ async function saveAsrProvider(): Promise<void> {
       },
       api_key: asrDraft.api_key.trim() ? asrDraft.api_key.trim() : null,
     });
-    asrDraft.isNew = false;
+    const persisted = configStore.asrProviders.find((p) => p.id === savedId);
+    if (persisted) {
+      loadAsrDraft(persisted);
+    } else {
+      asrDraft.isNew = false;
+      asrDraft.api_key = '';
+    }
     asrSaveNotice.value = t('models.providerSaved');
   } catch (err) {
     appStore.setError(err);
@@ -433,8 +477,25 @@ const proxyUrl = ref<string>(configStore.settings.proxy_url ?? '');
 const localSavedNotice = ref<string | null>(null);
 const mirrorsSavedNotice = ref<string | null>(null);
 
+const WHISPER_MODEL_FILES: Record<string, string> = {
+  tiny: 'ggml-tiny-q5_1.bin',
+  base: 'ggml-base-q5_1.bin',
+  small: 'ggml-small-q5_1.bin',
+  medium: 'ggml-medium-q5_0.bin',
+  'large-v3-turbo': 'ggml-large-v3-turbo-q8_0.bin',
+};
+
+function whisperModelFileName(modelName: string): string {
+  return WHISPER_MODEL_FILES[modelName] ?? `ggml-${modelName}.bin`;
+}
+
+const SHA256_RE = /^[0-9a-fA-F]{64}$/;
+
 const localAssetKind = ref<string>('ffmpeg');
 const localAssetPath = ref<string>('');
+const expectedSha256 = ref<string>('');
+const sha256Error = ref<string | null>(null);
+const downloading = ref(false);
 const assetNotice = ref<string | null>(null);
 const activeDownloadId = ref<string | null>(null);
 
@@ -501,6 +562,21 @@ async function triggerDownloadAsset(
   url: string,
   fileName: string,
 ): Promise<void> {
+  if (downloading.value) {
+    return;
+  }
+  const trimmedSha = expectedSha256.value.trim().toLowerCase();
+  if (trimmedSha.length > 0 && !SHA256_RE.test(trimmedSha)) {
+    sha256Error.value = t('models.sha256InvalidError');
+    return;
+  }
+  if (!trimmedSha && !isMockRuntime()) {
+    sha256Error.value = t('models.sha256InvalidError');
+    return;
+  }
+
+  sha256Error.value = null;
+  downloading.value = true;
   activeDownloadId.value = assetId;
   assetNotice.value = null;
   appStore.clearError();
@@ -509,7 +585,7 @@ async function triggerDownloadAsset(
       asset_id: assetId,
       kind,
       url,
-      sha256: '0'.repeat(64),
+      sha256: trimmedSha || '0'.repeat(64),
       file_name: fileName,
       github_mirror_prefix: githubMirrorPrefix.value.trim() || null,
       hf_mirror_base: hfMirrorBase.value.trim() || null,
@@ -519,6 +595,8 @@ async function triggerDownloadAsset(
     assetNotice.value = t('models.downloadComplete', { path: dest });
   } catch (err) {
     appStore.setError(err);
+  } finally {
+    downloading.value = false;
   }
 }
 
@@ -658,7 +736,7 @@ async function importManualAsset(): Promise<void> {
             <span class="text-sm font-semibold truncate">{{ p.name }}</span>
             <span
               v-if="configStore.settings.default_llm_provider_id === p.id"
-              class="text-[10px] px-2 py-0.5 rounded-full bg-black/15"
+              class="text-[10px] px-2 py-0.5 rounded-full bg-surface text-ink border border-hairline"
             >
               {{ t('models.activeDefaultBadge') }}
             </span>
@@ -840,14 +918,16 @@ async function importManualAsset(): Promise<void> {
 
         <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
           <button
+            v-if="!llmDraft.isNew"
             type="button"
+            data-testid="set-default-llm-btn"
             class="px-3 py-2 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-surface-muted"
             @click="setGlobalDefaultLlm"
           >
             {{ t('models.useAsDefault') }}
           </button>
 
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2 ml-auto">
             <button
               type="button"
               data-testid="test-llm-btn"
@@ -906,7 +986,7 @@ async function importManualAsset(): Promise<void> {
             <span class="text-sm font-semibold truncate">{{ p.name }}</span>
             <span
               v-if="configStore.settings.active_cloud_asr_id === p.id"
-              class="text-[10px] px-2 py-0.5 rounded-full bg-black/15"
+              class="text-[10px] px-2 py-0.5 rounded-full bg-surface text-ink border border-hairline"
             >
               {{ t('models.activeCloudAsr') }}
             </span>
@@ -1078,7 +1158,8 @@ async function importManualAsset(): Promise<void> {
             data-testid="local-whisper-model-select"
             class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm text-ink"
           >
-            <option value="base">base (q5_0)</option>
+            <option value="tiny">tiny (q5_1)</option>
+            <option value="base">base (q5_1)</option>
             <option value="small">small (q5_1)</option>
             <option value="medium">medium (q5_0)</option>
             <option value="large-v3-turbo">large-v3-turbo (q8_0)</option>
@@ -1142,7 +1223,7 @@ async function importManualAsset(): Promise<void> {
             @click="configStore.refreshEngineStatus()"
           >
             <RefreshCw class="w-3.5 h-3.5" />
-            <span>Refresh</span>
+            <span>{{ t('models.refreshStatus') }}</span>
           </button>
         </div>
 
@@ -1234,57 +1315,81 @@ async function importManualAsset(): Promise<void> {
           </span>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-hairline">
-          <button
-            type="button"
-            data-testid="download-ffmpeg-btn"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong"
-            @click="
-              triggerDownloadAsset(
-                'ffmpeg',
-                'ffmpeg',
-                'https://github.com/mini-sub-tran/assets/releases/latest/download/ffmpeg',
-                'ffmpeg',
-              )
-            "
-          >
-            <Download class="w-3.5 h-3.5" />
-            <span>{{ t('models.downloadFfmpeg') }}</span>
-          </button>
+        <div class="space-y-3 pt-2 border-t border-hairline">
+          <label class="block space-y-1">
+            <span class="text-xs font-medium text-ink-secondary">{{ t('models.expectedSha256') }}</span>
+            <input
+              v-model="expectedSha256"
+              data-testid="asset-sha256-input"
+              type="text"
+              :placeholder="t('models.sha256Placeholder')"
+              class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-xs font-mono text-ink"
+            />
+          </label>
 
-          <button
-            type="button"
-            data-testid="download-whisper-cli-btn"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong"
-            @click="
-              triggerDownloadAsset(
-                'whisper-cli',
-                'whisper_cli',
-                'https://github.com/mini-sub-tran/assets/releases/latest/download/whisper-cli',
-                'whisper-cli',
-              )
-            "
+          <div
+            v-if="sha256Error"
+            data-testid="sha256-validation-error"
+            class="px-3 py-2 rounded-[10px] bg-rose-500/15 text-xs text-rose-700 dark:text-rose-300"
           >
-            <Download class="w-3.5 h-3.5" />
-            <span>{{ t('models.downloadWhisperCli') }}</span>
-          </button>
+            {{ sha256Error }}
+          </div>
 
-          <button
-            type="button"
-            data-testid="download-whisper-model-btn"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong"
-            @click="
-              triggerDownloadAsset(
-                localModelName,
-                'whisper_model',
-                `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${localModelName}-q5_0.bin`,
-                `ggml-${localModelName}-q5_0.bin`,
-              )
-            "
-          >
-            <Download class="w-3.5 h-3.5" />
-            <span>{{ t('models.downloadWhisperModel') }} ({{ localModelName }})</span>
-          </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="download-ffmpeg-btn"
+              :disabled="downloading"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-50"
+              @click="
+                triggerDownloadAsset(
+                  'ffmpeg',
+                  'ffmpeg',
+                  'https://github.com/mini-sub-tran/assets/releases/latest/download/ffmpeg',
+                  'ffmpeg',
+                )
+              "
+            >
+              <Download class="w-3.5 h-3.5" />
+              <span>{{ t('models.downloadFfmpeg') }}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="download-whisper-cli-btn"
+              :disabled="downloading"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-50"
+              @click="
+                triggerDownloadAsset(
+                  'whisper-cli',
+                  'whisper_cli',
+                  'https://github.com/mini-sub-tran/assets/releases/latest/download/whisper-cli',
+                  'whisper-cli',
+                )
+              "
+            >
+              <Download class="w-3.5 h-3.5" />
+              <span>{{ t('models.downloadWhisperCli') }}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="download-whisper-model-btn"
+              :disabled="downloading"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-50"
+              @click="
+                triggerDownloadAsset(
+                  localModelName,
+                  'whisper_model',
+                  `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${whisperModelFileName(localModelName)}`,
+                  whisperModelFileName(localModelName),
+                )
+              "
+            >
+              <Download class="w-3.5 h-3.5" />
+              <span>{{ t('models.downloadWhisperModel') }} ({{ localModelName }})</span>
+            </button>
+          </div>
         </div>
 
         <div v-if="activeDownloadProgress" class="space-y-1 pt-1">
@@ -1306,8 +1411,8 @@ async function importManualAsset(): Promise<void> {
           <div class="h-2 rounded-full bg-surface-muted overflow-hidden">
             <div
               class="h-full transition-all"
-              style="background-color: var(--accent)"
               :style="{
+                backgroundColor: 'var(--accent)',
                 width: `${
                   activeDownloadProgress.total_bytes > 0
                     ? Math.min(

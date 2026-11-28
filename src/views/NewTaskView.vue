@@ -31,7 +31,8 @@ const configStore = useConfigStore();
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const dragOver = ref(false);
-const probing = ref(false);
+const probingCount = ref(0);
+const probing = computed(() => probingCount.value > 0);
 const submitting = ref(false);
 
 const selectedFiles = ref<SelectedMediaItem[]>([]);
@@ -46,6 +47,7 @@ const editableNodes = ref<PipelineNode[]>([]);
 const costSummary = ref<TaskCostSummary | null>(null);
 
 let estimateSeq = 0;
+let filesEpoch = 0;
 
 const selectedPreset = computed(
   () =>
@@ -105,14 +107,19 @@ async function addMediaPaths(rawPaths: string[]): Promise<void> {
     return;
   }
 
-  probing.value = true;
+  const epoch = filesEpoch;
+  probingCount.value++;
   try {
     const probes = await apiClient.probeFiles(uniqueNew);
+    if (epoch !== filesEpoch) {
+      return;
+    }
+    const currentExisting = new Set(selectedFiles.value.map((f) => f.path));
     for (const probe of probes) {
-      if (existing.has(probe.path)) {
+      if (currentExisting.has(probe.path)) {
         continue;
       }
-      existing.add(probe.path);
+      currentExisting.add(probe.path);
       selectedFiles.value.push({
         path: probe.path,
         title: fileBasename(probe.path),
@@ -121,9 +128,11 @@ async function addMediaPaths(rawPaths: string[]): Promise<void> {
       });
     }
   } catch (err) {
-    appStore.setError(err);
+    if (epoch === filesEpoch) {
+      appStore.setError(err);
+    }
   } finally {
-    probing.value = false;
+    probingCount.value = Math.max(0, probingCount.value - 1);
   }
 }
 
@@ -190,16 +199,18 @@ function removeFile(index: number): void {
 }
 
 function clearFiles(): void {
+  filesEpoch++;
+  estimateSeq++;
   selectedFiles.value = [];
   costSummary.value = null;
 }
 
 async function refreshCostEstimate(): Promise<void> {
+  const seq = ++estimateSeq;
   if (selectedFiles.value.length === 0 || editableNodes.value.length === 0) {
     costSummary.value = null;
     return;
   }
-  const seq = ++estimateSeq;
   const totalDurationMs = selectedFiles.value.reduce(
     (sum, item) => sum + item.probe.duration_ms,
     0,

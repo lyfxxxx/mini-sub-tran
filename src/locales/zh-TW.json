@@ -253,6 +253,23 @@
     "addSmartSplit": "新增智慧斷句",
     "savedToast": "範本已儲存",
     "validationError": "工作流驗證失敗",
+    "validation": {
+      "emptyPresetName": "範本名稱不可為空",
+      "emptyNodes": "工作流至少需包含一個節點",
+      "emptyNodeId": "節點 ID 不可為空",
+      "duplicateNodeId": "存在重複的節點 ID：{id}",
+      "extractOrder": "音訊提取節點必須僅出現一次且位於語音辨識與 LLM 節點之前",
+      "asrOrder": "語音辨識節點必須僅出現一次且位於智慧斷句與 LLM 節點之前",
+      "singleSmartSplit": "工作流中最多只能包含一個智慧斷句節點",
+      "smartSplitBeforeLlm": "智慧斷句節點必須位於所有 LLM 節點之前",
+      "smartSplitRequiresConfig": "智慧斷句節點缺少 LLM 設定",
+      "smartSplitRequiresAsr": "智慧斷句節點需要前置語音辨識節點",
+      "llmRequiresConfig": "LLM 節點「{id}」缺少設定",
+      "invalidTemperature": "{label}：溫度 (Temperature) 必須介於 0.0 與 2.0 之間",
+      "invalidBatchSize": "{label}：批次大小必須大於等於 1",
+      "invalidConcurrency": "{label}：並行數必須大於等於 1",
+      "invalidMaxLineChars": "{label}：單行最大字元數必須大於等於 1"
+    },
     "emptyCustomNodes": "暫無自訂 LLM 節點",
     "nodeName": "節點名稱",
     "nodeKind": "節點類型",
@@ -353,7 +370,11 @@
     "saveMirrors": "儲存鏡像與代理",
     "mirrorsSaved": "鏡像與代理設定已儲存",
     "hardwareEncoders": "可用 H.264 硬體編碼器",
-    "noEncoders": "暫無可用硬體編碼器"
+    "noEncoders": "暫無可用硬體編碼器",
+    "refreshStatus": "重新整理",
+    "expectedSha256": "預期 SHA-256 校驗值（64 位十六進位）",
+    "sha256Placeholder": "模擬模式可留空；真實下載需填寫 64 位 SHA-256",
+    "sha256InvalidError": "開始真實下載前請輸入有效的 64 位十六進位 SHA-256 校驗值"
   },
   "settings": {
     "title": "應用設定",

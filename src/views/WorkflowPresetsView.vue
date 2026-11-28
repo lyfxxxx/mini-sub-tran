@@ -33,6 +33,7 @@ const selectedPresetId = ref<string>('preset-default');
 const draft = ref<WorkflowPreset | null>(null);
 const expandedNodeId = ref<string | null>(null);
 const saving = ref(false);
+const deleting = ref(false);
 const savedToast = ref(false);
 
 const allModels = computed(() =>
@@ -70,14 +71,15 @@ watch(
   { immediate: true },
 );
 
-const validationError = computed(() => {
+const validationError = computed<string | null>(() => {
   if (!draft.value) {
     return null;
   }
   if (!draft.value.name.trim()) {
-    return 'Preset name cannot be empty';
+    return t('presets.validation.emptyPresetName');
   }
-  return validateWorkflowNodes(draft.value.nodes);
+  const issue = validateWorkflowNodes(draft.value.nodes);
+  return issue ? t(issue.key, issue.params) : null;
 });
 
 const hasSmartSplit = computed(() =>
@@ -214,9 +216,10 @@ async function saveCurrentPreset(): Promise<void> {
 }
 
 async function deleteCurrentPreset(): Promise<void> {
-  if (!draft.value || draft.value.is_builtin) {
+  if (!draft.value || draft.value.is_builtin || deleting.value) {
     return;
   }
+  deleting.value = true;
   appStore.clearError();
   try {
     const id = draft.value.id;
@@ -232,6 +235,8 @@ async function deleteCurrentPreset(): Promise<void> {
     }
   } catch (err) {
     appStore.setError(err);
+  } finally {
+    deleting.value = false;
   }
 }
 </script>
@@ -283,7 +288,7 @@ async function deleteCurrentPreset(): Promise<void> {
               class="text-[11px] px-2 py-0.5 rounded-full shrink-0"
               :class="
                 draft?.id === preset.id
-                  ? 'bg-black/15'
+                  ? 'bg-surface text-ink'
                   : preset.is_builtin
                     ? 'bg-accent-soft text-ink'
                     : 'bg-surface-muted text-ink-secondary'
@@ -332,7 +337,7 @@ async function deleteCurrentPreset(): Promise<void> {
               <button
                 type="button"
                 data-testid="delete-preset-btn"
-                :disabled="draft.is_builtin"
+                :disabled="draft.is_builtin || deleting"
                 :title="draft.is_builtin ? t('presets.cannotDeleteBuiltin') : t('presets.delete')"
                 class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-40 disabled:cursor-not-allowed"
                 @click="deleteCurrentPreset"

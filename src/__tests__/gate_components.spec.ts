@@ -1,13 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
-import { apiClient, resetApiClient, setApiClient } from '@/api/client';
+import { apiClient, CoreClientError, resetApiClient, setApiClient } from '@/api/client';
 import { createMockApiClient } from '@/mocks/tauriMock';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { cloneData } from '@/utils/workflow';
 import SidebarNav from '@/components/SidebarNav.vue';
+import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import NewTaskView from '@/views/NewTaskView.vue';
 import BatchView from '@/views/BatchView.vue';
 import ModelsEnginesView from '@/views/ModelsEnginesView.vue';
@@ -286,5 +287,165 @@ describe('Phase 3 Task 3 UI component gates', () => {
 
     wrapper.unmount();
     expect(appStore.listenersReady).toBe(false);
+  });
+
+  it('regression 1: NewTaskView clearFiles ignores in-flight estimateTaskCost resolution', async () => {
+    const base = createMockApiClient();
+    let resolvePendingCost!: (summary: Awaited<ReturnType<typeof base.estimateTaskCost>>) => void;
+    const pendingCost = new Promise<Awaited<ReturnType<typeof base.estimateTaskCost>>>((res) => {
+      resolvePendingCost = res;
+    });
+    const realEstimate = await base.estimateTaskCost(185_000, {
+      preset_id: 'preset-default',
+      preset_name: '默认精翻',
+      nodes: (await base.listWorkflowPresets())[1].nodes,
+    });
+
+    setApiClient({
+      ...base,
+      estimateTaskCost: () => pendingCost,
+    });
+
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(NewTaskView);
+    await flushPromises();
+
+    const fileInput = wrapper.get('[data-testid="media-file-input"]');
+    const sampleFile = new File(['bytes'], 'race_clip.mp4', { type: 'video/mp4' });
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [sampleFile],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
+    await flushPromises();
+
+    // Clear files while estimateTaskCost is still in flight
+    await wrapper.get('[data-testid="clear-files-btn"]').trigger('click');
+    await flushPromises();
+
+    // Resolving the stale estimate must NOT re-populate cost summary
+    resolvePendingCost(realEstimate);
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="cost-total-range"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="new-task-cost-summary"]').text()).toContain(
+      useI18n().t('cost.noData'),
+    );
+  });
+
+  it('regression 2: TargetLanguageSelector emits empty string on blank custom selection or clear', async () => {
+    const wrapper = mount(TargetLanguageSelector, {
+      props: {
+        modelValue: 'zh-CN',
+        selectTestId: 'target-select',
+        customInputTestId: 'target-custom',
+      },
+    });
+
+    await wrapper.get('[data-testid="target-select"]').setValue('__custom__');
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['']);
+
+    await wrapper.setProps({ modelValue: '' });
+    await wrapper.get('[data-testid="target-custom"]').setValue('Portuguese');
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['Portuguese']);
+
+    await wrapper.setProps({ modelValue: 'Portuguese' });
+    await wrapper.get('[data-testid="target-custom"]').setValue('');
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['']);
+  });
+
+  it('regression 3: SettingsView concurrent theme/accent/language updates preserve final draft without watcher clobbering', async () => {
+    const base = createMockApiClient();
+    const saveReleases: Array<() => void> = [];
+    setApiClient({
+      ...base,
+      saveSettings: async (next) => {
+        await new Promise<void>((res) => saveReleases.push(res));
+        return base.saveSettings(next);
+      },
+    });
+
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(SettingsView);
+    await flushPromises();
+
+    // Fire 3 rapid consecutive updates while first saveSettings is still pending
+    await wrapper.get('[data-testid="settings-ui-language"]').setValue('en-US');
+    await wrapper.get('[data-testid="theme-mode-dark"]').trigger('click');
+    await wrapper.get('[data-testid="accent-custom-hex"]').setValue('#FACC15');
+
+    // Release first pending save, then release coalesced flush save
+    await flushPromises();
+    saveReleases.shift()?.();
+    await flushPromises();
+    saveReleases.shift()?.();
+    await flushPromises();
+
+    expect(configStore.settings.ui_language).toBe('en-US');
+    expect(configStore.settings.theme_mode).toBe('dark');
+    expect(configStore.settings.accent_color).toBe('#FACC15');
+    expect((wrapper.get('[data-testid="accent-custom-hex"]').element as HTMLInputElement).value).toBe(
+      '#FACC15',
+    );
+    expect(document.documentElement.style.getPropertyValue('--accent')).toBe('#FACC15');
+    expect(document.documentElement.style.getPropertyValue('--accent-fg')).toBe('#111827');
+  });
+
+  it('regression 4: ModelsEnginesView ignores stale test failure after switching provider and hides default button on unsaved draft', async () => {
+    const base = createMockApiClient();
+    let rejectStaleTest!: (err: unknown) => void;
+    let callIdx = 0;
+    setApiClient({
+      ...base,
+      testProviderConnection: async (req) => {
+        callIdx++;
+        if (req.kind === 'asr' && callIdx === 1) {
+          return new Promise((_, rej) => {
+            rejectStaleTest = rej;
+          });
+        }
+        return base.testProviderConnection(req);
+      },
+    });
+
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(ModelsEnginesView);
+    await flushPromises();
+
+    // New unsaved LLM provider must NOT display Set Global Default button
+    expect(wrapper.find('[data-testid="set-default-llm-btn"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="add-llm-provider-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="set-default-llm-btn"]').exists()).toBe(false);
+
+    // Switch to Cloud ASR, trigger slow failing test, then switch to a new provider before it rejects
+    await wrapper.get('[data-testid="models-tab-cloud-asr"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="test-asr-btn"]').trigger('click');
+    await wrapper.get('[data-testid="add-asr-provider-btn"]').trigger('click');
+    await flushPromises();
+
+    rejectStaleTest(
+      new CoreClientError({
+        error_code: 'unsupported_asr_no_timestamps',
+        params: {},
+      }),
+    );
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="asr-test-error"]').exists()).toBe(false);
+    expect((wrapper.get('[data-testid="save-asr-btn"]').element as HTMLButtonElement).disabled).toBe(
+      true, // new blank name disables save due to empty name, not stale test failure
+    );
+    await wrapper.get('[data-testid="asr-provider-name"]').setValue('Valid New ASR');
+    expect((wrapper.get('[data-testid="save-asr-btn"]').element as HTMLButtonElement).disabled).toBe(
+      false,
+    );
   });
 });

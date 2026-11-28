@@ -115,12 +115,17 @@ export function canMoveWorkflowNode(
   return true;
 }
 
+export interface WorkflowValidationIssue {
+  key: string;
+  params?: Record<string, string | number>;
+}
+
 /**
  * Validates linear workflow node invariants matching `mini-sub-core` rules.
  */
-export function validateWorkflowNodes(nodes: PipelineNode[]): string | null {
+export function validateWorkflowNodes(nodes: PipelineNode[]): WorkflowValidationIssue | null {
   if (!nodes.length) {
-    return 'Workflow must contain at least one node';
+    return { key: 'presets.validation.emptyNodes' };
   }
   const seenIds = new Set<string>();
   let seenAsr = false;
@@ -132,34 +137,34 @@ export function validateWorkflowNodes(nodes: PipelineNode[]): string | null {
 
   for (const node of nodes) {
     if (!node.id.trim()) {
-      return 'Pipeline node ID cannot be empty';
+      return { key: 'presets.validation.emptyNodeId' };
     }
     if (seenIds.has(node.id)) {
-      return `Duplicate pipeline node ID: ${node.id}`;
+      return { key: 'presets.validation.duplicateNodeId', params: { id: node.id } };
     }
     seenIds.add(node.id);
 
     if (node.kind === 'extract_audio') {
       extractCount++;
       if (extractCount > 1 || seenAsr || seenSmartSplit || seenLlmTransform) {
-        return 'extract_audio must appear once before asr and LLM steps';
+        return { key: 'presets.validation.extractOrder' };
       }
     } else if (node.kind === 'asr') {
       asrCount++;
       seenAsr = true;
       if (asrCount > 1 || seenSmartSplit || seenLlmTransform) {
-        return 'asr must appear once before smart_split and llm_transform steps';
+        return { key: 'presets.validation.asrOrder' };
       }
     } else if (node.kind === 'smart_split') {
       smartSplitCount++;
       if (smartSplitCount > 1) {
-        return 'Workflow can contain at most one smart_split node';
+        return { key: 'presets.validation.singleSmartSplit' };
       }
       if (seenLlmTransform) {
-        return 'smart_split must be placed before all llm_transform nodes';
+        return { key: 'presets.validation.smartSplitBeforeLlm' };
       }
       if (!node.llm_config) {
-        return 'smart_split node requires llm_config';
+        return { key: 'presets.validation.smartSplitRequiresConfig' };
       }
       const cfgErr = validateLlmConfigBounds(node.name || node.id, node.llm_config);
       if (cfgErr) {
@@ -168,7 +173,7 @@ export function validateWorkflowNodes(nodes: PipelineNode[]): string | null {
       seenSmartSplit = true;
     } else if (node.kind === 'llm_transform') {
       if (!node.llm_config) {
-        return `llm_transform node '${node.id}' requires llm_config`;
+        return { key: 'presets.validation.llmRequiresConfig', params: { id: node.id } };
       }
       const cfgErr = validateLlmConfigBounds(node.name || node.id, node.llm_config);
       if (cfgErr) {
@@ -179,23 +184,26 @@ export function validateWorkflowNodes(nodes: PipelineNode[]): string | null {
   }
 
   if (seenSmartSplit && !seenAsr) {
-    return 'smart_split requires an upstream asr node';
+    return { key: 'presets.validation.smartSplitRequiresAsr' };
   }
   return null;
 }
 
-function validateLlmConfigBounds(label: string, cfg: LlmNodeConfig): string | null {
+function validateLlmConfigBounds(
+  label: string,
+  cfg: LlmNodeConfig,
+): WorkflowValidationIssue | null {
   if (!Number.isFinite(cfg.temperature) || cfg.temperature < 0 || cfg.temperature > 2) {
-    return `${label}: temperature must be between 0.0 and 2.0`;
+    return { key: 'presets.validation.invalidTemperature', params: { label } };
   }
   if (!Number.isFinite(cfg.batch_size) || cfg.batch_size < 1) {
-    return `${label}: batch size must be >= 1`;
+    return { key: 'presets.validation.invalidBatchSize', params: { label } };
   }
   if (!Number.isFinite(cfg.concurrency) || cfg.concurrency < 1) {
-    return `${label}: concurrency must be >= 1`;
+    return { key: 'presets.validation.invalidConcurrency', params: { label } };
   }
   if (cfg.max_line_chars !== null && cfg.max_line_chars < 1) {
-    return `${label}: max line chars must be >= 1 when set`;
+    return { key: 'presets.validation.invalidMaxLineChars', params: { label } };
   }
   return null;
 }

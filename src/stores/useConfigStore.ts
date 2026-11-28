@@ -16,6 +16,7 @@ import type {
 } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
 import { useTheme } from '@/composables/useTheme';
+import { cloneData } from '@/utils/workflow';
 
 function defaultSettingsFallback(): AppSettings {
   return {
@@ -62,6 +63,9 @@ export const useConfigStore = defineStore('config', () => {
   const { applyTheme } = useTheme();
   const { setUiLanguage } = useI18n();
 
+  let settingsSaveChain: Promise<void> = Promise.resolve();
+  let settingsSaveSeq = 0;
+
   function syncThemeAndLocale(target: AppSettings): void {
     applyTheme(target.theme_mode, target.accent_color);
     setUiLanguage(target.ui_language);
@@ -75,9 +79,19 @@ export const useConfigStore = defineStore('config', () => {
   }
 
   async function saveSettings(next: AppSettings): Promise<void> {
-    await apiClient.saveSettings(next);
-    settings.value = { ...next };
-    syncThemeAndLocale(settings.value);
+    const seq = ++settingsSaveSeq;
+    const payload = cloneData(next);
+    const op = settingsSaveChain
+      .catch(() => undefined)
+      .then(async () => {
+        await apiClient.saveSettings(payload);
+        if (seq === settingsSaveSeq) {
+          settings.value = cloneData(payload);
+          syncThemeAndLocale(settings.value);
+        }
+      });
+    settingsSaveChain = op;
+    return op;
   }
 
   async function loadWorkflowPresets(): Promise<WorkflowPreset[]> {

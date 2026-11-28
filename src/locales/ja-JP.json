@@ -253,6 +253,23 @@
     "addSmartSplit": "スマート分割を追加",
     "savedToast": "テンプレートを保存しました",
     "validationError": "ワークフロー検証エラー",
+    "validation": {
+      "emptyPresetName": "テンプレート名を入力してください",
+      "emptyNodes": "ワークフローには少なくとも1つのステップが必要です",
+      "emptyNodeId": "ステップ ID を空にすることはできません",
+      "duplicateNodeId": "重複したステップ ID があります: {id}",
+      "extractOrder": "音声抽出は ASR および LLM ステップの前に1回だけ配置してください",
+      "asrOrder": "音声認識はスマート分割および LLM ステップの前に1回だけ配置してください",
+      "singleSmartSplit": "スマート分割ステップは最大1つまで配置できます",
+      "smartSplitBeforeLlm": "スマート分割はすべての LLM ステップの前に配置してください",
+      "smartSplitRequiresConfig": "スマート分割ステップに LLM 設定が必要です",
+      "smartSplitRequiresAsr": "スマート分割には上流の音声認識ステップが必要です",
+      "llmRequiresConfig": "LLM ステップ '{id}' に設定が必要です",
+      "invalidTemperature": "{label}: Temperature は 0.0 ～ 2.0 の範囲で指定してください",
+      "invalidBatchSize": "{label}: バッチサイズは 1 以上にしてください",
+      "invalidConcurrency": "{label}: 並列数は 1 以上にしてください",
+      "invalidMaxLineChars": "{label}: 1行最大文字数は 1 以上にしてください"
+    },
     "emptyCustomNodes": "カスタム LLM ステップはありません",
     "nodeName": "ステップ名",
     "nodeKind": "ステップ種別",
@@ -353,7 +370,11 @@
     "saveMirrors": "ミラー・プロキシを保存",
     "mirrorsSaved": "ミラー・プロキシを保存しました",
     "hardwareEncoders": "利用可能な H.264 ハードウェアエンコーダ",
-    "noEncoders": "検出されませんでした"
+    "noEncoders": "検出されませんでした",
+    "refreshStatus": "更新",
+    "expectedSha256": "SHA-256 チェックサム（64桁の16進数）",
+    "sha256Placeholder": "モック実行時は省略可；実ダウンロード時は 64桁の SHA-256 が必須です",
+    "sha256InvalidError": "実ダウンロードを開始する前に有効な 64桁の SHA-256 チェックサムを入力してください"
   },
   "settings": {
     "title": "設定",
