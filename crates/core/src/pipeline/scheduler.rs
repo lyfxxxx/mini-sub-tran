@@ -9,9 +9,8 @@ use crate::models::{
 };
 use crate::storage::{atomic_write_bytes, AppDatabase, SecretStore, TaskCacheStore};
 use crate::subtitle::{serialize_ass, serialize_srt};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -171,6 +170,62 @@ impl JobScheduler {
             tokens.insert(task_id.clone(), cancel.clone());
         }
 
+        Ok(self.spawn_reserved_task(task_id, rerun_from, allow_overwrite_proofread, cancel))
+    }
+
+    /// Submits multiple tasks to execute concurrently under resource isolation constraints.
+    pub fn submit_batch<I, S>(&self, task_ids: I) -> CoreResult<Vec<JoinHandle<CoreResult<()>>>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let ids: Vec<String> = task_ids
+            .into_iter()
+            .map(|s| s.as_ref().to_string())
+            .collect();
+        let mut seen = HashSet::with_capacity(ids.len());
+        for id in &ids {
+            if !seen.insert(id.as_str()) {
+                return Err(CoreError::InvalidWorkflow(format!(
+                    "duplicate task id '{id}' in batch"
+                )));
+            }
+            self.runner.check_run_preflight(id, None, false)?;
+        }
+
+        let mut reserved = Vec::with_capacity(ids.len());
+        {
+            let mut tokens = self
+                .task_tokens
+                .lock()
+                .map_err(|_| CoreError::Other("scheduler token lock poisoned".to_string()))?;
+            for id in &ids {
+                if tokens.contains_key(id) {
+                    return Err(CoreError::InvalidWorkflow(format!(
+                        "task '{id}' is already running"
+                    )));
+                }
+            }
+            for id in ids {
+                let cancel = CancellationToken::new();
+                tokens.insert(id.clone(), cancel.clone());
+                reserved.push((id, cancel));
+            }
+        }
+
+        Ok(reserved
+            .into_iter()
+            .map(|(id, cancel)| self.spawn_reserved_task(id, None, false, cancel))
+            .collect())
+    }
+
+    fn spawn_reserved_task(
+        &self,
+        task_id: String,
+        rerun_from: Option<usize>,
+        allow_overwrite_proofread: bool,
+        cancel: CancellationToken,
+    ) -> JoinHandle<CoreResult<()>> {
         self.active_jobs.fetch_add(1, Ordering::SeqCst);
         let active_jobs = Arc::clone(&self.active_jobs);
         let task_tokens = Arc::clone(&self.task_tokens);
@@ -178,7 +233,7 @@ impl JobScheduler {
         let emit = Arc::clone(&self.emit);
         let tid_cleanup = task_id.clone();
 
-        Ok(tokio::spawn(async move {
+        tokio::spawn(async move {
             let _guard = ActiveJobGuard::new(active_jobs, move || {
                 if let Ok(mut map) = task_tokens.lock() {
                     map.remove(&tid_cleanup);
@@ -193,41 +248,7 @@ impl JobScheduler {
                     emit,
                 )
                 .await
-        }))
-    }
-
-    /// Submits multiple tasks to execute concurrently under resource isolation constraints.
-    pub fn submit_batch<I, S>(&self, task_ids: I) -> CoreResult<Vec<JoinHandle<CoreResult<()>>>>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let ids: Vec<String> = task_ids
-            .into_iter()
-            .map(|s| s.as_ref().to_string())
-            .collect();
-        for id in &ids {
-            self.runner.check_run_preflight(id, None, false)?;
-        }
-        {
-            let tokens = self
-                .task_tokens
-                .lock()
-                .map_err(|_| CoreError::Other("scheduler token lock poisoned".to_string()))?;
-            for id in &ids {
-                if tokens.contains_key(id) {
-                    return Err(CoreError::InvalidWorkflow(format!(
-                        "task '{id}' is already running"
-                    )));
-                }
-            }
-        }
-
-        let mut handles = Vec::with_capacity(ids.len());
-        for id in ids {
-            handles.push(self.submit_task(id, None, false)?);
-        }
-        Ok(handles)
+        })
     }
 
     /// Submits export and/or video synthesis jobs, strictly serializing `HardSubMp4` burn-in.
@@ -325,7 +346,7 @@ async fn execute_export_job_inner(
         return Err(CoreError::Cancelled);
     }
 
-    let mut task = runner
+    let task = runner
         .db()
         .get_task(&job.task_id)?
         .ok_or_else(|| CoreError::Storage(format!("task not found: {}", job.task_id)))?;
@@ -470,10 +491,11 @@ async fn execute_export_job_inner(
         }
     }
 
-    if task.status == TaskStatus::AwaitingReview {
-        task.status = TaskStatus::Completed;
-        task.updated_at = Utc::now().to_rfc3339();
-        runner.db().update_task(&task)?;
+    if runner.db().transition_task_status_if(
+        &task.id,
+        TaskStatus::AwaitingReview,
+        TaskStatus::Completed,
+    )? {
         emit(PipelineEvent::TaskStatusChanged {
             task_id: task.id.clone(),
             status: TaskStatus::Completed,
@@ -618,5 +640,211 @@ mod tests {
             db.get_task("t-exp").unwrap().unwrap().status,
             TaskStatus::Completed
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn export_jobs_race_transitions_awaiting_review_once_and_preserves_concurrent_edits() {
+        use crate::pipeline::PipelineEvent;
+        use std::sync::Condvar;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let mut task = TaskRecord::new_from_preset("t-exp-race", "clip.mp4", &preset);
+        task.status = TaskStatus::AwaitingReview;
+        db.create_task(&task).unwrap();
+        cache
+            .write_proofread("t-exp-race", &SubtitleDocument::sample_two_cues(), true)
+            .unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let barrier = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+
+        let events_sink = Arc::clone(&events);
+        let barrier_sink = Arc::clone(&barrier);
+        let db_sink = Arc::clone(&db);
+        let emit: EventSink = Arc::new(move |ev| {
+            events_sink.lock().unwrap().push(ev.clone());
+            if let PipelineEvent::ExportProgress { progress, .. } = ev {
+                if progress >= 1.0 {
+                    let (lock, cvar) = &*barrier_sink;
+                    let mut state = lock.lock().unwrap();
+                    state.0 += 1;
+                    if state.0 == 2 {
+                        let mut edited = db_sink.get_task("t-exp-race").unwrap().unwrap();
+                        edited.title = "User Renamed During Export".to_string();
+                        db_sink.update_task(&edited).unwrap();
+                        state.1 = true;
+                        cvar.notify_all();
+                    } else {
+                        while !state.1 {
+                            let (next, res) =
+                                cvar.wait_timeout(state, Duration::from_secs(3)).unwrap();
+                            state = next;
+                            if res.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let scheduler = JobScheduler::from_deps(
+            Arc::clone(&db),
+            Arc::clone(&cache),
+            secrets,
+            DEFAULT_CLOUD_CONCURRENCY,
+            emit,
+        );
+
+        let srt_out = tmp.path().join("exports").join("race.srt");
+        let ass_out = tmp.path().join("exports").join("race.ass");
+        let handles = scheduler.submit_export_jobs(vec![
+            ExportJob {
+                job_id: "j-race-srt".into(),
+                task_id: "t-exp-race".into(),
+                output_path: srt_out,
+                kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+            },
+            ExportJob {
+                job_id: "j-race-ass".into(),
+                task_id: "t-exp-race".into(),
+                output_path: ass_out,
+                kind: ExportJobKind::SubtitleFile(ExportFormat::Ass),
+            },
+        ]);
+
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+        assert!(!scheduler.has_active_jobs());
+
+        let completed_status_events = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    PipelineEvent::TaskStatusChanged {
+                        task_id,
+                        status: TaskStatus::Completed,
+                    } if task_id == "t-exp-race"
+                )
+            })
+            .count();
+        assert_eq!(completed_status_events, 1);
+
+        let final_task = db.get_task("t-exp-race").unwrap().unwrap();
+        assert_eq!(final_task.status, TaskStatus::Completed);
+        assert_eq!(final_task.title, "User Renamed During Export");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_batch_rejects_duplicate_and_active_ids_atomically_without_spawning() {
+        use crate::pipeline::PipelineEvent;
+        use std::sync::Condvar;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        db.create_task(&TaskRecord::new_from_preset("t-dup", "a.mp4", &preset))
+            .unwrap();
+        db.create_task(&TaskRecord::new_from_preset("t-idle", "b.mp4", &preset))
+            .unwrap();
+        db.create_task(&TaskRecord::new_from_preset("t-active", "c.mp4", &preset))
+            .unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let active_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+
+        let events_sink = Arc::clone(&events);
+        let gate_sink = Arc::clone(&active_gate);
+        let emit: EventSink = Arc::new(move |ev| {
+            events_sink.lock().unwrap().push(ev.clone());
+            if let PipelineEvent::TaskStatusChanged {
+                task_id,
+                status: TaskStatus::Running,
+            } = ev
+            {
+                if task_id == "t-active" {
+                    let (lock, cvar) = &*gate_sink;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cvar.notify_all();
+                    while !st.1 {
+                        let (next, res) = cvar.wait_timeout(st, Duration::from_secs(3)).unwrap();
+                        st = next;
+                        if res.timed_out() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let scheduler = JobScheduler::from_deps(
+            Arc::clone(&db),
+            Arc::clone(&cache),
+            secrets,
+            DEFAULT_CLOUD_CONCURRENCY,
+            emit,
+        );
+
+        // Duplicate IDs within a single batch must fail without spawning anything.
+        let dup_err = scheduler.submit_batch(["t-dup", "t-dup"]).unwrap_err();
+        assert!(matches!(dup_err, CoreError::InvalidWorkflow(_)));
+        assert!(!scheduler.has_active_jobs());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            db.get_task("t-dup").unwrap().unwrap().status,
+            TaskStatus::Pending
+        );
+        assert!(events.lock().unwrap().is_empty());
+
+        // Start an active job for "t-active" and pause inside its Running event.
+        let active_handle = scheduler.submit_task("t-active", None, false).unwrap();
+        {
+            let (lock, cvar) = &*active_gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                let (next, res) = cvar.wait_timeout(st, Duration::from_secs(3)).unwrap();
+                st = next;
+                if res.timed_out() {
+                    panic!("t-active did not enter Running state in time");
+                }
+            }
+        }
+
+        // Batch containing an idle task AND the active task must fail atomically without spawning "t-idle".
+        let conflict_err = scheduler.submit_batch(["t-idle", "t-active"]).unwrap_err();
+        assert!(matches!(conflict_err, CoreError::InvalidWorkflow(_)));
+
+        // Release "t-active" and wait for it to finish cleanly.
+        {
+            let (lock, cvar) = &*active_gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cvar.notify_all();
+        }
+        let _ = active_handle.await.unwrap();
+        assert!(!scheduler.has_active_jobs());
+        assert_eq!(
+            db.get_task("t-idle").unwrap().unwrap().status,
+            TaskStatus::Pending
+        );
+        assert!(!events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            PipelineEvent::TaskStatusChanged { task_id, .. } if task_id == "t-idle"
+        )));
     }
 }

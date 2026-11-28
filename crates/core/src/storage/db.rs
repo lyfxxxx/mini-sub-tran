@@ -263,6 +263,26 @@ impl AppDatabase {
         Ok(())
     }
 
+    /// Atomically transitions a task's status from `expected` to `next`, returning `true` if updated.
+    pub fn transition_task_status_if(
+        &self,
+        task_id: &str,
+        expected: TaskStatus,
+        next: TaskStatus,
+    ) -> CoreResult<bool> {
+        let expected_str = enum_to_str(&expected)?;
+        let next_str = enum_to_str(&next)?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE tasks
+             SET status = ?1, updated_at = ?2
+             WHERE id = ?3 AND status = ?4",
+            params![next_str, now, task_id, expected_str],
+        )?;
+        Ok(affected > 0)
+    }
+
     /// Inserts or updates a pipeline node execution record for `(task_id, node_id)`.
     pub fn upsert_node_run(&self, record: &NodeRunRecord) -> CoreResult<()> {
         let node_kind = enum_to_str(&record.node_kind)?;
@@ -1527,5 +1547,29 @@ mod tests {
         db.delete_node_runs_for_task_except("t1", &[]).unwrap();
         assert!(db.list_node_runs("t1").unwrap().is_empty());
         assert_eq!(db.list_node_runs("t2").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn transition_task_status_if_is_conditional_and_preserves_other_fields() {
+        let db = AppDatabase::open_in_memory().unwrap();
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let mut task = TaskRecord::new_from_preset("t-cond", "clip.mp4", &preset);
+        task.status = TaskStatus::AwaitingReview;
+        task.title = "Edited Title".to_string();
+        db.create_task(&task).unwrap();
+
+        assert!(!db
+            .transition_task_status_if("t-cond", TaskStatus::Pending, TaskStatus::Completed)
+            .unwrap());
+        assert!(db
+            .transition_task_status_if("t-cond", TaskStatus::AwaitingReview, TaskStatus::Completed)
+            .unwrap());
+        assert!(!db
+            .transition_task_status_if("t-cond", TaskStatus::AwaitingReview, TaskStatus::Completed)
+            .unwrap());
+
+        let reloaded = db.get_task("t-cond").unwrap().unwrap();
+        assert_eq!(reloaded.status, TaskStatus::Completed);
+        assert_eq!(reloaded.title, "Edited Title");
     }
 }

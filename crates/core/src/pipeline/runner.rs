@@ -256,6 +256,9 @@ impl PipelineRunner {
         emit: EventSink,
     ) -> CoreResult<()> {
         if cancel.is_cancelled() {
+            if let Some(mut task) = self.db.get_task(task_id)? {
+                return self.handle_task_level_error(&mut task, CoreError::Cancelled, &emit);
+            }
             return Err(CoreError::Cancelled);
         }
 
@@ -292,8 +295,8 @@ impl PipelineRunner {
 
         self.clear_invalidated_state(task_id, &task, &existing_runs, inv_idx)?;
 
-        let mut completed_step_costs = collect_preserved_step_costs(&existing_runs[..inv_idx]);
-        let (mut current_wav, mut current_doc, mut last_doc_path) =
+        let completed_step_costs = collect_preserved_step_costs(&existing_runs[..inv_idx]);
+        let (current_wav, current_doc, last_doc_path) =
             self.load_preserved_artifacts(task_id, &task.workflow_snapshot.nodes[..inv_idx])?;
 
         task.status = TaskStatus::Running;
@@ -305,19 +308,60 @@ impl PipelineRunner {
             status: TaskStatus::Running,
         });
 
-        if inv_idx == 0 {
-            if let Err(err) = self
-                .ensure_pre_run_probe_and_cost(&mut task, &settings, &pricing_ctx, &emit)
-                .await
-            {
-                return self.handle_task_level_error(&mut task, err, &emit);
+        let body_res = self
+            .run_task_body(
+                &mut task,
+                inv_idx,
+                completed_step_costs,
+                current_wav,
+                current_doc,
+                last_doc_path,
+                &settings,
+                &asr_providers,
+                &llm_providers,
+                &pricing_ctx,
+                &cancel,
+                &emit,
+            )
+            .await;
+
+        match body_res {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if task.status == TaskStatus::Running {
+                    self.handle_task_level_error(&mut task, err, &emit)
+                } else {
+                    Err(err)
+                }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_task_body(
+        &self,
+        task: &mut TaskRecord,
+        inv_idx: usize,
+        mut completed_step_costs: Vec<StepCostSummary>,
+        mut current_wav: Option<PathBuf>,
+        mut current_doc: Option<SubtitleDocument>,
+        mut last_doc_path: Option<PathBuf>,
+        settings: &AppSettings,
+        asr_providers: &[AsrProviderConfig],
+        llm_providers: &[LlmProviderConfig],
+        pricing_ctx: &PricingContext,
+        cancel: &CancellationToken,
+        emit: &EventSink,
+    ) -> CoreResult<()> {
+        if inv_idx == 0 {
+            self.ensure_pre_run_probe_and_cost(task, settings, pricing_ctx, emit)
+                .await?;
         }
 
         let total_nodes = task.workflow_snapshot.nodes.len();
         for step_index in inv_idx..total_nodes {
             if cancel.is_cancelled() {
-                return self.handle_task_level_error(&mut task, CoreError::Cancelled, &emit);
+                return Err(CoreError::Cancelled);
             }
 
             let node = task.workflow_snapshot.nodes[step_index].clone();
@@ -330,10 +374,10 @@ impl PipelineRunner {
             );
 
             if !node.enabled {
-                let record = build_skipped_record(task_id, &node, config_hash, "disabled");
+                let record = build_skipped_record(&task.id, &node, config_hash, "disabled");
                 self.db.upsert_node_run(&record)?;
                 emit(PipelineEvent::NodeCompleted {
-                    task_id: task_id.to_string(),
+                    task_id: task.id.clone(),
                     node_id: node.id,
                     record,
                 });
@@ -342,116 +386,89 @@ impl PipelineRunner {
 
             match node.kind {
                 NodeKind::ExtractAudio => {
-                    let wav_path = self.audio_cache_path(task_id);
-                    let res = self
+                    let wav_path = self.audio_cache_path(&task.id);
+                    let step_cost = self
                         .execute_extract_audio_step(
-                            &mut task,
+                            task,
                             &node,
                             step_index,
                             config_hash,
                             &wav_path,
-                            &settings,
-                            &cancel,
-                            &emit,
+                            settings,
+                            cancel,
+                            emit,
                         )
-                        .await;
-                    match res {
-                        Ok(step_cost) => {
-                            current_wav = Some(wav_path);
-                            completed_step_costs.push(step_cost);
-                        }
-                        Err(err) => return Err(err),
-                    }
+                        .await?;
+                    current_wav = Some(wav_path);
+                    completed_step_costs.push(step_cost);
                 }
                 NodeKind::Asr => {
-                    let wav_path = match self.resolve_audio_input_path(&task, current_wav.as_ref())
-                    {
-                        Ok(p) => p,
-                        Err(err) => return self.handle_task_level_error(&mut task, err, &emit),
-                    };
-
-                    let res = self
+                    let wav_path = self.resolve_audio_input_path(task, current_wav.as_ref())?;
+                    let (doc, out_path, step_cost) = self
                         .execute_asr_step(
-                            &mut task,
+                            task,
                             &node,
                             step_index,
                             config_hash,
                             &wav_path,
-                            &settings,
-                            &asr_providers,
-                            &pricing_ctx,
-                            &cancel,
-                            &emit,
+                            settings,
+                            asr_providers,
+                            pricing_ctx,
+                            cancel,
+                            emit,
                         )
-                        .await;
-
-                    match res {
-                        Ok((doc, out_path, step_cost)) => {
-                            completed_step_costs.push(step_cost);
-                            self.update_post_step_cost_summary(
-                                &mut task,
-                                step_index,
-                                &doc,
-                                &completed_step_costs,
-                                &pricing_ctx,
-                                &emit,
-                            )?;
-                            current_doc = Some(doc);
-                            last_doc_path = Some(out_path);
-                        }
-                        Err(err) => return Err(err),
-                    }
+                        .await?;
+                    completed_step_costs.push(step_cost);
+                    self.update_post_step_cost_summary(
+                        task,
+                        step_index,
+                        &doc,
+                        &completed_step_costs,
+                        pricing_ctx,
+                        emit,
+                    )?;
+                    current_doc = Some(doc);
+                    last_doc_path = Some(out_path);
                 }
                 NodeKind::SmartSplit | NodeKind::LlmTransform => {
                     let Some(input_doc) = current_doc.clone() else {
-                        return self.handle_task_level_error(
-                            &mut task,
-                            CoreError::InvalidWorkflow(format!(
-                                "no subtitle document available before LLM step '{}'",
-                                node.id
-                            )),
-                            &emit,
-                        );
+                        return Err(CoreError::InvalidWorkflow(format!(
+                            "no subtitle document available before LLM step '{}'",
+                            node.id
+                        )));
                     };
-
-                    let res = self
+                    let (out_doc, out_path, step_cost) = self
                         .execute_llm_step(
-                            &mut task,
+                            task,
                             &node,
                             step_index,
                             config_hash,
                             &input_doc,
                             last_doc_path.as_deref(),
-                            &settings,
-                            &llm_providers,
-                            &pricing_ctx,
-                            &cancel,
-                            &emit,
+                            settings,
+                            llm_providers,
+                            pricing_ctx,
+                            cancel,
+                            emit,
                         )
-                        .await;
-
-                    match res {
-                        Ok((out_doc, out_path, step_cost)) => {
-                            completed_step_costs.push(step_cost);
-                            self.update_post_step_cost_summary(
-                                &mut task,
-                                step_index,
-                                &out_doc,
-                                &completed_step_costs,
-                                &pricing_ctx,
-                                &emit,
-                            )?;
-                            current_doc = Some(out_doc);
-                            last_doc_path = Some(out_path);
-                        }
-                        Err(err) => return Err(err),
-                    }
+                        .await?;
+                    completed_step_costs.push(step_cost);
+                    self.update_post_step_cost_summary(
+                        task,
+                        step_index,
+                        &out_doc,
+                        &completed_step_costs,
+                        pricing_ctx,
+                        emit,
+                    )?;
+                    current_doc = Some(out_doc);
+                    last_doc_path = Some(out_path);
                 }
             }
         }
 
         if let Some(final_doc) = current_doc {
-            self.cache.write_proofread(task_id, &final_doc, false)?;
+            self.cache.write_proofread(&task.id, &final_doc, false)?;
         }
 
         let final_cost = aggregate_task_cost(
@@ -462,7 +479,7 @@ impl PipelineRunner {
         if task.cost_summary.as_ref() != Some(&final_cost) {
             task.cost_summary = Some(final_cost.clone());
             emit(PipelineEvent::CostUpdated {
-                task_id: task_id.to_string(),
+                task_id: task.id.clone(),
                 cost_summary: final_cost,
             });
         }
@@ -470,13 +487,16 @@ impl PipelineRunner {
         task.status = TaskStatus::AwaitingReview;
         task.error_summary = None;
         task.updated_at = Utc::now().to_rfc3339();
-        self.db.update_task(&task)?;
+        if let Err(err) = self.db.update_task(task) {
+            task.status = TaskStatus::Running;
+            return Err(err);
+        }
         emit(PipelineEvent::TaskStatusChanged {
-            task_id: task_id.to_string(),
+            task_id: task.id.clone(),
             status: TaskStatus::AwaitingReview,
         });
         emit(PipelineEvent::TaskAwaitingReview {
-            task_id: task_id.to_string(),
+            task_id: task.id.clone(),
         });
         Ok(())
     }
@@ -762,7 +782,7 @@ impl PipelineRunner {
         let ffmpeg_bin = match resolve_ffmpeg_bin(settings) {
             Ok(p) => p,
             Err(err) => {
-                return Err(self.record_node_failure(
+                return self.record_node_failure(
                     task,
                     node,
                     config_hash,
@@ -775,7 +795,7 @@ impl PipelineRunner {
                     Some(task.source_media_path.clone()),
                     err,
                     emit,
-                )?);
+                );
             }
         };
 
@@ -800,7 +820,7 @@ impl PipelineRunner {
 
         let duration_ms = started.elapsed().as_millis() as u64;
         if let Err(err) = res {
-            return Err(self.record_node_failure(
+            return self.record_node_failure(
                 task,
                 node,
                 config_hash,
@@ -813,7 +833,7 @@ impl PipelineRunner {
                 Some(task.source_media_path.clone()),
                 err,
                 emit,
-            )?);
+            );
         }
 
         let step_cost =
@@ -865,10 +885,7 @@ impl PipelineRunner {
             AsrMode::Local => &self.local_whisper_sem,
             AsrMode::Cloud => &self.cloud_task_sem,
         };
-        let _permit = match acquire_cancellable_permit(sem, cancel).await {
-            Ok(p) => p,
-            Err(err) => return self.handle_task_level_error(task, err, emit),
-        };
+        let _permit = acquire_cancellable_permit(sem, cancel).await?;
 
         let started = Instant::now();
         let running = build_running_record(&task.id, node, &config_hash, None, None);
@@ -885,7 +902,7 @@ impl PipelineRunner {
                 let engine = match LocalWhisperEngine::from_config(&settings.local_asr) {
                     Ok(e) => e,
                     Err(err) => {
-                        return Err(self.record_node_failure(
+                        return self.record_node_failure(
                             task,
                             node,
                             config_hash,
@@ -898,7 +915,7 @@ impl PipelineRunner {
                             Some(wav_path.to_string_lossy().into_owned()),
                             err,
                             emit,
-                        )?);
+                        );
                     }
                 };
                 let cb = make_asr_progress_cb(&task.id, &node.id, emit);
@@ -936,7 +953,7 @@ impl PipelineRunner {
         let asr_out: AsrOutput = match asr_res {
             Ok(out) => out,
             Err(err) => {
-                return Err(self.record_node_failure(
+                return self.record_node_failure(
                     task,
                     node,
                     config_hash,
@@ -949,13 +966,32 @@ impl PipelineRunner {
                     Some(wav_path.to_string_lossy().into_owned()),
                     err,
                     emit,
-                )?);
+                );
             }
         };
 
-        let out_path = self
+        let out_path = match self
             .cache
-            .write_step_doc(&task.id, &node.id, &asr_out.document)?;
+            .write_step_doc(&task.id, &node.id, &asr_out.document)
+        {
+            Ok(p) => p,
+            Err(err) => {
+                return self.record_node_failure(
+                    task,
+                    node,
+                    config_hash,
+                    model_used,
+                    Some(asr_out.backend_used),
+                    elapsed_ms,
+                    1,
+                    0,
+                    None,
+                    Some(wav_path.to_string_lossy().into_owned()),
+                    err,
+                    emit,
+                );
+            }
+        };
         let step_cost = compute_actual_asr_step_cost(
             &node.id,
             &node.name,
@@ -1015,10 +1051,7 @@ impl PipelineRunner {
         cancel: &CancellationToken,
         emit: &EventSink,
     ) -> CoreResult<(SubtitleDocument, PathBuf, StepCostSummary)> {
-        let _permit = match acquire_cancellable_permit(&self.cloud_task_sem, cancel).await {
-            Ok(p) => p,
-            Err(err) => return self.handle_task_level_error(task, err, emit),
-        };
+        let _permit = acquire_cancellable_permit(&self.cloud_task_sem, cancel).await?;
 
         let started = Instant::now();
         let input_path_str = input_cache_path.map(|p| p.to_string_lossy().into_owned());
@@ -1031,7 +1064,7 @@ impl PipelineRunner {
         });
 
         let Some(llm_cfg) = node.llm_config.as_ref() else {
-            return Err(self.record_node_failure(
+            return self.record_node_failure(
                 task,
                 node,
                 config_hash,
@@ -1044,7 +1077,7 @@ impl PipelineRunner {
                 input_path_str,
                 CoreError::InvalidWorkflow(format!("node '{}' missing llm_config", node.id)),
                 emit,
-            )?);
+            );
         };
 
         let client = match self.build_llm_client(
@@ -1054,7 +1087,7 @@ impl PipelineRunner {
         ) {
             Ok(c) => c,
             Err(err) => {
-                return Err(self.record_node_failure(
+                return self.record_node_failure(
                     task,
                     node,
                     config_hash,
@@ -1067,7 +1100,7 @@ impl PipelineRunner {
                     input_path_str,
                     err,
                     emit,
-                )?);
+                );
             }
         };
 
@@ -1109,7 +1142,7 @@ impl PipelineRunner {
                         (doc, status, tel, summary)
                     }
                     Err(err) => {
-                        return Err(self.record_node_failure(
+                        return self.record_node_failure(
                             task,
                             node,
                             config_hash,
@@ -1122,7 +1155,7 @@ impl PipelineRunner {
                             input_path_str,
                             err,
                             emit,
-                        )?);
+                        );
                     }
                 }
             }
@@ -1143,7 +1176,7 @@ impl PipelineRunner {
                         (doc, NodeStatus::Completed, Some(tel), summary)
                     }
                     Err(err) => {
-                        return Err(self.record_node_failure(
+                        return self.record_node_failure(
                             task,
                             node,
                             config_hash,
@@ -1156,15 +1189,33 @@ impl PipelineRunner {
                             input_path_str,
                             err,
                             emit,
-                        )?);
+                        );
                     }
                 }
             }
             NodeKind::ExtractAudio | NodeKind::Asr => unreachable!("handled in outer match"),
         };
 
-        let out_path = self.cache.write_step_doc(&task.id, &node.id, &out_doc)?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
+        let out_path = match self.cache.write_step_doc(&task.id, &node.id, &out_doc) {
+            Ok(p) => p,
+            Err(err) => {
+                return self.record_node_failure(
+                    task,
+                    node,
+                    config_hash,
+                    Some(client.model_id().to_string()),
+                    Some("llm".to_string()),
+                    elapsed_ms,
+                    telemetry_opt.as_ref().map(|t| t.batches).unwrap_or(0),
+                    telemetry_opt.as_ref().map(|t| t.retries).unwrap_or(0),
+                    telemetry_opt.map(|t| t.usage),
+                    input_path_str,
+                    err,
+                    emit,
+                );
+            }
+        };
 
         let (step_cost, model_used, duration_ms, batches, retries, usage) = match telemetry_opt {
             Some(tel) => {
@@ -1364,7 +1415,7 @@ impl PipelineRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_node_failure(
+    fn record_node_failure<T>(
         &self,
         task: &mut TaskRecord,
         node: &PipelineNode,
@@ -1378,7 +1429,7 @@ impl PipelineRunner {
         input_cache_path: Option<String>,
         err: CoreError,
         emit: &EventSink,
-    ) -> CoreResult<CoreError> {
+    ) -> CoreResult<T> {
         let is_cancel = err == CoreError::Cancelled;
         let sanitized_err_str = sanitize_secret_text(&err.to_string());
         let record = NodeRunRecord {
@@ -1412,20 +1463,7 @@ impl PipelineRunner {
             error: err.clone(),
         });
 
-        let new_status = if is_cancel {
-            TaskStatus::Cancelled
-        } else {
-            TaskStatus::Failed
-        };
-        task.status = new_status;
-        task.error_summary = (!is_cancel).then_some(sanitized_err_str);
-        task.updated_at = Utc::now().to_rfc3339();
-        self.db.update_task(task)?;
-        emit(PipelineEvent::TaskStatusChanged {
-            task_id: task.id.clone(),
-            status: new_status,
-        });
-        Ok(err)
+        self.handle_task_level_error(task, err, emit)
     }
 
     fn update_post_step_cost_summary(
@@ -1652,8 +1690,9 @@ async fn acquire_cancellable_permit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{SubtitleCue, WorkflowPreset};
+    use crate::models::{SubtitleCue, WorkflowPreset, WorkflowSnapshot};
     use crate::storage::InMemorySecretStore;
+    use std::sync::Mutex;
 
     #[test]
     fn pipeline_event_serializes_cleanly_and_step_detail_resolves_docs() {
@@ -1794,5 +1833,135 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(cancel_err, CoreError::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_run_task_persists_cancelled_status_and_emits_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let task = TaskRecord::new_from_preset("t-precancel", "clip.mp4", &preset);
+        db.create_task(&task).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let emit: EventSink = Arc::new(move |ev| {
+            events_sink.lock().unwrap().push(ev);
+        });
+
+        let runner = PipelineRunner::new(Arc::clone(&db), cache, secrets);
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+
+        let err = runner
+            .run_task("t-precancel", None, false, pre_cancel, emit)
+            .await
+            .unwrap_err();
+        assert_eq!(err, CoreError::Cancelled);
+
+        let updated = db.get_task("t-precancel").unwrap().unwrap();
+        assert_eq!(updated.status, TaskStatus::Cancelled);
+
+        let captured = events.lock().unwrap();
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            PipelineEvent::TaskStatusChanged {
+                task_id,
+                status: TaskStatus::Cancelled,
+            } if task_id == "t-precancel"
+        )));
+    }
+
+    #[tokio::test]
+    async fn post_step_cache_write_failure_transitions_running_task_to_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let asr_node = PipelineNode::asr_default();
+        let mut disabled_translate = PipelineNode::default_translate();
+        disabled_translate.enabled = false;
+
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let mut task = TaskRecord::new_from_preset("t-post-fail", "clip.mp4", &preset);
+        task.workflow_snapshot =
+            WorkflowSnapshot::with_nodes(vec![asr_node.clone(), disabled_translate]);
+        db.create_task(&task).unwrap();
+
+        let asr_hash = compute_node_config_hash(
+            &asr_node,
+            task.global_context.as_deref(),
+            task.source_language.as_deref(),
+            &task.target_language,
+            task.selected_audio_track,
+        );
+        let asr_path = cache
+            .write_step_doc(
+                "t-post-fail",
+                &asr_node.id,
+                &SubtitleDocument::sample_two_cues(),
+            )
+            .unwrap();
+        db.upsert_node_run(&NodeRunRecord {
+            task_id: "t-post-fail".into(),
+            node_id: asr_node.id.clone(),
+            node_name: asr_node.name.clone(),
+            node_kind: asr_node.kind,
+            status: NodeStatus::Completed,
+            model_used: Some("base".into()),
+            backend_used: Some("local_whisper".into()),
+            config_hash: Some(asr_hash),
+            duration_ms: 50,
+            batches: 1,
+            retries: 0,
+            usage: None,
+            cost_summary: None,
+            input_cache_path: None,
+            output_cache_path: Some(asr_path.to_string_lossy().into_owned()),
+            log_summary: None,
+            sanitized_error: None,
+            updated_at: "2026-11-28T10:00:00Z".into(),
+        })
+        .unwrap();
+
+        // Block `write_proofread` post-execution by turning `proofread.json` into a non-empty directory.
+        let blocking_dir = cache.task_dir("t-post-fail").join("proofread.json");
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+        std::fs::write(blocking_dir.join("blocker.txt"), b"lock").unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let emit: EventSink = Arc::new(move |ev| {
+            events_sink.lock().unwrap().push(ev);
+        });
+
+        let runner = PipelineRunner::new(Arc::clone(&db), cache, secrets);
+        let res = runner
+            .run_task("t-post-fail", None, true, CancellationToken::new(), emit)
+            .await;
+        assert!(res.is_err());
+
+        let persisted = db.get_task("t-post-fail").unwrap().unwrap();
+        assert_eq!(persisted.status, TaskStatus::Failed);
+        assert!(persisted.error_summary.is_some());
+
+        let captured = events.lock().unwrap();
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            PipelineEvent::TaskStatusChanged {
+                task_id,
+                status: TaskStatus::Running,
+            } if task_id == "t-post-fail"
+        )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            PipelineEvent::TaskStatusChanged {
+                task_id,
+                status: TaskStatus::Failed,
+            } if task_id == "t-post-fail"
+        )));
     }
 }
