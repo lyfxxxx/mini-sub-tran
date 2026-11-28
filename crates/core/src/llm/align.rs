@@ -2,46 +2,84 @@ use crate::error::{CoreError, CoreResult};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-/// Strips leading `<think>...</think>` blocks and Markdown code fences (` ```json ... ``` `)
-/// around a JSON payload, returning the trimmed inner slice.
+/// Strips leading `<think>...</think>` blocks and outer Markdown code fences
+/// (` ```json ... ``` `) around a JSON payload, returning the trimmed inner slice.
 pub fn strip_markdown_fences(raw: &str) -> &str {
-    let mut trimmed = raw.trim();
-
-    if trimmed.starts_with("<think>") {
-        if let Some(close_idx) = trimmed.find("</think>") {
-            trimmed = trimmed[close_idx + "</think>".len()..].trim();
-        }
-    }
+    let trimmed = strip_leading_think(raw);
 
     if let Some(fence_start) = trimmed.find("```") {
-        let after_open = &trimmed[fence_start + 3..];
-        let content_start = match after_open.find('\n') {
-            Some(nl) => nl + 1,
-            None => 0,
-        };
-        let body = &after_open[content_start..];
-        if let Some(fence_end) = body.rfind("```") {
-            return body[..fence_end].trim();
+        // Only treat triple backticks as outer Markdown fences when they appear
+        // before any JSON object starts; otherwise they belong to JSON string content.
+        let is_outer_fence = trimmed
+            .find('{')
+            .is_none_or(|brace_idx| fence_start < brace_idx);
+        if is_outer_fence {
+            let after_open = &trimmed[fence_start + 3..];
+            let content_start = resolve_fence_content_start(after_open);
+            let body = &after_open[content_start..];
+            if let Some(fence_end) = body.rfind("```") {
+                return body[..fence_end].trim();
+            }
+            return body.trim();
         }
-        return body.trim();
     }
 
     trimmed
 }
 
+fn strip_leading_think(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("<think>") {
+        if let Some(close_idx) = trimmed.find("</think>") {
+            return trimmed[close_idx + "</think>".len()..].trim();
+        }
+    }
+    trimmed
+}
+
+fn resolve_fence_content_start(after_open: &str) -> usize {
+    let first_nl = after_open.find('\n');
+    let first_brace = after_open.find('{');
+    if let Some(brace_idx) = first_brace {
+        if first_nl.is_none_or(|nl| brace_idx < nl) {
+            let tag = after_open[..brace_idx].trim();
+            if tag.is_empty()
+                || tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return brace_idx;
+            }
+        }
+    }
+    first_nl.map_or(0, |nl| nl + 1)
+}
+
+fn try_parse_braced_slice(text: &str) -> Option<Value> {
+    let (start, end) = (text.find('{')?, text.rfind('}')?);
+    if end > start {
+        serde_json::from_str::<Value>(&text[start..=end]).ok()
+    } else {
+        None
+    }
+}
+
 /// Parses a JSON value from an LLM response after stripping Markdown fences and optional chatter.
 pub(crate) fn extract_json_value(raw: &str) -> Result<Value, String> {
-    let stripped = strip_markdown_fences(raw);
+    let think_stripped = strip_leading_think(raw);
+    if let Ok(val) = serde_json::from_str::<Value>(think_stripped) {
+        return Ok(val);
+    }
+
+    let stripped = strip_markdown_fences(think_stripped);
     if let Ok(val) = serde_json::from_str::<Value>(stripped) {
         return Ok(val);
     }
 
-    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
-        if end > start {
-            if let Ok(val) = serde_json::from_str::<Value>(&stripped[start..=end]) {
-                return Ok(val);
-            }
-        }
+    if let Some(val) =
+        try_parse_braced_slice(stripped).or_else(|| try_parse_braced_slice(think_stripped))
+    {
+        return Ok(val);
     }
 
     Err(format!(
@@ -171,5 +209,38 @@ mod tests {
             parse_and_validate_alignment(empty, &[1, 2]),
             Err(CoreError::LlmAlignmentFailed(_))
         ));
+    }
+
+    #[test]
+    fn parse_and_validate_alignment_preserves_inline_triple_backticks_in_json() {
+        // 1. Valid un-fenced JSON whose subtitle text contains inline triple backticks.
+        let unfenced = r#"{"items":[{"id":1,"text":"Run ```cargo test``` now"}]}"#;
+        assert_eq!(strip_markdown_fences(unfenced), unfenced);
+        let parsed = parse_and_validate_alignment(unfenced, &[1]).unwrap();
+        assert_eq!(
+            parsed.get(&1).map(String::as_str),
+            Some("Run ```cargo test``` now")
+        );
+
+        // 2. Fenced JSON whose subtitle text also contains inline triple backticks.
+        let fenced_with_inner = concat!(
+            "```json\n",
+            r#"{"items":[{"id":1,"text":"Run ```cargo test``` now"},{"id":2,"text":"Done"}]}"#,
+            "\n```"
+        );
+        let parsed_fenced = parse_and_validate_alignment(fenced_with_inner, &[1, 2]).unwrap();
+        assert_eq!(
+            parsed_fenced.get(&1).map(String::as_str),
+            Some("Run ```cargo test``` now")
+        );
+        assert_eq!(parsed_fenced.get(&2).map(String::as_str), Some("Done"));
+
+        // 3. Inline language tag without newline before JSON (```json{...}```), with inline backticks.
+        let inline_tag = r#"```json{"items":[{"id":1,"text":"Use ```rustc --version```"}]}```"#;
+        let parsed_inline_tag = parse_and_validate_alignment(inline_tag, &[1]).unwrap();
+        assert_eq!(
+            parsed_inline_tag.get(&1).map(String::as_str),
+            Some("Use ```rustc --version```")
+        );
     }
 }

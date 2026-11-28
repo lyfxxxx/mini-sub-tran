@@ -731,4 +731,15 @@ mod tests {
         assert!(tel.is_none());
         assert_eq!(out_doc, doc);
     }
+
+    #[test]
+    fn parse_smart_split_lines_handles_inline_triple_backticks_unfenced_and_fenced() {
+        let unfenced = r#"{"lines":["Run ```cargo test```","then commit"]}"#;
+        let lines1 = parse_smart_split_lines(unfenced).unwrap();
+        assert_eq!(lines1, vec!["Run ```cargo test```", "then commit"]);
+
+        let fenced_inline = r#"```json{"lines":["Run ```cargo test```","then commit"]}```"#;
+        let lines2 = parse_smart_split_lines(fenced_inline).unwrap();
+        assert_eq!(lines2, vec!["Run ```cargo test```", "then commit"]);
+    }
 }
