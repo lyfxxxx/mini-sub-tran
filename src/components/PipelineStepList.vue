@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import {
   AlertTriangle,
   ArrowDown,
@@ -69,6 +69,7 @@ const newPresetName = ref('');
 const savingPreset = ref(false);
 const presetSavedToast = ref(false);
 const copiedPath = ref<string | null>(null);
+let isSavingSelfSnapshot = false;
 
 const taskDetail = computed(() => taskStore.activeTaskDetail);
 const task = computed(() => taskDetail.value?.task ?? null);
@@ -84,33 +85,6 @@ const allModels = computed(() =>
   ),
 );
 
-watch(
-  () => [
-    task.value?.id,
-    task.value?.updated_at,
-    task.value ? JSON.stringify(task.value.workflow_snapshot.nodes) : '',
-  ],
-  () => {
-    const current = task.value;
-    if (!current) {
-      draftNodes.value = [];
-      draftContext.value = '';
-      baselineSnapshotJson.value = '[]';
-      baselineContext.value = '';
-      editingNodeId.value = null;
-      return;
-    }
-    const nextNodes = cloneData(current.workflow_snapshot.nodes);
-    const nextContext = current.global_context ?? '';
-    draftNodes.value = nextNodes;
-    draftContext.value = nextContext;
-    baselineSnapshotJson.value = JSON.stringify(nextNodes);
-    baselineContext.value = nextContext.trim();
-    snapshotSavedToast.value = false;
-  },
-  { immediate: true },
-);
-
 const hasUnsavedSnapshotChanges = computed(() => {
   if (!task.value) {
     return false;
@@ -120,6 +94,52 @@ const hasUnsavedSnapshotChanges = computed(() => {
     draftContext.value.trim() !== baselineContext.value
   );
 });
+
+watch(
+  () => [
+    task.value?.id,
+    task.value?.updated_at,
+    task.value ? JSON.stringify(task.value.workflow_snapshot.nodes) : '',
+  ],
+  ([nextId], prev) => {
+    const prevId = prev?.[0];
+    const current = task.value;
+    if (!current) {
+      draftNodes.value = [];
+      draftContext.value = '';
+      baselineSnapshotJson.value = '[]';
+      baselineContext.value = '';
+      editingNodeId.value = null;
+      snapshotSavedToast.value = false;
+      presetSavedToast.value = false;
+      pendingRerunStepIndex.value = null;
+      presetModalOpen.value = false;
+      copiedPath.value = null;
+      return;
+    }
+    const taskChanged = nextId !== prevId;
+    if (taskChanged) {
+      editingNodeId.value = null;
+      snapshotSavedToast.value = false;
+      presetSavedToast.value = false;
+      pendingRerunStepIndex.value = null;
+      presetModalOpen.value = false;
+      copiedPath.value = null;
+    } else if (!isSavingSelfSnapshot) {
+      snapshotSavedToast.value = false;
+    }
+
+    if (taskChanged || isSavingSelfSnapshot || !hasUnsavedSnapshotChanges.value) {
+      const nextNodes = cloneData(current.workflow_snapshot.nodes);
+      const nextContext = current.global_context ?? '';
+      draftNodes.value = nextNodes;
+      draftContext.value = nextContext;
+      baselineSnapshotJson.value = JSON.stringify(nextNodes);
+      baselineContext.value = nextContext.trim();
+    }
+  },
+  { immediate: true },
+);
 
 const snapshotValidationError = computed<string | null>(() => {
   if (!draftNodes.value.length) {
@@ -159,8 +179,18 @@ function resolveDisplayStatus(node: PipelineNode, idx: number): NodeStatus {
   if (run?.status === 'running') {
     return 'running';
   }
+  if (run?.status === 'failed' || run?.status === 'cancelled') {
+    return run.status;
+  }
+  const hasAnyRuns = run !== null || (taskDetail.value?.node_runs.length ?? 0) > 0;
   const invalidatedFrom = taskDetail.value?.invalidated_from ?? null;
-  if (invalidatedFrom !== null && idx >= invalidatedFrom && !isRunning.value) {
+  if (
+    task.value?.status !== 'pending' &&
+    hasAnyRuns &&
+    invalidatedFrom !== null &&
+    idx >= invalidatedFrom &&
+    !isRunning.value
+  ) {
     return node.enabled ? 'invalidated' : 'skipped';
   }
   if (run) {
@@ -295,6 +325,7 @@ async function saveSnapshotChanges(): Promise<boolean> {
     return false;
   }
   savingSnapshot.value = true;
+  isSavingSelfSnapshot = true;
   appStore.clearError();
   try {
     await taskStore.updateTaskSnapshot({
@@ -306,7 +337,7 @@ async function saveSnapshotChanges(): Promise<boolean> {
       },
       source_language: null,
       target_language: null,
-      global_context: draftContext.value.trim() || null,
+      global_context: draftContext.value.trim(),
       selected_audio_track: null,
       style_template_id: null,
     });
@@ -318,6 +349,8 @@ async function saveSnapshotChanges(): Promise<boolean> {
     return false;
   } finally {
     savingSnapshot.value = false;
+    await nextTick();
+    isSavingSelfSnapshot = false;
   }
 }
 
@@ -416,7 +449,11 @@ async function copyCachePath(path: string): Promise<void> {
   }
 }
 
-const activeStepDetail = computed(() => taskStore.activeStepDetail);
+const activeStepDetail = computed(() =>
+  taskStore.activeStepDetail?.node_id === taskStore.selectedNodeId
+    ? taskStore.activeStepDetail
+    : null,
+);
 const activeStepRecord = computed(() => activeStepDetail.value?.record ?? null);
 const activeStepUsage = computed(
   () => activeStepRecord.value?.usage ?? activeStepRecord.value?.cost_summary?.usage ?? null,
@@ -434,7 +471,7 @@ const activeStepCacheRate = computed(() => {
 });
 
 interface DiffRow {
-  id: number;
+  rowKey: string;
   inputCue: SubtitleCue | null;
   outputCue: SubtitleCue | null;
 }
@@ -448,20 +485,39 @@ const diffStats = computed(() => {
   for (const cue of outputCues) {
     outputById.set(cue.id, cue);
   }
+  const sameCount = inputCues.length > 0 && inputCues.length === outputCues.length;
   const rows: DiffRow[] = [];
-  if (inputCues.length > 0) {
-    for (let i = 0; i < Math.min(inputCues.length, MAX_DIFF_CUES); i++) {
-      const inp = inputCues[i];
-      const out = outputById.get(inp.id) ?? outputCues[i] ?? null;
-      rows.push({ id: inp.id, inputCue: inp, outputCue: out });
-    }
-  } else {
-    for (let i = 0; i < Math.min(outputCues.length, MAX_DIFF_CUES); i++) {
-      const out = outputCues[i];
-      rows.push({ id: out.id, inputCue: null, outputCue: out });
-    }
+  for (let i = 0; i < limit; i++) {
+    const inp = inputCues[i] ?? null;
+    const out =
+      (sameCount && inp ? outputById.get(inp.id) : undefined) ??
+      outputCues[i] ??
+      null;
+    rows.push({
+      rowKey: `${i}-${inp?.id ?? 'none'}-${out?.id ?? 'none'}`,
+      inputCue: inp,
+      outputCue: out,
+    });
   }
-  return { rows, total, shown: limit, hasInput: inputCues.length > 0, hasOutput: outputCues.length > 0 };
+  return {
+    rows,
+    total,
+    shown: limit,
+    hasInput: inputCues.length > 0,
+    hasOutput: outputCues.length > 0,
+  };
+});
+
+async function flushPendingSnapshot(): Promise<boolean> {
+  if (!hasUnsavedSnapshotChanges.value) {
+    return true;
+  }
+  return saveSnapshotChanges();
+}
+
+defineExpose({
+  hasUnsavedChanges: hasUnsavedSnapshotChanges,
+  flushPendingSnapshot,
 });
 </script>
 
@@ -1082,38 +1138,38 @@ const diffStats = computed(() => {
 
                 <div
                   v-for="row in diffStats.rows"
-                  :key="row.id"
+                  :key="row.rowKey"
                   class="grid px-3 py-2 text-xs bg-surface"
                   :class="diffStats.hasInput && diffStats.hasOutput ? 'grid-cols-2 gap-3' : 'grid-cols-1'"
                 >
                   <div v-if="diffStats.hasInput" class="space-y-0.5 min-w-0">
-                    <div class="text-[11px] text-ink-muted tabular-nums">
-                      #{{ row.id }}
-                      <template v-if="row.inputCue">
+                    <template v-if="row.inputCue">
+                      <div class="text-[11px] text-ink-muted tabular-nums">
+                        #{{ row.inputCue.id }}
                         · {{ formatCueTimestamp(row.inputCue.start_ms) }} → {{ formatCueTimestamp(row.inputCue.end_ms) }}
-                      </template>
-                    </div>
-                    <div v-if="row.inputCue" class="text-ink break-words">
-                      {{ row.inputCue.source_text }}
-                    </div>
-                    <div v-if="row.inputCue?.target_text" class="text-ink-secondary break-words">
-                      {{ row.inputCue.target_text }}
-                    </div>
+                      </div>
+                      <div class="text-ink break-words">
+                        {{ row.inputCue.source_text }}
+                      </div>
+                      <div v-if="row.inputCue.target_text" class="text-ink-secondary break-words">
+                        {{ row.inputCue.target_text }}
+                      </div>
+                    </template>
                   </div>
 
                   <div v-if="diffStats.hasOutput" class="space-y-0.5 min-w-0">
-                    <div class="text-[11px] text-ink-muted tabular-nums">
-                      #{{ row.id }}
-                      <template v-if="row.outputCue">
+                    <template v-if="row.outputCue">
+                      <div class="text-[11px] text-ink-muted tabular-nums">
+                        #{{ row.outputCue.id }}
                         · {{ formatCueTimestamp(row.outputCue.start_ms) }} → {{ formatCueTimestamp(row.outputCue.end_ms) }}
-                      </template>
-                    </div>
-                    <div v-if="row.outputCue" class="text-ink break-words">
-                      {{ row.outputCue.source_text }}
-                    </div>
-                    <div v-if="row.outputCue?.target_text" class="text-ink font-medium break-words">
-                      {{ row.outputCue.target_text }}
-                    </div>
+                      </div>
+                      <div class="text-ink break-words">
+                        {{ row.outputCue.source_text }}
+                      </div>
+                      <div v-if="row.outputCue.target_text" class="text-ink font-medium break-words">
+                        {{ row.outputCue.target_text }}
+                      </div>
+                    </template>
                   </div>
                 </div>
               </div>

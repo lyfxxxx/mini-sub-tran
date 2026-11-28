@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, triggerRef, watch } from 'vue';
+import { computed, nextTick, ref, shallowRef, triggerRef, watch } from 'vue';
 import {
   observeElementRect as defaultObserveElementRect,
   useVirtualizer,
@@ -50,6 +50,8 @@ const saving = ref(false);
 const savedNotice = ref(false);
 const timeDrafts = ref<Record<number, { start?: string; end?: string }>>({});
 const timeErrors = ref<Record<number, string>>({});
+let isEchoSave = false;
+let lastSavedCuesRef: SubtitleCue[] | null = null;
 
 const effectiveCuesSource = computed(
   () => props.cues ?? taskStore.activeProofreadDoc?.doc.cues ?? [],
@@ -62,8 +64,23 @@ const effectiveIsManual = computed(
 );
 
 watch(
-  effectiveCuesSource,
-  (next) => {
+  [effectiveTaskId, effectiveCuesSource],
+  ([taskId, next], prev) => {
+    const prevTaskId = prev?.[0];
+    if (taskId !== prevTaskId) {
+      isEchoSave = false;
+      lastSavedCuesRef = null;
+      localCues.value = next ? next.slice() : [];
+      hasUnsavedEdits.value = false;
+      savedNotice.value = false;
+      timeDrafts.value = {};
+      timeErrors.value = {};
+      return;
+    }
+    if (isEchoSave || (lastSavedCuesRef !== null && next === lastSavedCuesRef)) {
+      hasUnsavedEdits.value = false;
+      return;
+    }
     localCues.value = next ? next.slice() : [];
     hasUnsavedEdits.value = false;
     savedNotice.value = false;
@@ -231,11 +248,18 @@ function mergeWithNext(cueId: number): void {
   nextArr.splice(idx + 1, 1);
   localCues.value = nextArr;
 
-  if (timeErrors.value[nxt.id] || timeDrafts.value[nxt.id]) {
+  if (
+    timeErrors.value[cur.id] ||
+    timeErrors.value[nxt.id] ||
+    timeDrafts.value[cur.id] ||
+    timeDrafts.value[nxt.id]
+  ) {
     const errs = { ...timeErrors.value };
+    delete errs[cur.id];
     delete errs[nxt.id];
     timeErrors.value = errs;
     const drafts = { ...timeDrafts.value };
+    delete drafts[cur.id];
     delete drafts[nxt.id];
     timeDrafts.value = drafts;
   }
@@ -267,6 +291,7 @@ async function saveChanges(): Promise<void> {
     return;
   }
   saving.value = true;
+  isEchoSave = true;
   appStore.clearError();
   try {
     const doc: SubtitleDocument = {
@@ -276,6 +301,7 @@ async function saveChanges(): Promise<void> {
         props.hasWordTimestamps ||
         Boolean(taskStore.activeProofreadDoc?.doc.has_word_timestamps),
     };
+    lastSavedCuesRef = doc.cues;
     const tid = effectiveTaskId.value;
     if (tid) {
       if (taskStore.activeTaskId === tid) {
@@ -291,6 +317,8 @@ async function saveChanges(): Promise<void> {
     appStore.setError(err);
   } finally {
     saving.value = false;
+    await nextTick();
+    isEchoSave = false;
   }
 }
 </script>

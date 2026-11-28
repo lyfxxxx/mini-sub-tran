@@ -8,6 +8,7 @@ import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { useTaskStore } from '@/stores/useTaskStore';
+import type { TaskDetailDto } from '@/bindings';
 import { cloneData } from '@/utils/workflow';
 import SidebarNav from '@/components/SidebarNav.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
@@ -527,9 +528,16 @@ describe('Phase 3 Task 4 UI component gates', () => {
     await wrapper.get('[data-testid="proofread-search"]').setValue('');
     await nextTick();
 
+    // Even if cue 1 has an invalid time draft/error, Merge Next clears cur's stale draft/error and adopts cue 2's end_ms
+    await wrapper.get('[data-testid="cue-end-1"]').setValue('00:00.500');
+    await nextTick();
+    expect(wrapper.find('[data-testid="cue-time-error-1"]').exists()).toBe(true);
+
     // Merge cue 1 with cue 2 (4 -> 3 cues) and delete cue 4 (3 -> 2 cues)
     await wrapper.get('[data-testid="cue-merge-1"]').trigger('click');
     await nextTick();
+    expect(wrapper.find('[data-testid="cue-time-error-1"]').exists()).toBe(false);
+    expect((wrapper.get('[data-testid="cue-end-1"]').element as HTMLInputElement).value).toBe('00:07.600');
     expect(wrapper.findAll('[data-testid="cue-row"]')).toHaveLength(3);
 
     await wrapper.get('[data-testid="cue-delete-4"]').trigger('click');
@@ -794,5 +802,283 @@ describe('Phase 3 Task 4 UI component gates', () => {
       }),
     );
     expect(configStore.workflowPresets.some((p) => p.name === 'Custom Task Flow')).toBe(true);
+  });
+
+  it('regression 5: PipelineStepList clears global_context with empty string, preserves save toast, and guards stale step detail & smart_split diff', async () => {
+    const base = createMockApiClient();
+    const origUpdateSnapshot = base.updateTaskSnapshot.bind(base);
+    const updateSpy = vi.fn();
+    const detail = await base.getTaskDetail('task-1');
+    detail.task.global_context = 'Initial glossary';
+    setApiClient({
+      ...base,
+      getTaskDetail: async (id) => (id === 'task-1' ? cloneData(detail) : base.getTaskDetail(id)),
+      updateTaskSnapshot: async (req) => {
+        updateSpy(req);
+        const res = await origUpdateSnapshot(req);
+        detail.task = cloneData(res);
+        return res;
+      },
+      getStepDetail: async (taskId, nodeId) => {
+        if (nodeId === 'asr') {
+          throw new CoreClientError({ error_code: 'storage', params: { detail: 'step load failed' } });
+        }
+        if (nodeId === 'smart_split') {
+          return {
+            node_id: 'smart_split',
+            status: 'completed',
+            record: detail.node_runs[2],
+            input_doc: {
+              language: 'en',
+              has_word_timestamps: true,
+              cues: [
+                { id: 1, start_ms: 0, end_ms: 2000, source_text: 'Long one', target_text: null, words: null },
+              ],
+            },
+            output_doc: {
+              language: 'en',
+              has_word_timestamps: true,
+              cues: [
+                { id: 1, start_ms: 0, end_ms: 900, source_text: 'Split A', target_text: null, words: null },
+                { id: 2, start_ms: 900, end_ms: 1500, source_text: 'Split B', target_text: null, words: null },
+                { id: 3, start_ms: 1500, end_ms: 2000, source_text: 'Split C', target_text: null, words: null },
+              ],
+            },
+            cache_path: '/mock/cache/smart_split.json',
+          };
+        }
+        return base.getStepDetail(taskId, nodeId);
+      },
+    });
+
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(PipelineStepList);
+    await flushPromises();
+
+    // Clearing global_context must send "" (not null) and keep snapshotSavedToast visible after refresh
+    await wrapper.get('[data-testid="task-global-context"]').setValue('');
+    await wrapper.get('[data-testid="save-snapshot-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        global_context: '',
+      }),
+    );
+    expect(taskStore.activeTaskDetail?.task.global_context).toBeNull();
+    expect(wrapper.text()).toContain(useI18n().t('taskDetail.snapshotSaved'));
+
+    // Inspect smart_split: all 3 output cues must render even when input had only 1 cue
+    await wrapper.get('[data-testid="inspect-step-smart_split"]').trigger('click');
+    await flushPromises();
+    const diffText = wrapper.get('[data-testid="step-diff-comparison"]').text();
+    expect(diffText).toContain('Split A');
+    expect(diffText).toContain('Split B');
+    expect(diffText).toContain('Split C');
+
+    // Selecting failing step 'asr' must NOT show smart_split's stale details
+    await wrapper.get('[data-testid="inspect-step-asr"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="step-diff-comparison"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="step-detail-panel"]').text()).toContain(
+      useI18n().t('taskDetail.stepDetail.empty'),
+    );
+  });
+
+  it('regression 6: TaskDetailView keeps ProofreadTable saved badge, preserves unsaved edits across tabs via KeepAlive, and flushes snapshot on header Resume', async () => {
+    const base = createMockApiClient();
+    const preset = (await base.listWorkflowPresets())[1];
+    const created = await base.createTasks(
+      [
+        {
+          source_media_path: '/mock/media/resume_clip.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: preset.id,
+            preset_name: preset.name,
+            nodes: cloneData(preset.nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'Resume Clip',
+        },
+      ],
+      null,
+      true,
+    );
+    const taskId = created.task_ids[0];
+    const seededDetail = await base.getTaskDetail(taskId);
+    seededDetail.task.status = 'paused';
+
+    const origUpdateSnapshot = base.updateTaskSnapshot.bind(base);
+    const origRerun = base.rerunFromStep.bind(base);
+    const updateSpy = vi.fn();
+    const rerunSpy = vi.fn();
+    setApiClient({
+      ...base,
+      getTaskDetail: async (id) => (id === taskId ? cloneData(seededDetail) : base.getTaskDetail(id)),
+      updateTaskSnapshot: async (req) => {
+        updateSpy(req);
+        const updated = await origUpdateSnapshot(req);
+        seededDetail.task = cloneData(updated);
+        return updated;
+      },
+      rerunFromStep: async (tid, stepIdx, allowOverwrite) => {
+        rerunSpy(tid, stepIdx, allowOverwrite);
+        const res = await origRerun(tid, stepIdx, allowOverwrite);
+        const refreshed = await base.getTaskDetail(tid);
+        seededDetail.task = refreshed.task;
+        seededDetail.node_runs = refreshed.node_runs;
+        seededDetail.invalidated_from = refreshed.invalidated_from;
+        return res;
+      },
+    });
+
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    await configStore.loadAll();
+    await appStore.refreshHistory();
+    appStore.openTask(taskId);
+
+    const wrapper = mount(TaskDetailView);
+    await flushPromises();
+
+    // Edit Pipeline node toggle without saving yet
+    await wrapper.get('[data-testid="step-toggle-proofread_source"]').setValue(false);
+    await nextTick();
+
+    // Switch to Proofread, make edit, switch to Style & change slider, then switch back
+    await wrapper.get('[data-testid="tab-proofread"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="cue-target-1"]').setValue('保留未保存校对文字');
+
+    await wrapper.get('[data-testid="tab-style"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="style-primary-font-size"]').setValue('74');
+
+    // Back to Proofread: unsaved edit is still preserved by KeepAlive, and saving keeps savedNotice visible!
+    await wrapper.get('[data-testid="tab-proofread"]').trigger('click');
+    await nextTick();
+    expect((wrapper.get('[data-testid="cue-target-1"]').element as HTMLTextAreaElement).value).toBe(
+      '保留未保存校对文字',
+    );
+    await wrapper.get('[data-testid="save-proofread-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="proofread-saved-badge"]').exists()).toBe(true);
+
+    // Back to Style: slider value 74 is preserved by KeepAlive
+    await wrapper.get('[data-testid="tab-style"]').trigger('click');
+    await nextTick();
+    expect(
+      (wrapper.get('[data-testid="style-primary-font-size"]').element as HTMLInputElement).value,
+    ).toBe('74');
+
+    // Click Header Resume while on Style tab -> flushes pending Pipeline snapshot changes first!
+    await wrapper.get('[data-testid="task-resume-btn"]').trigger('click');
+    await flushPromises();
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(rerunSpy).toHaveBeenCalledWith(taskId, null, false);
+    expect(wrapper.find('[data-testid="resume-overwrite-modal"]').exists()).toBe(true);
+  });
+
+  it('regression 7: PipelineStepList renders pending (not invalidated) for a brand-new pending task with empty node_runs and invalidated_from = 0', async () => {
+    const base = createMockApiClient();
+    const preset = (await base.listWorkflowPresets())[1];
+    const pendingTask = await base.getTaskDetail('task-1');
+    const customPending: TaskDetailDto = {
+      task: {
+        ...pendingTask.task,
+        id: 'task-pending',
+        status: 'pending',
+        workflow_snapshot: {
+          preset_id: preset.id,
+          preset_name: preset.name,
+          nodes: cloneData(preset.nodes),
+        },
+      },
+      node_runs: [],
+      has_manual_proofread_edits: false,
+      invalidated_from: 0,
+    };
+
+    setApiClient({
+      ...base,
+      getTaskDetail: async (id) =>
+        id === 'task-pending' ? cloneData(customPending) : base.getTaskDetail(id),
+      getProofread: async (id) => ({
+        task_id: id,
+        doc: { cues: [], language: null, has_word_timestamps: false },
+        is_manual: false,
+      }),
+    });
+
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-pending');
+
+    const wrapper = mount(PipelineStepList);
+    await flushPromises();
+
+    const pendingLabel = useI18n().t('status.pending');
+    const staleLabel = useI18n().t('status.invalidated');
+    expect(wrapper.get('[data-testid="step-status-extract_audio"]').text()).toBe(pendingLabel);
+    expect(wrapper.get('[data-testid="step-status-asr"]').text()).toBe(pendingLabel);
+    expect(wrapper.get('[data-testid="step-status-translate"]').text()).toBe(pendingLabel);
+    expect(wrapper.text()).not.toContain(staleLabel);
+  });
+
+  it('regression 8: StylePreviewPanel drops stale renderPrecisePreview result after slider edit and resets state on task switch', async () => {
+    const base = createMockApiClient();
+    let resolvePrecise!: (url: string) => void;
+    const stalePrecisePromise = new Promise<string>((res) => {
+      resolvePrecise = res;
+    });
+
+    setApiClient({
+      ...base,
+      renderPrecisePreview: () => stalePrecisePromise,
+    });
+
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(StylePreviewPanel);
+    await flushPromises();
+
+    // Export once so exportedNotice appears on task-1
+    await wrapper.get('[data-testid="export-ass-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="export-notice"]').exists()).toBe(true);
+
+    // Start precise preview, then edit font size while renderPrecisePreview is in flight
+    await wrapper.get('[data-testid="precise-preview-btn"]').trigger('click');
+    await nextTick();
+    await wrapper.get('[data-testid="style-primary-font-size"]').setValue('82');
+    await nextTick();
+
+    // Resolving stale renderPrecisePreview must NOT hide the live CSS overlay!
+    resolvePrecise('data:image/svg+xml;charset=utf-8,stale-rendered-frame');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="preview-subtitle-overlay"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="preview-frame-img"]').attributes('src')).not.toContain(
+      'stale-rendered-frame',
+    );
+
+    // Switching to task-2 clears task-1's export notice and loads task-2 frame
+    await taskStore.selectTask('task-2');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="export-notice"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="preview-primary-line"]').text()).toContain('大家好');
+    expect(wrapper.get('[data-testid="style-alignment"]').findAll('option')).toHaveLength(9);
   });
 });

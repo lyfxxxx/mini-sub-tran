@@ -144,7 +144,18 @@ watch(
 
 watch(
   [() => effectiveTask.value?.id ?? null, effectiveCues],
-  ([, cues]) => {
+  ([taskId, cues], prev) => {
+    const prevTaskId = prev?.[0];
+    if (taskId !== prevTaskId) {
+      ++preciseLoadSeq;
+      precisePreviewUrl.value = null;
+      renderingPrecise.value = false;
+      rawFrameUrl.value = null;
+      selectedCueId.value = null;
+      exportedNotice.value = null;
+      templateSavedToast.value = false;
+      newTemplateName.value = '';
+    }
     if (!cues.length) {
       selectedCueId.value = null;
       return;
@@ -252,8 +263,16 @@ async function loadRawFrame(): Promise<void> {
 
 watch(
   [() => effectiveTask.value?.id ?? null, selectedCueId],
-  () => {
+  ([taskId], prev) => {
+    const prevTaskId = prev?.[0];
+    ++preciseLoadSeq;
     precisePreviewUrl.value = null;
+    renderingPrecise.value = false;
+    if (taskId !== prevTaskId) {
+      exportedNotice.value = null;
+      templateSavedToast.value = false;
+      newTemplateName.value = '';
+    }
     void loadRawFrame();
   },
   { immediate: true },
@@ -262,7 +281,9 @@ watch(
 watch(
   activeStyle,
   () => {
+    ++preciseLoadSeq;
     precisePreviewUrl.value = null;
+    renderingPrecise.value = false;
   },
   { deep: true },
 );
@@ -272,8 +293,10 @@ function selectTemplate(templateId: string): void {
   if (!found) {
     return;
   }
+  ++preciseLoadSeq;
   activeStyle.value = cloneData(found);
   precisePreviewUrl.value = null;
+  renderingPrecise.value = false;
   templateSavedToast.value = false;
 }
 
@@ -891,11 +914,13 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
               data-testid="style-alignment"
               class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink"
             >
-              <option :value="1">{{ t('styleExport.alignmentOptions.1') }}</option>
-              <option :value="2">{{ t('styleExport.alignmentOptions.2') }}</option>
-              <option :value="3">{{ t('styleExport.alignmentOptions.3') }}</option>
-              <option :value="5">{{ t('styleExport.alignmentOptions.5') }}</option>
-              <option :value="8">{{ t('styleExport.alignmentOptions.8') }}</option>
+              <option
+                v-for="pos in [1, 2, 3, 4, 5, 6, 7, 8, 9]"
+                :key="pos"
+                :value="pos"
+              >
+                {{ pos }} · {{ t(`styleExport.alignmentOptions.${pos}`) }}
+              </option>
             </select>
           </label>
 

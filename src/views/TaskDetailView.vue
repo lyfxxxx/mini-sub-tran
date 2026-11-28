@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, ref, watch, type Ref } from 'vue';
 import { AlertTriangle, ArrowLeft, Pause, Play } from 'lucide-vue-next';
 import { CoreClientError } from '@/api/client';
 import PipelineStepList from '@/components/PipelineStepList.vue';
@@ -12,6 +12,11 @@ import { formatMediaDuration, statusBadgeClass } from '@/utils/format';
 
 type DetailTab = 'pipeline' | 'proofread' | 'style';
 
+interface PipelineExposedApi {
+  hasUnsavedChanges: Ref<boolean> | boolean;
+  flushPendingSnapshot: () => Promise<boolean>;
+}
+
 const { t } = useI18n();
 const appStore = useAppStore();
 const taskStore = useTaskStore();
@@ -19,6 +24,13 @@ const taskStore = useTaskStore();
 const activeTab = ref<DetailTab>('pipeline');
 const togglingExecution = ref(false);
 const resumeConfirmOpen = ref(false);
+let pipelineExposed: PipelineExposedApi | null = null;
+
+function registerPipelineRef(el: unknown): void {
+  if (el && typeof el === 'object' && 'flushPendingSnapshot' in el) {
+    pipelineExposed = el as PipelineExposedApi;
+  }
+}
 
 const task = computed(() => taskStore.activeTaskDetail?.task ?? null);
 const proofreadDoc = computed(() => taskStore.activeProofreadDoc);
@@ -28,6 +40,7 @@ watch(
   async (taskId, prevTaskId) => {
     if (taskId !== prevTaskId) {
       activeTab.value = 'pipeline';
+      pipelineExposed = null;
     }
     try {
       await taskStore.selectTask(taskId);
@@ -65,6 +78,12 @@ async function handleResume(allowOverwrite = false): Promise<void> {
   togglingExecution.value = true;
   appStore.clearError();
   try {
+    if (!allowOverwrite && pipelineExposed) {
+      const ok = await pipelineExposed.flushPendingSnapshot();
+      if (!ok) {
+        return;
+      }
+    }
     try {
       await taskStore.rerunFromStep(null, allowOverwrite);
       resumeConfirmOpen.value = false;
@@ -239,23 +258,31 @@ async function handleResume(allowOverwrite = false): Promise<void> {
       </header>
 
       <!-- Tab Content -->
-      <PipelineStepList v-if="activeTab === 'pipeline'" />
+      <KeepAlive>
+        <PipelineStepList
+          v-if="activeTab === 'pipeline'"
+          :key="`pipeline-${task.id}`"
+          :ref="registerPipelineRef"
+        />
 
-      <ProofreadTable
-        v-else-if="activeTab === 'proofread'"
-        :cues="proofreadDoc?.doc.cues"
-        :task-id="task.id"
-        :language="proofreadDoc?.doc.language ?? task.source_language"
-        :has-word-timestamps="proofreadDoc?.doc.has_word_timestamps ?? false"
-        :is-manual="proofreadDoc?.is_manual ?? false"
-        :disabled="task.status === 'running'"
-      />
+        <ProofreadTable
+          v-else-if="activeTab === 'proofread'"
+          :key="`proofread-${task.id}`"
+          :cues="proofreadDoc?.doc.cues"
+          :task-id="task.id"
+          :language="proofreadDoc?.doc.language ?? task.source_language"
+          :has-word-timestamps="proofreadDoc?.doc.has_word_timestamps ?? false"
+          :is-manual="proofreadDoc?.is_manual ?? false"
+          :disabled="task.status === 'running'"
+        />
 
-      <StylePreviewPanel
-        v-else
-        :task="task"
-        :cues="proofreadDoc?.doc.cues"
-      />
+        <StylePreviewPanel
+          v-else
+          :key="`style-${task.id}`"
+          :task="task"
+          :cues="proofreadDoc?.doc.cues"
+        />
+      </KeepAlive>
 
       <!-- Header Resume Proofread Overwrite Confirmation Modal -->
       <div

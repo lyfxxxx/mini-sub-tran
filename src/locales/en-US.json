@@ -243,8 +243,12 @@
       "1": "Bottom Left",
       "2": "Bottom Center",
       "3": "Bottom Right",
+      "4": "Middle Left",
       "5": "Middle Center",
-      "8": "Top Center"
+      "6": "Middle Right",
+      "7": "Top Left",
+      "8": "Top Center",
+      "9": "Top Right"
     },
     "saveTemplateAction": "Save",
     "exportJobStatus": "Export Jobs",
