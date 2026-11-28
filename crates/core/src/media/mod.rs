@@ -1,5 +1,9 @@
+pub mod encoders;
+pub mod fonts;
 pub mod probe;
 
+pub use encoders::{detect_available_encoders, parse_encoders_output, HardwareEncoder};
+pub use fonts::{detect_system_fonts, resolve_default_cjk_font, SystemFont};
 pub use probe::probe_media;
 
 use crate::error::{CoreError, CoreResult};
