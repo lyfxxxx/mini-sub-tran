@@ -1,0 +1,17 @@
+# Build & Dependencies
+/target/
+/node_modules/
+/dist/
+/src-tauri/target/
+/src-tauri/gen/
+
+# Secrets & Live E2E local config
+.env
+.env.local
+.env.live.local
+
+# Tooling & OS
+.superpowers/
+.DS_Store
+Thumbs.db
+*.log
