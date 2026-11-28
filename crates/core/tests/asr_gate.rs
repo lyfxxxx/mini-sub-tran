@@ -658,6 +658,213 @@ async fn cloud_asr_handles_format_fallback_vtt_and_missing_vulkan_fallback() {
 }
 
 #[tokio::test]
+async fn cloud_asr_handles_silent_and_instrumental_chunks_without_failing() {
+    let ffmpeg = resolve_system_ffmpeg().expect("system ffmpeg required");
+    let temp = tempfile::tempdir().unwrap();
+    let short_wav = temp.path().join("silent.wav");
+    let long_wav = temp.path().join("instrumental_middle.wav");
+    generate_test_wav(&ffmpeg, &short_wav, 2);
+    generate_test_wav(&ffmpeg, &long_wav, 22);
+
+    let server = MockHttpServer::start().await;
+
+    // 1. Single silent verbose_json response succeeds with 0 cues.
+    server.register_asr(
+        "/silent-json/audio/transcriptions",
+        MockAsrResponse::VerboseJson {
+            language: Some("en".to_string()),
+            duration: 2.0,
+            text: String::new(),
+            segments: vec![],
+            words: vec![],
+        },
+    );
+    let silent_json_client = CloudAsrClient::new(
+        cloud_asr_config(server.url("/silent-json")),
+        "sk-silent-json".to_string(),
+        ffmpeg.clone(),
+        None,
+    )
+    .unwrap();
+    let silent_json_out = silent_json_client
+        .transcribe(&short_wav, None, CancellationToken::new(), Arc::new(|_| {}))
+        .await
+        .expect("silent verbose_json should succeed with empty cues");
+    assert!(silent_json_out.document.cues.is_empty());
+    assert_eq!(silent_json_out.detected_language.as_deref(), Some("en"));
+
+    // 2. Single silent WEBVTT response succeeds with 0 cues.
+    server.register_asr(
+        "/silent-vtt/audio/transcriptions",
+        MockAsrResponse::Vtt("WEBVTT\n\n".to_string()),
+    );
+    let silent_vtt_client = CloudAsrClient::new(
+        cloud_asr_config(server.url("/silent-vtt")),
+        "sk-silent-vtt".to_string(),
+        ffmpeg.clone(),
+        None,
+    )
+    .unwrap();
+    let silent_vtt_out = silent_vtt_client
+        .transcribe(&short_wav, None, CancellationToken::new(), Arc::new(|_| {}))
+        .await
+        .expect("silent WEBVTT should succeed with empty cues");
+    assert!(silent_vtt_out.document.cues.is_empty());
+
+    // 3. Single silent empty SRT response (after 400 rejecting verbose_json) succeeds with 0 cues.
+    server.register_asr_sequence(
+        "/silent-srt/audio/transcriptions",
+        vec![
+            MockAsrResponse::StatusError {
+                status: StatusCode::BAD_REQUEST,
+                body: r#"{"error":{"message":"response_format 'verbose_json' is not supported"}}"#
+                    .to_string(),
+            },
+            MockAsrResponse::Srt(String::new()),
+        ],
+    );
+    let silent_srt_client = CloudAsrClient::new(
+        cloud_asr_config(server.url("/silent-srt")),
+        "sk-silent-srt".to_string(),
+        ffmpeg.clone(),
+        None,
+    )
+    .unwrap();
+    let silent_srt_out = silent_srt_client
+        .transcribe(&short_wav, None, CancellationToken::new(), Arc::new(|_| {}))
+        .await
+        .expect("silent empty SRT should succeed with empty cues");
+    assert!(silent_srt_out.document.cues.is_empty());
+
+    // 4. Multi-chunk audio where middle chunk is silent/instrumental preserves spoken chunks intact.
+    server.register_asr_sequence(
+        "/mixed-silent/audio/transcriptions",
+        vec![
+            MockAsrResponse::VerboseJson {
+                language: Some("en".to_string()),
+                duration: 7.833,
+                text: "Opening spoken line.".to_string(),
+                segments: vec![MockAsrSegment {
+                    id: 0,
+                    start: 0.5,
+                    end: 3.5,
+                    text: "Opening spoken line.".to_string(),
+                    words: None,
+                }],
+                words: vec![
+                    MockAsrWord {
+                        word: "Opening".into(),
+                        start: 0.5,
+                        end: 1.4,
+                    },
+                    MockAsrWord {
+                        word: "spoken".into(),
+                        start: 1.5,
+                        end: 2.4,
+                    },
+                    MockAsrWord {
+                        word: "line.".into(),
+                        start: 2.5,
+                        end: 3.5,
+                    },
+                ],
+            },
+            MockAsrResponse::VerboseJson {
+                language: Some("en".to_string()),
+                duration: 8.334,
+                text: String::new(),
+                segments: vec![],
+                words: vec![],
+            },
+            MockAsrResponse::VerboseJson {
+                language: Some("en".to_string()),
+                duration: 7.833,
+                text: "Closing spoken line.".to_string(),
+                segments: vec![MockAsrSegment {
+                    id: 0,
+                    start: 1.2,
+                    end: 4.5,
+                    text: "Closing spoken line.".to_string(),
+                    words: None,
+                }],
+                words: vec![
+                    MockAsrWord {
+                        word: "Closing".into(),
+                        start: 1.2,
+                        end: 2.2,
+                    },
+                    MockAsrWord {
+                        word: "spoken".into(),
+                        start: 2.3,
+                        end: 3.3,
+                    },
+                    MockAsrWord {
+                        word: "line.".into(),
+                        start: 3.4,
+                        end: 4.5,
+                    },
+                ],
+            },
+        ],
+    );
+    let mixed_client = CloudAsrClient::new(
+        cloud_asr_config(server.url("/mixed-silent")),
+        "sk-mixed-silent".to_string(),
+        ffmpeg.clone(),
+        None,
+    )
+    .unwrap()
+    .with_chunk_limit_bytes(60 * 1024)
+    .with_overlap_ms(1000);
+    let mixed_out = mixed_client
+        .transcribe(&long_wav, None, CancellationToken::new(), Arc::new(|_| {}))
+        .await
+        .expect("multi-chunk with silent middle chunk should succeed");
+    assert_eq!(
+        server
+            .recorded_asr_requests("/mixed-silent/audio/transcriptions")
+            .len(),
+        3
+    );
+    let mixed_texts: Vec<&str> = mixed_out
+        .document
+        .cues
+        .iter()
+        .map(|c| c.source_text.as_str())
+        .collect();
+    assert_eq!(
+        mixed_texts,
+        vec!["Opening spoken line.", "Closing spoken line."]
+    );
+    assert!(mixed_out.document.has_word_timestamps);
+    assert!(mixed_out.document.cues[1].start_ms >= 15_000);
+
+    // 5. Text-only endpoint with non-empty text & empty segments is STILL rejected.
+    server.register_asr(
+        "/text-only-empty-segs/audio/transcriptions",
+        MockAsrResponse::VerboseJson {
+            language: Some("en".to_string()),
+            duration: 2.0,
+            text: "spoken text without timestamps".to_string(),
+            segments: vec![],
+            words: vec![],
+        },
+    );
+    let text_only_segs_client = CloudAsrClient::new(
+        cloud_asr_config(server.url("/text-only-empty-segs")),
+        "sk-text-only".to_string(),
+        ffmpeg,
+        None,
+    )
+    .unwrap();
+    let err = text_only_segs_client
+        .transcribe(&short_wav, None, CancellationToken::new(), Arc::new(|_| {}))
+        .await
+        .unwrap_err();
+    assert_eq!(err, CoreError::UnsupportedAsrNoTimestamps);
+}
+
+#[tokio::test]
 async fn local_whisper_parses_word_timestamps_progress_and_falls_back_from_vulkan_to_cpu() {
     let _guard = env_lock().lock().await;
     let _clear_fail = ScopedEnvVar::remove("FAKE_WHISPER_FAIL_VULKAN");

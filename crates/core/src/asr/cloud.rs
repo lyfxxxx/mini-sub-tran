@@ -125,7 +125,6 @@ impl CloudAsrClient {
                 "probe.wav".to_string(),
                 "audio/wav",
                 None,
-                true,
                 &cancel,
             )
             .await?;
@@ -220,7 +219,6 @@ impl CloudAsrClient {
                     file_name,
                     "audio/mpeg",
                     source_lang,
-                    false,
                     &cancel,
                 )
                 .await?;
@@ -339,13 +337,11 @@ impl CloudAsrClient {
         file_name: String,
         mime_str: &'static str,
         source_lang: Option<&str>,
-        allow_empty_segments: bool,
         cancel: &CancellationToken,
     ) -> CoreResult<(SubtitleDocument, TimestampGranularity, Option<String>)> {
         self.send_with_format_fallback(
             UploadSource::Bytes(&bytes, &file_name, mime_str),
             source_lang,
-            allow_empty_segments,
             cancel,
         )
         .await
@@ -357,13 +353,11 @@ impl CloudAsrClient {
         file_name: String,
         mime_str: &'static str,
         source_lang: Option<&str>,
-        allow_empty_segments: bool,
         cancel: &CancellationToken,
     ) -> CoreResult<(SubtitleDocument, TimestampGranularity, Option<String>)> {
         self.send_with_format_fallback(
             UploadSource::File(file_path, &file_name, mime_str),
             source_lang,
-            allow_empty_segments,
             cancel,
         )
         .await
@@ -373,14 +367,13 @@ impl CloudAsrClient {
         &self,
         source: UploadSource<'_>,
         source_lang: Option<&str>,
-        allow_empty_segments: bool,
         cancel: &CancellationToken,
     ) -> CoreResult<(SubtitleDocument, TimestampGranularity, Option<String>)> {
         let mut mode = UploadMode::VerboseJsonWithWords;
         loop {
             let part = source.build_part().await?;
             match self
-                .execute_single_upload(part, mode, source_lang, allow_empty_segments, cancel)
+                .execute_single_upload(part, mode, source_lang, cancel)
                 .await
             {
                 Ok(parsed) => return Ok(parsed),
@@ -397,7 +390,6 @@ impl CloudAsrClient {
         file_part: Part,
         mode: UploadMode,
         source_lang: Option<&str>,
-        allow_empty_segments: bool,
         cancel: &CancellationToken,
     ) -> Result<(SubtitleDocument, TimestampGranularity, Option<String>), UploadOutcome> {
         if cancel.is_cancelled() {
@@ -476,7 +468,7 @@ impl CloudAsrClient {
             )));
         }
 
-        if matches!(mode, UploadMode::Srt) && allow_empty_segments && body.trim().is_empty() {
+        if matches!(mode, UploadMode::Srt) && body.trim().is_empty() {
             return Ok((
                 SubtitleDocument {
                     cues: Vec::new(),
@@ -488,7 +480,7 @@ impl CloudAsrClient {
             ));
         }
 
-        parse_cloud_asr_response(&body, allow_empty_segments).map_err(UploadOutcome::Fatal)
+        parse_cloud_asr_response(&body).map_err(UploadOutcome::Fatal)
     }
 }
 
@@ -892,7 +884,6 @@ fn plan_overlapping_windows(
 
 pub(crate) fn parse_cloud_asr_response(
     body: &str,
-    allow_empty_segments: bool,
 ) -> CoreResult<(SubtitleDocument, TimestampGranularity, Option<String>)> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -900,14 +891,11 @@ pub(crate) fn parse_cloud_asr_response(
     }
 
     if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
-        return parse_verbose_json_object(&obj, allow_empty_segments);
+        return parse_verbose_json_object(&obj);
     }
 
     if trimmed.starts_with("WEBVTT") {
         let cues = parse_vtt_cues(trimmed)?;
-        if cues.is_empty() && !allow_empty_segments {
-            return Err(CoreError::UnsupportedAsrNoTimestamps);
-        }
         return Ok((
             SubtitleDocument {
                 cues,
@@ -921,9 +909,6 @@ pub(crate) fn parse_cloud_asr_response(
 
     if trimmed.contains("-->") {
         let mut doc = parse_srt(trimmed).map_err(|_| CoreError::UnsupportedAsrNoTimestamps)?;
-        if doc.cues.is_empty() && !allow_empty_segments {
-            return Err(CoreError::UnsupportedAsrNoTimestamps);
-        }
         doc.has_word_timestamps = false;
         return Ok((doc, TimestampGranularity::Segment, None));
     }
@@ -933,7 +918,6 @@ pub(crate) fn parse_cloud_asr_response(
 
 fn parse_verbose_json_object(
     obj: &serde_json::Map<String, Value>,
-    allow_empty_segments: bool,
 ) -> CoreResult<(SubtitleDocument, TimestampGranularity, Option<String>)> {
     let has_segments_key = obj.get("segments").and_then(Value::as_array).is_some();
     let has_words_key = obj.get("words").and_then(Value::as_array).is_some();
@@ -1014,7 +998,7 @@ fn parse_verbose_json_object(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if !plain_text.is_empty() || !allow_empty_segments {
+        if !plain_text.is_empty() {
             return Err(CoreError::UnsupportedAsrNoTimestamps);
         }
         let gran = if has_words_key {
@@ -1623,7 +1607,7 @@ mod tests {
             ]
         }"#;
 
-        let (doc, gran, lang) = parse_cloud_asr_response(openai_words_json, false).unwrap();
+        let (doc, gran, lang) = parse_cloud_asr_response(openai_words_json).unwrap();
         assert_eq!(gran, TimestampGranularity::Word);
         assert!(doc.has_word_timestamps);
         assert_eq!(lang.as_deref(), Some("en"));
@@ -1652,8 +1636,7 @@ mod tests {
                 { "id": 0, "start": 0.25, "end": 2.50, "text": " こんにちは " }
             ]
         }"#;
-        let (seg_doc, seg_gran, seg_lang) =
-            parse_cloud_asr_response(segment_only_json, false).unwrap();
+        let (seg_doc, seg_gran, seg_lang) = parse_cloud_asr_response(segment_only_json).unwrap();
         assert_eq!(seg_gran, TimestampGranularity::Segment);
         assert!(!seg_doc.has_word_timestamps);
         assert_eq!(seg_lang.as_deref(), Some("ja"));
@@ -1666,7 +1649,7 @@ mod tests {
     #[test]
     fn parse_srt_and_vtt_segment_only_responses() {
         let srt = "1\n00:00:00,500 --> 00:00:02,000\nFirst line\n\n2\n00:00:02,500 --> 00:00:04,000\nSecond line\n";
-        let (srt_doc, srt_gran, _) = parse_cloud_asr_response(srt, false).unwrap();
+        let (srt_doc, srt_gran, _) = parse_cloud_asr_response(srt).unwrap();
         assert_eq!(srt_gran, TimestampGranularity::Segment);
         assert!(!srt_doc.has_word_timestamps);
         assert_eq!(srt_doc.cues.len(), 2);
@@ -1674,7 +1657,7 @@ mod tests {
         assert_eq!(srt_doc.cues[1].end_ms, 4000);
 
         let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.250\nWebVTT cue one\n\n00:04.000 --> 00:06.500\nWebVTT cue two\n";
-        let (vtt_doc, vtt_gran, _) = parse_cloud_asr_response(vtt, false).unwrap();
+        let (vtt_doc, vtt_gran, _) = parse_cloud_asr_response(vtt).unwrap();
         assert_eq!(vtt_gran, TimestampGranularity::Segment);
         assert!(!vtt_doc.has_word_timestamps);
         assert_eq!(vtt_doc.cues.len(), 2);
@@ -1691,7 +1674,7 @@ mod tests {
             r#"{"text": "spoken words without timestamps", "segments": []}"#,
             "plain text response without timestamps",
         ] {
-            let err = parse_cloud_asr_response(payload, false).unwrap_err();
+            let err = parse_cloud_asr_response(payload).unwrap_err();
             assert_eq!(
                 err,
                 CoreError::UnsupportedAsrNoTimestamps,
@@ -1700,16 +1683,44 @@ mod tests {
         }
 
         // Connectivity probe with silent WAV also rejects text-only JSON without segments/words keys
-        let err = parse_cloud_asr_response(r#"{"text": "hello"}"#, true).unwrap_err();
+        let err = parse_cloud_asr_response(r#"{"text": "hello"}"#).unwrap_err();
         assert_eq!(err, CoreError::UnsupportedAsrNoTimestamps);
 
         // Connectivity probe with explicit empty segments/words keys succeeds
         let (_, probe_gran, _) = parse_cloud_asr_response(
             r#"{"task":"transcribe","language":"en","duration":0.5,"text":"","segments":[],"words":[]}"#,
-            true,
         )
         .unwrap();
         assert_eq!(probe_gran, TimestampGranularity::Word);
+    }
+
+    #[test]
+    fn accepts_silent_timestamped_responses_while_still_rejecting_text_only() {
+        for silent_payload in [
+            r#"{"task":"transcribe","language":"en","duration":8.0,"text":"","segments":[],"words":[]}"#,
+            r#"{"language":"en","duration":8.0,"text":"","segments":[]}"#,
+            "WEBVTT\n\n",
+        ] {
+            let (doc, _, _) = parse_cloud_asr_response(silent_payload).unwrap_or_else(|e| {
+                panic!("expected silent payload to succeed: {silent_payload}: {e:?}")
+            });
+            assert!(doc.cues.is_empty());
+        }
+
+        for text_only_payload in [
+            r#"{"text": "hello"}"#,
+            r#"{"text": ""}"#,
+            r#"{"text": "", "segments": null}"#,
+            r#"{"text": "spoken words", "segments": []}"#,
+            "plain text",
+        ] {
+            let err = parse_cloud_asr_response(text_only_payload).unwrap_err();
+            assert_eq!(
+                err,
+                CoreError::UnsupportedAsrNoTimestamps,
+                "must reject text-only payload: {text_only_payload}"
+            );
+        }
     }
 
     #[test]
