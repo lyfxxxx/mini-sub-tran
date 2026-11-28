@@ -1,8 +1,10 @@
 pub mod error;
 pub mod models;
+pub mod storage;
 
 pub use error::{sanitize_secret_text, CoreError, CoreErrorPayload, CoreResult};
 pub use models::*;
+pub use storage::*;
 pub use tokio_util::sync::CancellationToken;
 
 /// Computes lowercase hexadecimal SHA-256 digest for arbitrary bytes.
