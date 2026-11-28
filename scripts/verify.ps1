@@ -1,0 +1,115 @@
+param(
+    [ValidateSet("1", "2", "3", "all")]
+    [string]$Phase = "1",
+
+    [ValidateSet("fast", "full")]
+    [string]$Mode = "full"
+)
+
+$ErrorActionPreference = "Continue"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $RepoRoot
+
+try {
+    $CargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+    if ((Test-Path $CargoBin) -and (-not ($env:PATH -split ';' | Where-Object { $_ -eq $CargoBin }))) {
+        $env:PATH = "$CargoBin;$env:PATH"
+    }
+
+    function Invoke-GateStep {
+        param(
+            [string]$Name,
+            [scriptblock]$Command
+        )
+        & $Command
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -ne 0) {
+            Write-Host "[FAIL] $Name (exit code $exitCode)"
+            exit $exitCode
+        }
+        Write-Host "[PASS] $Name"
+    }
+
+    function Assert-CoreZeroTauriDep {
+        $treeLines = & cargo tree -p mini-sub-core 2>&1
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -ne 0) {
+            $treeLines | ForEach-Object { Write-Host $_ }
+            Write-Host "[FAIL] G1-1 core-zero-tauri-dep (cargo tree exited with $exitCode)"
+            exit $exitCode
+        }
+
+        $crateLines = $treeLines | ForEach-Object { ($_ -as [string]) -replace '\s+\([^)]+\)$', '' }
+        $tauriHits = $crateLines | Where-Object { $_ -match '(?i)\btauri(-|\b)' }
+        if ($tauriHits) {
+            Write-Host "[FAIL] G1-1 core-zero-tauri-dep: forbidden tauri dependency detected:"
+            $tauriHits | ForEach-Object { Write-Host "  $_" }
+            exit 1
+        }
+        Write-Host "[PASS] G1-1 core-zero-tauri-dep"
+    }
+
+    function Invoke-Phase1 {
+        Assert-CoreZeroTauriDep
+        Invoke-GateStep "cargo fmt --check" { & cargo fmt --all -- --check }
+        Invoke-GateStep "cargo clippy" { & cargo clippy --workspace --all-targets -- -D warnings }
+        Invoke-GateStep "cargo test -p mini-sub-core" { & cargo test -p mini-sub-core }
+    }
+
+    function Invoke-Phase2 {
+        Invoke-GateStep "cargo build -p fake-whisper" { & cargo build -p fake-whisper }
+        Invoke-GateStep "gate_phase2_pipeline" { & cargo test -p mini-sub-core --test gate_phase2_pipeline }
+    }
+
+    function Invoke-Phase3 {
+        Invoke-GateStep "G3-1 specta bindings" { & cargo test -p mini-sub-tran-app export_typescript_bindings }
+        Invoke-GateStep "pnpm typecheck" { & pnpm.cmd typecheck }
+        Invoke-GateStep "pnpm test:unit" { & pnpm.cmd test:unit }
+        Invoke-GateStep "pnpm test:e2e" { & pnpm.cmd test:e2e }
+        Invoke-GateStep "pnpm build" { & pnpm.cmd build }
+    }
+
+    function Invoke-PhaseAll {
+        Invoke-GateStep "G4-1 verify-manifest" { & node scripts/verify-manifest.mjs assets/manifest.example.json }
+        if (-not (Test-Path "LICENSES/GPL-2.0.txt") -or ((Get-Item "LICENSES/GPL-2.0.txt").Length -eq 0)) {
+            Write-Host "[FAIL] license-gpl-2.0: LICENSES/GPL-2.0.txt missing or empty"
+            exit 1
+        }
+        Write-Host "[PASS] license-gpl-2.0"
+        Invoke-GateStep "cargo check --workspace" { & cargo check --workspace }
+    }
+
+    if ($Mode -eq "fast") {
+        Assert-CoreZeroTauriDep
+        Invoke-GateStep "cargo test --lib" { & cargo test -p mini-sub-core --lib }
+        if (Test-Path "package.json") {
+            Invoke-GateStep "pnpm test:unit" { & pnpm.cmd test:unit }
+        }
+        exit 0
+    }
+
+    switch ($Phase) {
+        "1" {
+            Invoke-Phase1
+        }
+        "2" {
+            Invoke-Phase1
+            Invoke-Phase2
+        }
+        "3" {
+            Invoke-Phase1
+            Invoke-Phase2
+            Invoke-Phase3
+        }
+        "all" {
+            Invoke-Phase1
+            Invoke-Phase2
+            Invoke-Phase3
+            Invoke-PhaseAll
+        }
+    }
+    exit 0
+}
+finally {
+    Pop-Location
+}
