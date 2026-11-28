@@ -1,11 +1,12 @@
-use axum::body::{Body, Bytes};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::Request;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::MethodRouter;
 use axum::Router;
 use futures_util::stream;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -66,6 +67,65 @@ pub struct RecordedDownloadRequest {
     pub range_header: Option<String>,
 }
 
+/// Word entry returned in mock Cloud ASR `verbose_json` responses.
+#[derive(Debug, Clone, Serialize)]
+pub struct MockAsrWord {
+    pub word: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Segment entry returned in mock Cloud ASR `verbose_json` responses.
+#[derive(Debug, Clone, Serialize)]
+pub struct MockAsrSegment {
+    pub id: u32,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<MockAsrWord>>,
+}
+
+/// Programmable Cloud ASR mock response modes for `/audio/transcriptions` endpoints.
+#[derive(Debug, Clone)]
+pub enum MockAsrResponse {
+    VerboseJson {
+        language: Option<String>,
+        duration: f64,
+        text: String,
+        segments: Vec<MockAsrSegment>,
+        words: Vec<MockAsrWord>,
+    },
+    Srt(String),
+    Vtt(String),
+    TextOnly {
+        text: String,
+    },
+    StatusError {
+        status: StatusCode,
+        body: String,
+    },
+    Delayed {
+        delay: Duration,
+        inner: Box<MockAsrResponse>,
+    },
+}
+
+/// Captured multipart Cloud ASR upload request for assertions in tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedAsrRequest {
+    pub path: String,
+    pub authorization: Option<String>,
+    pub model: Option<String>,
+    pub response_format: Option<String>,
+    pub language: Option<String>,
+    pub timestamp_granularities: Vec<String>,
+    pub file_name: Option<String>,
+    pub file_content_type: Option<String>,
+    pub file_size: usize,
+    pub file_bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 struct DownloadRouteEntry {
     options: DownloadRouteOptions,
@@ -78,6 +138,18 @@ struct MockDownloadRegistry {
     requests: Vec<RecordedDownloadRequest>,
 }
 
+#[derive(Debug, Clone)]
+struct AsrRouteEntry {
+    queue: VecDeque<MockAsrResponse>,
+    fallback: MockAsrResponse,
+}
+
+#[derive(Debug, Default)]
+struct MockAsrRegistry {
+    routes: HashMap<String, AsrRouteEntry>,
+    requests: Vec<RecordedAsrRequest>,
+}
+
 /// Alias matching plan terminology (`MockServer::start`).
 pub type MockServer = MockHttpServer;
 
@@ -85,6 +157,7 @@ pub type MockServer = MockHttpServer;
 pub struct MockHttpServerBuilder {
     router: Router,
     registry: Arc<Mutex<MockDownloadRegistry>>,
+    asr_registry: Arc<Mutex<MockAsrRegistry>>,
 }
 
 impl Default for MockHttpServerBuilder {
@@ -98,6 +171,7 @@ impl MockHttpServerBuilder {
         Self {
             router: Router::new(),
             registry: Arc::new(Mutex::new(MockDownloadRegistry::default())),
+            asr_registry: Arc::new(Mutex::new(MockAsrRegistry::default())),
         }
     }
 
@@ -125,13 +199,22 @@ impl MockHttpServerBuilder {
         self
     }
 
+    /// Registers a mock Cloud ASR endpoint before starting the server.
+    pub fn with_asr(self, path: impl Into<String>, response: MockAsrResponse) -> Self {
+        insert_asr_route(&self.asr_registry, path.into(), vec![response]);
+        self
+    }
+
     /// Binds `127.0.0.1:0` and launches the local mock HTTP server in the background.
     pub async fn start(self) -> MockHttpServer {
         let registry = self.registry;
-        let registry_for_fallback = Arc::clone(&registry);
+        let asr_registry = self.asr_registry;
+        let dl_for_fallback = Arc::clone(&registry);
+        let asr_for_fallback = Arc::clone(&asr_registry);
         let app = self.router.fallback(move |request: Request| {
-            let reg = Arc::clone(&registry_for_fallback);
-            async move { handle_registered_download(reg, request).await }
+            let dl_reg = Arc::clone(&dl_for_fallback);
+            let asr_reg = Arc::clone(&asr_for_fallback);
+            async move { handle_fallback(dl_reg, asr_reg, request).await }
         });
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -152,6 +235,7 @@ impl MockHttpServerBuilder {
         MockHttpServer {
             addr,
             registry,
+            asr_registry,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         }
@@ -162,6 +246,7 @@ impl MockHttpServerBuilder {
 pub struct MockHttpServer {
     addr: SocketAddr,
     registry: Arc<Mutex<MockDownloadRegistry>>,
+    asr_registry: Arc<Mutex<MockAsrRegistry>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -240,6 +325,38 @@ impl MockHttpServer {
             .requests
             .clone()
     }
+
+    /// Registers or replaces a Cloud ASR endpoint returning `response` for every POST to `path`.
+    pub fn register_asr(&self, path: impl Into<String>, response: MockAsrResponse) {
+        insert_asr_route(&self.asr_registry, path.into(), vec![response]);
+    }
+
+    /// Registers or replaces a Cloud ASR endpoint returning `responses` in sequence (repeating the last).
+    pub fn register_asr_sequence(&self, path: impl Into<String>, responses: Vec<MockAsrResponse>) {
+        insert_asr_route(&self.asr_registry, path.into(), responses);
+    }
+
+    /// Returns all recorded Cloud ASR multipart requests targeting `path`.
+    pub fn recorded_asr_requests(&self, path: &str) -> Vec<RecordedAsrRequest> {
+        let normalized = normalize_route_path(path);
+        self.asr_registry
+            .lock()
+            .expect("mock asr registry lock")
+            .requests
+            .iter()
+            .filter(|req| req.path == normalized)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns all recorded Cloud ASR multipart requests across all paths.
+    pub fn all_asr_requests(&self) -> Vec<RecordedAsrRequest> {
+        self.asr_registry
+            .lock()
+            .expect("mock asr registry lock")
+            .requests
+            .clone()
+    }
 }
 
 impl Drop for MockHttpServer {
@@ -276,6 +393,296 @@ fn insert_download_route(
             drop_armed,
         },
     );
+}
+
+fn insert_asr_route(
+    registry: &Arc<Mutex<MockAsrRegistry>>,
+    path: String,
+    responses: Vec<MockAsrResponse>,
+) {
+    let normalized = normalize_route_path(&path);
+    let fallback = responses
+        .last()
+        .cloned()
+        .unwrap_or_else(|| MockAsrResponse::StatusError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: "empty mock ASR response sequence".to_string(),
+        });
+    let queue = VecDeque::from(responses);
+    let mut guard = registry.lock().expect("mock asr registry lock");
+    guard
+        .routes
+        .insert(normalized, AsrRouteEntry { queue, fallback });
+}
+
+async fn handle_fallback(
+    dl_registry: Arc<Mutex<MockDownloadRegistry>>,
+    asr_registry: Arc<Mutex<MockAsrRegistry>>,
+    request: Request,
+) -> Response {
+    if request.method() == Method::POST {
+        let path = request.uri().path().to_string();
+        let has_asr_route = asr_registry
+            .lock()
+            .expect("mock asr registry lock")
+            .routes
+            .contains_key(&path);
+        if has_asr_route {
+            return handle_registered_asr(asr_registry, request).await;
+        }
+    }
+    handle_registered_download(dl_registry, request).await
+}
+
+async fn handle_registered_asr(
+    registry: Arc<Mutex<MockAsrRegistry>>,
+    request: Request,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let authorization =
+        header_str(request.headers(), &header::AUTHORIZATION).map(ToString::to_string);
+    let content_type = header_str(request.headers(), &header::CONTENT_TYPE)
+        .map(ToString::to_string)
+        .unwrap_or_default();
+
+    let body_bytes = match to_bytes(request.into_body(), 64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("failed to read multipart body: {err}"),
+            )
+                .into_response();
+        }
+    };
+
+    let parsed = parse_multipart_form_data(&content_type, &body_bytes);
+
+    let next_response = {
+        let mut guard = registry.lock().expect("mock asr registry lock");
+        guard.requests.push(RecordedAsrRequest {
+            path: path.clone(),
+            authorization,
+            model: parsed.model,
+            response_format: parsed.response_format,
+            language: parsed.language,
+            timestamp_granularities: parsed.timestamp_granularities,
+            file_name: parsed.file_name,
+            file_content_type: parsed.file_content_type,
+            file_size: parsed.file_bytes.len(),
+            file_bytes: parsed.file_bytes,
+        });
+
+        let Some(entry) = guard.routes.get_mut(&path) else {
+            return (StatusCode::NOT_FOUND, "asr route not found").into_response();
+        };
+        entry
+            .queue
+            .pop_front()
+            .unwrap_or_else(|| entry.fallback.clone())
+    };
+
+    render_asr_response(next_response).await
+}
+
+fn render_asr_response(
+    response: MockAsrResponse,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
+    Box::pin(async move {
+        match response {
+            MockAsrResponse::Delayed { delay, inner } => {
+                tokio::time::sleep(delay).await;
+                render_asr_response(*inner).await
+            }
+            MockAsrResponse::VerboseJson {
+                language,
+                duration,
+                text,
+                segments,
+                words,
+            } => {
+                #[derive(Serialize)]
+                struct VerbosePayload {
+                    task: &'static str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    language: Option<String>,
+                    duration: f64,
+                    text: String,
+                    segments: Vec<MockAsrSegment>,
+                    #[serde(skip_serializing_if = "Vec::is_empty")]
+                    words: Vec<MockAsrWord>,
+                }
+                let payload = VerbosePayload {
+                    task: "transcribe",
+                    language,
+                    duration,
+                    text,
+                    segments,
+                    words,
+                };
+                let body = serde_json::to_string(&payload).expect("serialize mock verbose_json");
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .expect("build verbose_json response")
+            }
+            MockAsrResponse::Srt(srt_body) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(Body::from(srt_body))
+                .expect("build srt response"),
+            MockAsrResponse::Vtt(vtt_body) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8")
+                .body(Body::from(vtt_body))
+                .expect("build vtt response"),
+            MockAsrResponse::TextOnly { text } => {
+                let body = serde_json::json!({ "text": text }).to_string();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .expect("build text-only response")
+            }
+            MockAsrResponse::StatusError { status, body } => Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("build error response"),
+        }
+    })
+}
+
+#[derive(Default)]
+struct ParsedMultipartAsr {
+    model: Option<String>,
+    response_format: Option<String>,
+    language: Option<String>,
+    timestamp_granularities: Vec<String>,
+    file_name: Option<String>,
+    file_content_type: Option<String>,
+    file_bytes: Vec<u8>,
+}
+
+fn parse_multipart_form_data(content_type: &str, body: &[u8]) -> ParsedMultipartAsr {
+    let mut parsed = ParsedMultipartAsr::default();
+    let Some(boundary) = extract_multipart_boundary(content_type) else {
+        return parsed;
+    };
+    let marker = format!("--{boundary}").into_bytes();
+    let mut cursor = 0usize;
+
+    while let Some(pos) = find_bytes(&body[cursor..], &marker) {
+        let part_start = cursor + pos + marker.len();
+        if part_start >= body.len() {
+            break;
+        }
+        if body[part_start..].starts_with(b"--") {
+            break;
+        }
+        let body_start = if body[part_start..].starts_with(b"\r\n") {
+            part_start + 2
+        } else if body[part_start..].starts_with(b"\n") {
+            part_start + 1
+        } else {
+            part_start
+        };
+        let Some(next_rel) = find_bytes(&body[body_start..], &marker) else {
+            break;
+        };
+        let mut part_end = body_start + next_rel;
+        if part_end >= body_start + 2 && &body[part_end - 2..part_end] == b"\r\n" {
+            part_end -= 2;
+        } else if part_end > body_start && body[part_end - 1] == b'\n' {
+            part_end -= 1;
+        }
+        let part_slice = &body[body_start..part_end];
+
+        let (hdr_bytes, val_bytes) = if let Some(sep) = find_bytes(part_slice, b"\r\n\r\n") {
+            (&part_slice[..sep], &part_slice[sep + 4..])
+        } else if let Some(sep) = find_bytes(part_slice, b"\n\n") {
+            (&part_slice[..sep], &part_slice[sep + 2..])
+        } else {
+            cursor = body_start + next_rel;
+            continue;
+        };
+
+        let hdr_text = String::from_utf8_lossy(hdr_bytes);
+        let mut field_name: Option<String> = None;
+        let mut file_name: Option<String> = None;
+        let mut part_ct: Option<String> = None;
+
+        for line in hdr_text.lines() {
+            let trimmed = line.trim();
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-disposition") {
+                    field_name = extract_header_param(v, "name");
+                    file_name = extract_header_param(v, "filename");
+                } else if k.trim().eq_ignore_ascii_case("content-type") {
+                    part_ct = Some(v.trim().to_string());
+                }
+            }
+        }
+
+        if let Some(name) = field_name {
+            match name.as_str() {
+                "model" => parsed.model = Some(String::from_utf8_lossy(val_bytes).into_owned()),
+                "response_format" => {
+                    parsed.response_format = Some(String::from_utf8_lossy(val_bytes).into_owned());
+                }
+                "language" => {
+                    parsed.language = Some(String::from_utf8_lossy(val_bytes).into_owned());
+                }
+                "timestamp_granularities[]" => {
+                    parsed
+                        .timestamp_granularities
+                        .push(String::from_utf8_lossy(val_bytes).into_owned());
+                }
+                "file" => {
+                    parsed.file_name = file_name;
+                    parsed.file_content_type = part_ct;
+                    parsed.file_bytes = val_bytes.to_vec();
+                }
+                _ => {}
+            }
+        }
+
+        cursor = body_start + next_rel;
+    }
+
+    parsed
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    for part in content_type.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("boundary") {
+                return Some(v.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_header_param(header_val: &str, key: &str) -> Option<String> {
+    for part in header_val.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                return Some(v.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 async fn handle_registered_download(
