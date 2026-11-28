@@ -233,6 +233,9 @@ fn format_ass_timestamp(ms: u64) -> String {
 
 fn parse_css_hex_rgb(hex: &str) -> Option<(u8, u8, u8, f32)> {
     let cleaned = hex.trim().strip_prefix('#').unwrap_or_else(|| hex.trim());
+    if !cleaned.is_ascii() {
+        return None;
+    }
     match cleaned.len() {
         3 => {
             let bytes = cleaned.as_bytes();
@@ -293,6 +296,14 @@ mod tests {
         assert_eq!(css_hex_to_ass_color("#FFFFFF", 0.0), "&HFFFFFFFF");
         assert_eq!(css_hex_to_ass_color("123456", 1.0), "&H00563412");
         assert_eq!(css_hex_to_ass_color("#f80", 1.0), "&H000088FF");
+    }
+
+    #[test]
+    fn css_hex_to_ass_color_falls_back_safely_on_non_ascii_input() {
+        assert_eq!(css_hex_to_ass_color("你好", 1.0), "&H00FFFFFF");
+        assert_eq!(css_hex_to_ass_color("你好ab", 0.5), "&H80FFFFFF");
+        assert_eq!(css_hex_to_ass_color("#你好a", 0.0), "&HFFFFFFFF");
+        assert_eq!(css_hex_to_ass_color("#你", 1.0), "&H00FFFFFF");
     }
 
     #[test]

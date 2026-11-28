@@ -307,7 +307,7 @@ fn detect_llm_artifact_leak(text: &str) -> Option<&'static str> {
         }
     }
 
-    let lower = text.to_ascii_lowercase();
+    let lower = text.to_lowercase();
     for tag in [
         "<think>",
         "</think>",
@@ -440,7 +440,10 @@ fn matches_expected_script(cue: &SubtitleCue, text: &str, script: TargetScript) 
 fn is_han(ch: char) -> bool {
     matches!(
         ch,
-        '\u{3400}'..='\u{4DBF}'
+        '\u{3005}'
+            | '\u{3006}'
+            | '\u{303B}'
+            | '\u{3400}'..='\u{4DBF}'
             | '\u{4E00}'..='\u{9FFF}'
             | '\u{F900}'..='\u{FAFF}'
             | '\u{20000}'..='\u{2EBFF}'
@@ -472,6 +475,8 @@ fn is_latin_letter(ch: char) -> bool {
     ch.is_ascii_alphabetic()
         || (('\u{00C0}'..='\u{024F}').contains(&ch) && ch != '×' && ch != '÷')
         || ('\u{1E00}'..='\u{1EFF}').contains(&ch)
+        || ('\u{FF21}'..='\u{FF3A}').contains(&ch)
+        || ('\u{FF41}'..='\u{FF5A}').contains(&ch)
 }
 
 fn compute_glossary_hit_rate(texts: &[&str], expected_glossary: &[String]) -> Option<f64> {
@@ -723,5 +728,74 @@ mod tests {
         let fail_report = evaluate_subtitle_quality(&doc, "zh-CN", &eleven_terms, None);
         assert!(fail_report.glossary_hit_rate.unwrap() < 0.9);
         assert!(!fail_report.passed_hard_gates);
+    }
+
+    #[test]
+    fn quality_evaluator_catches_non_ascii_uppercase_llm_chatter() {
+        let de_doc = SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: false,
+            cues: vec![make_cue(
+                1,
+                1000,
+                4000,
+                "Hello",
+                "Hier ist die Übersetzung: Hallo Welt",
+            )],
+        };
+        let de_report = evaluate_subtitle_quality(&de_doc, "de", &[], None);
+        assert!(
+            !de_report.llm_artifact_leaks.is_empty(),
+            "expected German preamble with uppercase Ü to be flagged: {de_report:?}"
+        );
+        assert!(!de_report.passed_hard_gates);
+
+        let es_doc = SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: false,
+            cues: vec![make_cue(
+                1,
+                1000,
+                4000,
+                "Hello",
+                "AQUÍ ESTÁ LA TRADUCCIÓN: Hola mundo",
+            )],
+        };
+        let es_report = evaluate_subtitle_quality(&es_doc, "es", &[], None);
+        assert!(
+            !es_report.llm_artifact_leaks.is_empty(),
+            "expected uppercase Spanish preamble with Í/Á/Ó to be flagged: {es_report:?}"
+        );
+        assert!(!es_report.passed_hard_gates);
+    }
+
+    #[test]
+    fn quality_evaluator_accepts_cjk_iteration_marks_and_fullwidth_latin() {
+        let ja_doc = SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: false,
+            cues: vec![
+                make_cue(1, 1000, 4000, "Various people", "様々な人々"),
+                make_cue(2, 4500, 7500, "Deadline", "〆切〻です"),
+            ],
+        };
+        let ja_report = evaluate_subtitle_quality(&ja_doc, "ja", &[], None);
+        assert!(
+            ja_report.script_mismatch_cues.is_empty(),
+            "unexpected script mismatch for Japanese iteration marks: {ja_report:?}"
+        );
+        assert!(ja_report.passed_hard_gates);
+
+        let zh_doc = SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: false,
+            cues: vec![make_cue(1, 1000, 4000, "AI tech", "ＡＩ技術与ａｂｃ")],
+        };
+        let zh_report = evaluate_subtitle_quality(&zh_doc, "zh-CN", &[], None);
+        assert!(
+            zh_report.script_mismatch_cues.is_empty(),
+            "unexpected script mismatch for CJK with fullwidth ASCII: {zh_report:?}"
+        );
+        assert!(zh_report.passed_hard_gates);
     }
 }
