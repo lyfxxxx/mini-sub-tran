@@ -1,4 +1,5 @@
 pub mod asr;
+pub mod cost;
 pub mod downloader;
 pub mod error;
 pub mod llm;
@@ -8,6 +9,7 @@ pub mod storage;
 pub mod subtitle;
 
 pub use asr::*;
+pub use cost::*;
 pub use downloader::*;
 pub use error::{sanitize_secret_text, CoreError, CoreErrorPayload, CoreResult};
 pub use llm::*;
