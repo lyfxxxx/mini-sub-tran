@@ -46,9 +46,9 @@ impl AppDatabase {
         }
         let mut conn = Connection::open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;",
         )?;
         init_schema_and_seed(&mut conn)?;
         Ok(Self {
@@ -130,6 +130,7 @@ impl AppDatabase {
 
     /// Persists a new task record holding an isolated workflow snapshot.
     pub fn create_task(&self, task: &TaskRecord) -> CoreResult<()> {
+        task.workflow_snapshot.validate()?;
         let fields = SerializedTaskFields::from_task(task)?;
         let conn = self.lock_conn()?;
         conn.execute(
@@ -164,6 +165,7 @@ impl AppDatabase {
 
     /// Updates mutable fields of an existing task record.
     pub fn update_task(&self, task: &TaskRecord) -> CoreResult<()> {
+        task.workflow_snapshot.validate()?;
         let fields = SerializedTaskFields::from_task(task)?;
         let conn = self.lock_conn()?;
         let affected = conn.execute(
@@ -705,6 +707,11 @@ fn init_schema_and_seed(conn: &mut Connection) -> CoreResult<()> {
 
     for template in SubtitleStyleTemplate::builtin_templates() {
         write_style_template(&tx, &template, false)?;
+    }
+
+    let current_version: i64 = tx.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if current_version < 1 {
+        tx.execute_batch("PRAGMA user_version = 1;")?;
     }
 
     tx.commit()?;
@@ -1348,5 +1355,96 @@ mod tests {
         let err_msg = loaded.error_summary.unwrap();
         assert!(!err_msg.contains("sk-secret-leak-987654321"));
         assert!(err_msg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn create_and_update_task_reject_invalid_workflow_snapshot_bounds() {
+        let db = AppDatabase::open_in_memory().unwrap();
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+
+        type SnapshotMutator = fn(&mut WorkflowSnapshot);
+
+        let make_task_with_mut = |id: &str, mutator: SnapshotMutator| {
+            let mut task = TaskRecord::new_from_preset(id, "clip.mp4", &preset);
+            mutator(&mut task.workflow_snapshot);
+            task
+        };
+
+        let invalid_cases: Vec<(&str, SnapshotMutator)> = vec![
+            ("bad-batch", |wf| {
+                wf.nodes[2].llm_config_mut().unwrap().batch_size = 0;
+            }),
+            ("bad-concurrency", |wf| {
+                wf.nodes[2].llm_config_mut().unwrap().concurrency = 0;
+            }),
+            ("bad-temp-nan", |wf| {
+                wf.nodes[2].llm_config_mut().unwrap().temperature = f32::NAN;
+            }),
+            ("bad-temp-neg", |wf| {
+                wf.nodes[2].llm_config_mut().unwrap().temperature = -0.2;
+            }),
+            ("bad-temp-high", |wf| {
+                wf.nodes[2].llm_config_mut().unwrap().temperature = 2.5;
+            }),
+            ("bad-max-chars", |wf| {
+                wf.nodes[2].llm_config_mut().unwrap().max_line_chars = Some(0);
+            }),
+        ];
+
+        for (id, mutator) in invalid_cases {
+            let bad_task = make_task_with_mut(id, mutator);
+            assert!(
+                matches!(
+                    db.create_task(&bad_task),
+                    Err(CoreError::InvalidWorkflow(_))
+                ),
+                "create_task must reject {id}"
+            );
+            assert!(db.get_task(id).unwrap().is_none());
+        }
+
+        let valid = TaskRecord::new_from_preset("valid-task", "clip.mp4", &preset);
+        db.create_task(&valid).unwrap();
+
+        let mut updated_bad = valid.clone();
+        updated_bad.workflow_snapshot.nodes[2]
+            .llm_config_mut()
+            .unwrap()
+            .batch_size = 0;
+        assert!(matches!(
+            db.update_task(&updated_bad),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+    }
+
+    #[test]
+    fn schema_initialization_sets_user_version_to_one_idempotently() {
+        let mem_db = AppDatabase::open_in_memory().unwrap();
+        let mem_ver: i64 = mem_db
+            .lock_conn()
+            .unwrap()
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mem_ver, 1);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("versioned.db");
+        {
+            let file_db = AppDatabase::open(&db_path).unwrap();
+            let conn = file_db.lock_conn().unwrap();
+            let file_ver: i64 = conn
+                .query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(file_ver, 1);
+            conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+        }
+
+        let reopened = AppDatabase::open(&db_path).unwrap();
+        let reopened_ver: i64 = reopened
+            .lock_conn()
+            .unwrap()
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(reopened_ver, 2);
     }
 }

@@ -36,6 +36,7 @@ pub async fn probe_media(ffprobe_bin: &Path, media_path: &Path) -> CoreResult<Me
 
     let mut cmd = tokio::process::Command::new(ffprobe_bin);
     configure_tokio_command(&mut cmd);
+    cmd.kill_on_drop(true);
     cmd.args([
         "-v",
         "error",

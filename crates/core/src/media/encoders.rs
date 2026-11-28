@@ -62,6 +62,7 @@ pub fn parse_encoders_output(stdout: &str, target_os: &str) -> Vec<HardwareEncod
 pub async fn detect_available_encoders(ffmpeg_bin: &Path) -> Vec<HardwareEncoder> {
     let mut cmd = tokio::process::Command::new(ffmpeg_bin);
     configure_tokio_command(&mut cmd);
+    cmd.kill_on_drop(true);
     cmd.args(["-hide_banner", "-encoders"]);
 
     let Ok(output) = cmd.output().await else {

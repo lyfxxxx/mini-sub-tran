@@ -340,9 +340,6 @@ fn detect_llm_artifact_leak(text: &str) -> Option<&'static str> {
         "译文如下",
         "字幕翻译如下",
         "这是您的翻译",
-        "好的，以下是",
-        "好的，这是",
-        "当然，以下是",
         "校对后的字幕",
         "修改后的字幕",
         "(注：",
@@ -361,8 +358,6 @@ fn detect_llm_artifact_leak(text: &str) -> Option<&'static str> {
         "here's the translation",
         "here are the translations",
         "here is the translated",
-        "sure, here is",
-        "certainly, here is",
         "below is the translation",
         "as an ai language model",
         "i cannot translate",
@@ -380,6 +375,10 @@ fn detect_llm_artifact_leak(text: &str) -> Option<&'static str> {
         }
     }
 
+    if has_anchored_llm_preamble(&lower) {
+        return Some("llm_conversational_chatter");
+    }
+
     for line in lower.lines() {
         let trimmed_line = line.trim_start();
         if trimmed_line.starts_with("translation:")
@@ -391,6 +390,56 @@ fn detect_llm_artifact_leak(text: &str) -> Option<&'static str> {
     }
 
     None
+}
+
+fn has_anchored_llm_preamble(lower: &str) -> bool {
+    const PREAMBLE_PREFIXES: &[&str] = &[
+        "好的，以下是",
+        "好的,以下是",
+        "好的, 以下是",
+        "好的，这是",
+        "好的,这是",
+        "好的, 这是",
+        "当然，以下是",
+        "当然,以下是",
+        "当然, 以下是",
+        "sure, here is",
+        "sure, here's",
+        "certainly, here is",
+        "certainly, here's",
+    ];
+    const PREAMBLE_INDICATORS: &[&str] = &[
+        "翻译",
+        "译文",
+        "字幕",
+        "校对",
+        "润色",
+        "修改后",
+        "translation",
+        "translated",
+        "subtitle",
+        "subtitles",
+        "proofread",
+    ];
+
+    for line in lower.lines() {
+        let trimmed = line.trim_start();
+        for prefix in PREAMBLE_PREFIXES {
+            if let Some(after) = trimmed.strip_prefix(prefix) {
+                let after = after.trim_start();
+                let ends_with_colon =
+                    after.trim_end().ends_with(':') || after.trim_end().ends_with('：');
+                if after.starts_with(':')
+                    || after.starts_with('：')
+                    || ends_with_colon
+                    || PREAMBLE_INDICATORS.iter().any(|ind| after.contains(ind))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn matches_expected_script(cue: &SubtitleCue, text: &str, script: TargetScript) -> bool {
@@ -430,9 +479,13 @@ fn matches_expected_script(cue: &SubtitleCue, text: &str, script: TargetScript) 
 
     match script {
         TargetScript::Han => han > 0 && kana == 0 && hangul == 0 && other_alpha == 0,
-        TargetScript::Japanese => kana > 0 && hangul == 0 && other_alpha == 0,
+        TargetScript::Japanese => {
+            hangul == 0 && other_alpha == 0 && (kana > 0 || (han > 0 && han <= 6 && latin == 0))
+        }
         TargetScript::Korean => hangul > 0 && kana == 0 && other_alpha == 0,
-        TargetScript::Latin => latin > 0 && han == 0 && kana == 0 && hangul == 0,
+        TargetScript::Latin => {
+            latin > 0 && han == 0 && kana == 0 && hangul == 0 && other_alpha == 0
+        }
         TargetScript::Any => true,
     }
 }
@@ -797,5 +850,112 @@ mod tests {
             "unexpected script mismatch for CJK with fullwidth ASCII: {zh_report:?}"
         );
         assert!(zh_report.passed_hard_gates);
+    }
+
+    #[test]
+    fn quality_evaluator_allows_natural_dialogue_but_catches_anchored_preambles() {
+        let natural_zh = SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: false,
+            cues: vec![
+                make_cue(1, 1000, 3500, "Here is your coffee.", "好的，这是你的咖啡"),
+                make_cue(
+                    2,
+                    4000,
+                    6500,
+                    "Here is your receipt.",
+                    "好的，以下是你的小票",
+                ),
+            ],
+        };
+        let zh_report = evaluate_subtitle_quality(&natural_zh, "zh-CN", &[], None);
+        assert!(zh_report.llm_artifact_leaks.is_empty(), "{zh_report:?}");
+        assert!(zh_report.passed_hard_gates);
+
+        let natural_en = SubtitleDocument {
+            language: Some("zh-CN".to_string()),
+            has_word_timestamps: false,
+            cues: vec![
+                make_cue(
+                    1,
+                    1000,
+                    3500,
+                    "好的，这是你的咖啡",
+                    "Sure, here is your coffee.",
+                ),
+                make_cue(
+                    2,
+                    4000,
+                    6500,
+                    "当然，这是您的账单",
+                    "Certainly, here is your bill.",
+                ),
+            ],
+        };
+        let en_report = evaluate_subtitle_quality(&natural_en, "en", &[], None);
+        assert!(en_report.llm_artifact_leaks.is_empty(), "{en_report:?}");
+        assert!(en_report.passed_hard_gates);
+
+        for (lang, bad_text) in [
+            ("zh-CN", "好的，这是翻译：你好世界"),
+            ("zh-CN", "好的，以下是字幕\n你好世界"),
+            ("zh-CN", "好的，这是：\n你好世界"),
+            ("en", "Sure, here is the translation: Hello"),
+            ("en", "Sure, here is your subtitle\nHello"),
+            ("en", "Certainly, here is:\nHello"),
+        ] {
+            let bad_doc = SubtitleDocument {
+                language: Some("en".to_string()),
+                has_word_timestamps: false,
+                cues: vec![make_cue(1, 1000, 3500, "Hello", bad_text)],
+            };
+            let report = evaluate_subtitle_quality(&bad_doc, lang, &[], None);
+            assert!(
+                !report.llm_artifact_leaks.is_empty(),
+                "expected anchored preamble to be flagged for {lang}: {bad_text}"
+            );
+            assert!(!report.passed_hard_gates);
+        }
+    }
+
+    #[test]
+    fn quality_evaluator_accepts_short_kanji_japanese_rejects_long_chinese_and_cyrillic_in_latin() {
+        let short_kanji_ja = SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: false,
+            cues: vec![
+                make_cue(1, 1000, 3000, "Understood!", "了解！"),
+                make_cue(2, 3500, 5500, "Problem", "問題"),
+                make_cue(3, 6000, 8000, "Caution", "注意"),
+                make_cue(4, 8500, 10500, "Start", "開始"),
+            ],
+        };
+        let ja_ok = evaluate_subtitle_quality(&short_kanji_ja, "ja", &[], None);
+        assert!(ja_ok.script_mismatch_cues.is_empty(), "{ja_ok:?}");
+        assert!(ja_ok.passed_hard_gates);
+
+        let leaked_chinese_ja = SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: false,
+            cues: vec![make_cue(
+                1,
+                1000,
+                4000,
+                "This is a long sentence.",
+                "这是一段纯中文翻译漏到了日文字幕里",
+            )],
+        };
+        let ja_bad = evaluate_subtitle_quality(&leaked_chinese_ja, "ja", &[], None);
+        assert_eq!(ja_bad.script_mismatch_cues, vec![1]);
+        assert!(!ja_bad.passed_hard_gates);
+
+        let mixed_cyrillic_en = SubtitleDocument {
+            language: Some("ru".to_string()),
+            has_word_timestamps: false,
+            cues: vec![make_cue(1, 1000, 4000, "Привет", "Hello Привет")],
+        };
+        let en_bad = evaluate_subtitle_quality(&mixed_cyrillic_en, "en", &[], None);
+        assert_eq!(en_bad.script_mismatch_cues, vec![1]);
+        assert!(!en_bad.passed_hard_gates);
     }
 }

@@ -194,7 +194,7 @@ impl From<rusqlite::Error> for CoreError {
     }
 }
 
-/// Redacts API keys, bearer tokens, and sensitive credential fields from diagnostic text.
+/// Redacts API keys, bearer tokens, proxy URL credentials, and sensitive credential fields from diagnostic text.
 pub fn sanitize_secret_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let lower = input.to_ascii_lowercase();
@@ -203,7 +203,16 @@ pub fn sanitize_secret_text(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        if let Some(advance) = try_redact_kv(&lower_bytes[i..], &input[i..], &mut out) {
+        if let Some(advance) = try_redact_url_userinfo(bytes, lower_bytes, i, &input[i..], &mut out)
+        {
+            i += advance;
+            continue;
+        }
+        if let Some(advance) = try_redact_json_kv(bytes, lower_bytes, i, &input[i..], &mut out) {
+            i += advance;
+            continue;
+        }
+        if let Some(advance) = try_redact_kv(bytes, lower_bytes, i, &input[i..], &mut out) {
             i += advance;
             continue;
         }
@@ -227,27 +236,249 @@ pub fn sanitize_secret_text(input: &str) -> String {
     out
 }
 
-fn try_redact_kv(lower_tail: &[u8], orig_tail: &str, out: &mut String) -> Option<usize> {
+fn try_redact_url_userinfo(
+    bytes: &[u8],
+    lower_bytes: &[u8],
+    pos: usize,
+    orig_tail: &str,
+    out: &mut String,
+) -> Option<usize> {
+    const SCHEMES: &[&[u8]] = &[
+        b"https://",
+        b"http://",
+        b"socks5h://",
+        b"socks5://",
+        b"socks4a://",
+        b"socks4://",
+    ];
+    if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+
+    let lower_tail = &lower_bytes[pos..];
+    let scheme_len = SCHEMES
+        .iter()
+        .find(|scheme| lower_tail.starts_with(scheme))?
+        .len();
+    let after_scheme = &orig_tail[scheme_len..];
+    let mut auth_end = after_scheme.len();
+    for (idx, ch) in after_scheme.char_indices() {
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';'
+            )
+        {
+            auth_end = idx;
+            break;
+        }
+    }
+
+    let authority = &after_scheme[..auth_end];
+    let at_rel = authority.rfind('@')?;
+    if at_rel == 0 || at_rel + 1 >= authority.len() {
+        return None;
+    }
+
+    out.push_str(&orig_tail[..scheme_len]);
+    out.push_str("[REDACTED]@");
+    Some(scheme_len + at_rel + 1)
+}
+
+fn try_redact_json_kv(
+    bytes: &[u8],
+    lower_bytes: &[u8],
+    pos: usize,
+    orig_tail: &str,
+    out: &mut String,
+) -> Option<usize> {
+    const JSON_KEYS: &[&str] = &[
+        "api_key",
+        "apikey",
+        "api-key",
+        "x-api-key",
+        "authorization",
+        "access_token",
+        "accesstoken",
+        "refresh_token",
+        "client_secret",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+    ];
+
+    let lower_tail = &lower_bytes[pos..];
+    let (quote, is_escaped) = if lower_tail.starts_with(b"\\\"") {
+        ("\\\"", true)
+    } else if lower_tail.starts_with(b"\"") {
+        if pos > 0 && bytes[pos - 1] == b'\\' {
+            return None;
+        }
+        ("\"", false)
+    } else {
+        return None;
+    };
+
+    let quote_len = quote.len();
+    let key_start = quote_len;
+    let matched_key_len = JSON_KEYS
+        .iter()
+        .find(|key| {
+            let after_open = &lower_tail[key_start..];
+            after_open.starts_with(key.as_bytes())
+                && after_open[key.len()..].starts_with(quote.as_bytes())
+        })?
+        .len();
+
+    let mut cursor = key_start + matched_key_len + quote_len;
+    while matches!(lower_tail.get(cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        cursor += 1;
+    }
+    if lower_tail.get(cursor) != Some(&b':') {
+        return None;
+    }
+    cursor += 1;
+    while matches!(lower_tail.get(cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        cursor += 1;
+    }
+
+    if orig_tail[cursor..].starts_with(quote) {
+        let mut val_start = cursor + quote_len;
+        let auth_schemes: &[&[u8]] =
+            if &lower_tail[key_start..key_start + matched_key_len] == b"authorization" {
+                &[b"bearer ", b"basic ", b"token "]
+            } else {
+                &[b"bearer "]
+            };
+        if let Some(scheme) = auth_schemes
+            .iter()
+            .find(|s| lower_tail[val_start..].starts_with(s))
+        {
+            val_start += scheme.len();
+        }
+
+        let val_end = find_json_string_end(orig_tail, val_start, is_escaped);
+        out.push_str(&orig_tail[..val_start]);
+        if val_end > val_start {
+            out.push_str("[REDACTED]");
+        }
+        return Some(val_end);
+    }
+
+    let rest_lower = &lower_tail[cursor..];
+    for literal in [b"null".as_slice(), b"true".as_slice(), b"false".as_slice()] {
+        if rest_lower.starts_with(literal)
+            && !rest_lower
+                .get(literal.len())
+                .is_some_and(u8::is_ascii_alphanumeric)
+        {
+            return None;
+        }
+    }
+
+    let val_end = find_secret_value_end(orig_tail, cursor, false);
+    if val_end > cursor {
+        out.push_str(&orig_tail[..cursor]);
+        out.push_str("[REDACTED]");
+        return Some(val_end);
+    }
+
+    None
+}
+
+fn find_json_string_end(text: &str, start: usize, is_escaped_quote: bool) -> usize {
+    if is_escaped_quote {
+        let mut end = start;
+        for (idx, ch) in text[start..].char_indices() {
+            if text[start + idx..].starts_with("\\\"") || ch == '\r' || ch == '\n' {
+                return start + idx;
+            }
+            end = start + idx + ch.len_utf8();
+        }
+        return end;
+    }
+
+    let mut escaped = false;
+    let mut end = start;
+    for (idx, ch) in text[start..].char_indices() {
+        if escaped {
+            escaped = false;
+            end = start + idx + ch.len_utf8();
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' | '\r' | '\n' => return start + idx,
+            _ => {}
+        }
+        end = start + idx + ch.len_utf8();
+    }
+    end
+}
+
+fn try_redact_kv(
+    bytes: &[u8],
+    lower_bytes: &[u8],
+    pos: usize,
+    orig_tail: &str,
+    out: &mut String,
+) -> Option<usize> {
     const KV_PREFIXES: &[&str] = &[
         "authorization:",
         "x-api-key:",
         "api-key:",
         "api_key:",
+        "x-api-key=",
+        "x_api_key=",
         "api_key=",
         "api-key=",
         "apikey=",
         "access_token=",
+        "refresh_token=",
+        "client_secret=",
         "token=",
         "secret=",
         "password=",
+        "key=",
     ];
 
+    let lower_tail = &lower_bytes[pos..];
     for prefix in KV_PREFIXES {
-        if lower_tail.starts_with(prefix.as_bytes()) {
-            let prefix_len = prefix.len();
-            out.push_str(&orig_tail[..prefix_len]);
-            let rest = &orig_tail[prefix_len..];
-            let mut offset = 0;
+        if !lower_tail.starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        if *prefix == "key=" {
+            if pos == 0 || !matches!(bytes[pos - 1], b'?' | b'&') {
+                continue;
+            }
+        } else if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+
+        let is_query_param = pos > 0 && matches!(bytes[pos - 1], b'?' | b'&');
+        let prefix_len = prefix.len();
+        out.push_str(&orig_tail[..prefix_len]);
+        let rest = &orig_tail[prefix_len..];
+        let mut offset = 0;
+        while let Some(ch) = rest[offset..].chars().next() {
+            if ch == ' ' || ch == '\t' || ch == '"' || ch == '\'' {
+                out.push(ch);
+                offset += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        let auth_schemes: &[&str] = if *prefix == "authorization:" {
+            &["bearer ", "basic ", "token ", "apikey ", "api-key "]
+        } else {
+            &["bearer "]
+        };
+        let rest_lower = rest[offset..].to_ascii_lowercase();
+        if let Some(scheme) = auth_schemes.iter().find(|s| rest_lower.starts_with(*s)) {
+            out.push_str(&rest[offset..offset + scheme.len()]);
+            offset += scheme.len();
             while let Some(ch) = rest[offset..].chars().next() {
                 if ch == ' ' || ch == '\t' || ch == '"' || ch == '\'' {
                     out.push(ch);
@@ -256,14 +487,13 @@ fn try_redact_kv(lower_tail: &[u8], orig_tail: &str, out: &mut String) -> Option
                     break;
                 }
             }
-            if rest[offset..].to_ascii_lowercase().starts_with("bearer ") {
-                out.push_str(&rest[offset..offset + 7]);
-                offset += 7;
-            }
-            let val_end = find_secret_value_end(rest, offset, prefix.ends_with(':'));
-            out.push_str("[REDACTED]");
-            return Some(prefix_len + val_end);
         }
+
+        let val_end = find_secret_value_end(rest, offset, is_query_param);
+        if val_end > offset {
+            out.push_str("[REDACTED]");
+        }
+        return Some(prefix_len + val_end);
     }
     None
 }
@@ -283,7 +513,9 @@ fn try_redact_bearer(
     out.push_str(std::str::from_utf8(&bytes[pos..pos + 7]).unwrap_or("Bearer "));
     let tail = std::str::from_utf8(&bytes[pos + 7..]).unwrap_or_default();
     let val_end = find_secret_value_end(tail, 0, false);
-    out.push_str("[REDACTED]");
+    if val_end > 0 {
+        out.push_str("[REDACTED]");
+    }
     Some(7 + val_end)
 }
 
@@ -314,15 +546,13 @@ fn try_redact_prefixed_key(bytes: &[u8], pos: usize, out: &mut String) -> Option
     None
 }
 
-fn find_secret_value_end(text: &str, start: usize, stop_at_newline_or_delim_only: bool) -> usize {
+fn find_secret_value_end(text: &str, start: usize, stop_at_hash: bool) -> usize {
     let mut end = start;
     for (idx, ch) in text[start..].char_indices() {
-        let is_stop = if stop_at_newline_or_delim_only {
-            matches!(ch, '\r' | '\n' | ',' | ';' | '"' | '\'')
-        } else {
-            ch.is_whitespace() || matches!(ch, '&' | ',' | ';' | '"' | '\'' | ')' | ']')
-        };
-        if is_stop {
+        if ch.is_whitespace()
+            || matches!(ch, '&' | ',' | ';' | '"' | '\'' | ')' | ']' | '}' | '>')
+            || (stop_at_hash && ch == '#')
+        {
             break;
         }
         end = start + idx + ch.len_utf8();
@@ -398,5 +628,74 @@ mod tests {
         // Non-secret hyphenated identifiers must not be falsely redacted.
         let benign = sanitize_secret_text("task-1234567890 finished");
         assert_eq!(benign, "task-1234567890 finished");
+    }
+
+    #[test]
+    fn sanitize_redacts_proxy_userinfo_json_fields_query_params_and_preserves_trailing_prose() {
+        // 1. Proxy URL userinfo across supported schemes, without false-positiving on @ in path.
+        for scheme in ["http://", "https://", "socks5://", "socks5h://"] {
+            let msg = format!("connect failed via {scheme}alice:p%40ssword@127.0.0.1:1080/tunnel");
+            let redacted = sanitize_secret_text(&msg);
+            assert!(!redacted.contains("alice"), "for {scheme}: {redacted}");
+            assert!(!redacted.contains("p%40ssword"), "for {scheme}: {redacted}");
+            assert_eq!(
+                redacted,
+                format!("connect failed via {scheme}[REDACTED]@127.0.0.1:1080/tunnel")
+            );
+        }
+        let benign_url = "https://example.com/@creator/video?page=2";
+        assert_eq!(sanitize_secret_text(benign_url), benign_url);
+
+        // 2. JSON-quoted credential fields (and escaped JSON logs) + null untouched.
+        let json_err = r#"{"api_key": "raw-openai-secret", "apiKey": "raw-camel-key", "authorization": "Bearer jwt.part.sig", "token": "tok\"quoted\"val", "password": "hunter2", "other": "safe", "opt": null}"#;
+        let sanitized_json = sanitize_secret_text(json_err);
+        for leaked in [
+            "raw-openai-secret",
+            "raw-camel-key",
+            "jwt.part.sig",
+            "tok\\\"quoted\\\"val",
+            "hunter2",
+        ] {
+            assert!(
+                !sanitized_json.contains(leaked),
+                "leaked {leaked}: {sanitized_json}"
+            );
+        }
+        assert!(sanitized_json.contains(r#""api_key": "[REDACTED]""#));
+        assert!(sanitized_json.contains(r#""apiKey": "[REDACTED]""#));
+        assert!(sanitized_json.contains(r#""authorization": "Bearer [REDACTED]""#));
+        assert!(sanitized_json.contains(r#""token": "[REDACTED]""#));
+        assert!(sanitized_json.contains(r#""password": "[REDACTED]""#));
+        assert!(sanitized_json.contains(r#""other": "safe""#));
+        assert!(sanitized_json.contains(r#""opt": null"#));
+
+        let escaped_json = r#"response body: "{\"api_key\":\"esc-secret-999\",\"ok\":false}""#;
+        let sanitized_escaped = sanitize_secret_text(escaped_json);
+        assert!(!sanitized_escaped.contains("esc-secret-999"));
+        assert!(sanitized_escaped.contains(r#"\"api_key\":\"[REDACTED]\""#));
+
+        // 3. Query-string secrets (?key=, &key=, &api_key=) while sparing non-query sort_key=.
+        let query_err = "GET https://generativelanguage.googleapis.com/v1/models?key=google-raw-key-123&alt=sse failed; retry https://api.example.com/asr?foo=1&key=second-key#frag and &api_key=third-key&sort_key=asc";
+        let sanitized_query = sanitize_secret_text(query_err);
+        for leaked in ["google-raw-key-123", "second-key", "third-key"] {
+            assert!(
+                !sanitized_query.contains(leaked),
+                "leaked {leaked}: {sanitized_query}"
+            );
+        }
+        assert!(sanitized_query.contains("?key=[REDACTED]&alt=sse"));
+        assert!(sanitized_query.contains("&key=[REDACTED]#frag"));
+        assert!(sanitized_query.contains("&api_key=[REDACTED]&sort_key=asc"));
+
+        // 4. Colon-separated auth headers stop at token boundary and preserve trailing prose.
+        let header_err = "request failed: Authorization: Bearer sk-secret-99999999 upstream returned 429; fallback Authorization: Basic dXNlcjpwYXNz timed out; x-api-key: raw-header-key-123 bad gateway";
+        let sanitized_header = sanitize_secret_text(header_err);
+        assert!(!sanitized_header.contains("sk-secret-99999999"));
+        assert!(!sanitized_header.contains("dXNlcjpwYXNz"));
+        assert!(!sanitized_header.contains("raw-header-key-123"));
+        assert_eq!(
+            sanitized_header,
+            "request failed: Authorization: Bearer [REDACTED] upstream returned 429; fallback Authorization: Basic [REDACTED] timed out; x-api-key: [REDACTED] bad gateway"
+        );
     }
 }

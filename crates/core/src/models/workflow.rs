@@ -313,20 +313,22 @@ impl WorkflowSnapshot {
                             "smart_split must be placed before all llm_transform nodes".to_string(),
                         ));
                     }
-                    if node.llm_config.is_none() {
+                    let Some(cfg) = node.llm_config.as_ref() else {
                         return Err(CoreError::InvalidWorkflow(
                             "smart_split node requires llm_config".to_string(),
                         ));
-                    }
+                    };
+                    validate_llm_node_config(&node.id, cfg)?;
                     seen_smart_split = true;
                 }
                 NodeKind::LlmTransform => {
-                    if node.llm_config.is_none() {
+                    let Some(cfg) = node.llm_config.as_ref() else {
                         return Err(CoreError::InvalidWorkflow(format!(
                             "llm_transform node '{}' requires llm_config",
                             node.id
                         )));
-                    }
+                    };
+                    validate_llm_node_config(&node.id, cfg)?;
                     seen_llm_transform = true;
                 }
             }
@@ -334,6 +336,30 @@ impl WorkflowSnapshot {
 
         Ok(())
     }
+}
+
+fn validate_llm_node_config(node_id: &str, cfg: &LlmNodeConfig) -> CoreResult<()> {
+    if cfg.batch_size < 1 {
+        return Err(CoreError::InvalidWorkflow(format!(
+            "llm node '{node_id}' batch_size must be >= 1"
+        )));
+    }
+    if cfg.concurrency < 1 {
+        return Err(CoreError::InvalidWorkflow(format!(
+            "llm node '{node_id}' concurrency must be >= 1"
+        )));
+    }
+    if !cfg.temperature.is_finite() || !(0.0..=2.0).contains(&cfg.temperature) {
+        return Err(CoreError::InvalidWorkflow(format!(
+            "llm node '{node_id}' temperature must be finite and within 0.0..=2.0"
+        )));
+    }
+    if cfg.max_line_chars == Some(0) {
+        return Err(CoreError::InvalidWorkflow(format!(
+            "llm node '{node_id}' max_line_chars must be >= 1 when set"
+        )));
+    }
+    Ok(())
 }
 
 /// Reusable global workflow template managed in the sidebar.
@@ -467,5 +493,51 @@ mod tests {
             PipelineNode::llm_transform("step", TransformIoMode::SourceToTarget),
         ]);
         assert!(matches!(dup.validate(), Err(CoreError::InvalidWorkflow(_))));
+    }
+
+    #[test]
+    fn workflow_validation_enforces_llm_node_config_bounds() {
+        let mut zero_batch = PipelineNode::default_translate();
+        zero_batch.llm_config_mut().unwrap().batch_size = 0;
+        assert!(matches!(
+            WorkflowSnapshot::with_nodes(vec![zero_batch]).validate(),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+
+        let mut zero_concurrency = PipelineNode::default_translate();
+        zero_concurrency.llm_config_mut().unwrap().concurrency = 0;
+        assert!(matches!(
+            WorkflowSnapshot::with_nodes(vec![zero_concurrency]).validate(),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+
+        let mut zero_max_chars = PipelineNode::smart_split_default();
+        zero_max_chars.llm_config_mut().unwrap().max_line_chars = Some(0);
+        assert!(matches!(
+            WorkflowSnapshot::with_nodes(vec![zero_max_chars]).validate(),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+
+        for bad_temp in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 2.01] {
+            let mut node = PipelineNode::default_translate();
+            node.llm_config_mut().unwrap().temperature = bad_temp;
+            assert!(
+                matches!(
+                    WorkflowSnapshot::with_nodes(vec![node]).validate(),
+                    Err(CoreError::InvalidWorkflow(_))
+                ),
+                "expected temperature {bad_temp:?} to be rejected"
+            );
+        }
+
+        for good_temp in [0.0, 1.0, 2.0] {
+            let mut node = PipelineNode::default_translate();
+            let cfg = node.llm_config_mut().unwrap();
+            cfg.temperature = good_temp;
+            cfg.batch_size = 1;
+            cfg.concurrency = 1;
+            cfg.max_line_chars = Some(1);
+            assert!(WorkflowSnapshot::with_nodes(vec![node]).validate().is_ok());
+        }
     }
 }

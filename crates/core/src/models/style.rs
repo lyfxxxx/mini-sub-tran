@@ -61,9 +61,23 @@ pub struct SubtitleStyleTemplate {
     pub secondary: TrackStyle,
 }
 
+/// Returns the platform-preferred default CJK font family name for built-in style templates.
+pub fn default_cjk_font_family() -> &'static str {
+    default_cjk_font_family_for_os(std::env::consts::OS)
+}
+
+fn default_cjk_font_family_for_os(target_os: &str) -> &'static str {
+    match target_os.to_ascii_lowercase().as_str() {
+        "windows" => "Microsoft YaHei",
+        "macos" | "darwin" => "PingFang SC",
+        _ => "Noto Sans CJK SC",
+    }
+}
+
 impl SubtitleStyleTemplate {
     /// Returns the 4 built-in subtitle style templates with stable i18n keys.
     pub fn builtin_templates() -> Vec<Self> {
+        let default_font = default_cjk_font_family();
         vec![
             Self {
                 id: "style-classic".to_string(),
@@ -75,7 +89,7 @@ impl SubtitleStyleTemplate {
                 line_spacing: 6,
                 alignment: 2,
                 primary: TrackStyle {
-                    font_name: "Microsoft YaHei".to_string(),
+                    font_name: default_font.to_string(),
                     font_size: 52,
                     primary_color: "#FFFFFF".to_string(),
                     outline_color: "#000000".to_string(),
@@ -87,7 +101,7 @@ impl SubtitleStyleTemplate {
                     italic: false,
                 },
                 secondary: TrackStyle {
-                    font_name: "Microsoft YaHei".to_string(),
+                    font_name: default_font.to_string(),
                     font_size: 36,
                     primary_color: "#E5E7EB".to_string(),
                     outline_color: "#000000".to_string(),
@@ -109,7 +123,7 @@ impl SubtitleStyleTemplate {
                 line_spacing: 8,
                 alignment: 2,
                 primary: TrackStyle {
-                    font_name: "Microsoft YaHei".to_string(),
+                    font_name: default_font.to_string(),
                     font_size: 54,
                     primary_color: "#FACC15".to_string(),
                     outline_color: "#000000".to_string(),
@@ -121,7 +135,7 @@ impl SubtitleStyleTemplate {
                     italic: false,
                 },
                 secondary: TrackStyle {
-                    font_name: "Microsoft YaHei".to_string(),
+                    font_name: default_font.to_string(),
                     font_size: 34,
                     primary_color: "#FFFFFF".to_string(),
                     outline_color: "#000000".to_string(),
@@ -143,7 +157,7 @@ impl SubtitleStyleTemplate {
                 line_spacing: 6,
                 alignment: 2,
                 primary: TrackStyle {
-                    font_name: "Microsoft YaHei".to_string(),
+                    font_name: default_font.to_string(),
                     font_size: 50,
                     primary_color: "#FFFFFF".to_string(),
                     outline_color: "#000000".to_string(),
@@ -155,7 +169,7 @@ impl SubtitleStyleTemplate {
                     italic: false,
                 },
                 secondary: TrackStyle {
-                    font_name: "Microsoft YaHei".to_string(),
+                    font_name: default_font.to_string(),
                     font_size: 34,
                     primary_color: "#E5E7EB".to_string(),
                     outline_color: "#000000".to_string(),
@@ -177,7 +191,7 @@ impl SubtitleStyleTemplate {
                 line_spacing: 6,
                 alignment: 2,
                 primary: TrackStyle {
-                    font_name: "Microsoft YaHei".to_string(),
+                    font_name: default_font.to_string(),
                     font_size: 48,
                     primary_color: "#FFFFFF".to_string(),
                     outline_color: "#000000".to_string(),
@@ -189,7 +203,7 @@ impl SubtitleStyleTemplate {
                     italic: false,
                 },
                 secondary: TrackStyle {
-                    font_name: "Microsoft YaHei".to_string(),
+                    font_name: default_font.to_string(),
                     font_size: 32,
                     primary_color: "#D1D5DB".to_string(),
                     outline_color: "#000000".to_string(),
@@ -212,13 +226,24 @@ mod tests {
     #[test]
     fn builtin_style_templates_have_four_presets_with_i18n_keys() {
         let templates = SubtitleStyleTemplate::builtin_templates();
+        let expected_font = default_cjk_font_family();
         assert_eq!(templates.len(), 4);
         for tpl in &templates {
             assert!(tpl.is_builtin);
             assert!(tpl.i18n_key.is_some());
             assert!(tpl.primary.font_size > tpl.secondary.font_size);
+            assert_eq!(tpl.primary.font_name, expected_font);
+            assert_eq!(tpl.secondary.font_name, expected_font);
         }
         assert!(templates[2].primary.background_color.is_some());
         assert!(templates[2].primary.background_opacity > 0.0);
+    }
+
+    #[test]
+    fn default_cjk_font_family_selects_platform_appropriate_defaults() {
+        assert_eq!(default_cjk_font_family_for_os("windows"), "Microsoft YaHei");
+        assert_eq!(default_cjk_font_family_for_os("macos"), "PingFang SC");
+        assert_eq!(default_cjk_font_family_for_os("darwin"), "PingFang SC");
+        assert_eq!(default_cjk_font_family_for_os("linux"), "Noto Sans CJK SC");
     }
 }

@@ -1,5 +1,7 @@
 use crate::error::{sanitize_secret_text, CoreError, CoreResult};
-use crate::media::{configure_tokio_command, resolve_system_ffprobe, HardwareEncoder};
+use crate::media::{
+    configure_tokio_command, resolve_default_cjk_font, resolve_system_ffprobe, HardwareEncoder,
+};
 use crate::models::SynthesisMode;
 use crate::storage::replace_file_atomically;
 use std::ffi::OsString;
@@ -216,7 +218,8 @@ pub async fn render_ass_frame_preview(
 ) -> CoreResult<()> {
     let temp_path = build_temp_part_path(output_jpg);
     let ts_arg = format_ffmpeg_timestamp(timestamp_ms);
-    let mut vf = build_ass_filter(ass_path, fonts_dir);
+    let effective_fonts_dir = resolve_effective_fonts_dir_async(fonts_dir).await;
+    let mut vf = build_ass_filter(ass_path, effective_fonts_dir.as_deref());
     if let Some(scale_filter) = build_scale_filter(max_width) {
         vf.push(',');
         vf.push_str(&scale_filter);
@@ -352,7 +355,8 @@ pub async fn burn_hardsub(
 
     let total_duration_us = probe_duration_us_cancellable(ffmpeg_bin, video_path, &cancel).await?;
     let candidates = build_encoder_candidates(preferred_encoders);
-    let ass_filter = build_ass_filter(ass_path, fonts_dir);
+    let effective_fonts_dir = resolve_effective_fonts_dir_async(fonts_dir).await;
+    let ass_filter = build_ass_filter(ass_path, effective_fonts_dir.as_deref());
     let mut last_error: Option<CoreError> = None;
 
     for encoder in candidates {
@@ -470,6 +474,25 @@ pub(crate) fn format_ffmpeg_timestamp(timestamp_ms: u64) -> String {
     format!("{secs}.{millis:03}")
 }
 
+pub(crate) fn resolve_effective_fonts_dir(fonts_dir: Option<&Path>) -> Option<PathBuf> {
+    match fonts_dir {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => resolve_default_cjk_font()
+            .and_then(|font| font.path.parent().map(Path::to_path_buf))
+            .filter(|dir| !dir.as_os_str().is_empty() && dir.is_dir()),
+    }
+}
+
+async fn resolve_effective_fonts_dir_async(fonts_dir: Option<&Path>) -> Option<PathBuf> {
+    match fonts_dir {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => tokio::task::spawn_blocking(|| resolve_effective_fonts_dir(None))
+            .await
+            .ok()
+            .flatten(),
+    }
+}
+
 fn build_ass_filter(ass_path: &Path, fonts_dir: Option<&Path>) -> String {
     let mut filter = format!("ass=filename={}", escape_ffmpeg_filter_path(ass_path));
     if let Some(dir) = fonts_dir {
@@ -493,35 +516,116 @@ fn build_burn_hardsub_args(
     encoder: &HardwareEncoder,
     temp_path: &Path,
 ) -> Vec<OsString> {
+    build_burn_hardsub_args_for_os(
+        video_path,
+        ass_filter,
+        encoder,
+        temp_path,
+        std::env::consts::OS,
+    )
+}
+
+fn build_burn_hardsub_args_for_os(
+    video_path: &Path,
+    ass_filter: &str,
+    encoder: &HardwareEncoder,
+    temp_path: &Path,
+    target_os: &str,
+) -> Vec<OsString> {
+    let mut vf = format!("scale=trunc(iw/2)*2:trunc(ih/2)*2,{ass_filter}");
+    if matches!(encoder, HardwareEncoder::Vaapi) {
+        vf.push_str(",format=nv12,hwupload");
+    }
+
     let mut args = vec![
         OsString::from("-hide_banner"),
         OsString::from("-loglevel"),
         OsString::from("error"),
         OsString::from("-y"),
+    ];
+
+    if matches!(encoder, HardwareEncoder::Vaapi) && target_os.eq_ignore_ascii_case("linux") {
+        args.extend([
+            OsString::from("-vaapi_device"),
+            OsString::from("/dev/dri/renderD128"),
+        ]);
+    }
+
+    args.extend([
         OsString::from("-i"),
         video_path.as_os_str().to_os_string(),
         OsString::from("-vf"),
-        OsString::from(ass_filter),
+        OsString::from(vf),
         OsString::from("-map"),
         OsString::from("0:v:0"),
         OsString::from("-map"),
         OsString::from("0:a?"),
         OsString::from("-c:v"),
         OsString::from(encoder.ffmpeg_codec_name()),
-    ];
+    ]);
 
-    if matches!(encoder, HardwareEncoder::SoftwareLibx264) {
-        args.extend([
-            OsString::from("-preset"),
-            OsString::from("fast"),
-            OsString::from("-crf"),
-            OsString::from("20"),
-        ]);
+    match encoder {
+        HardwareEncoder::SoftwareLibx264 => {
+            args.extend([
+                OsString::from("-preset"),
+                OsString::from("fast"),
+                OsString::from("-crf"),
+                OsString::from("20"),
+                OsString::from("-pix_fmt"),
+                OsString::from("yuv420p"),
+            ]);
+        }
+        HardwareEncoder::Nvenc => {
+            args.extend([
+                OsString::from("-preset"),
+                OsString::from("p4"),
+                OsString::from("-cq"),
+                OsString::from("20"),
+                OsString::from("-b:v"),
+                OsString::from("0"),
+                OsString::from("-pix_fmt"),
+                OsString::from("yuv420p"),
+            ]);
+        }
+        HardwareEncoder::VideoToolbox => {
+            args.extend([
+                OsString::from("-q:v"),
+                OsString::from("65"),
+                OsString::from("-pix_fmt"),
+                OsString::from("yuv420p"),
+            ]);
+        }
+        HardwareEncoder::Qsv => {
+            args.extend([
+                OsString::from("-global_quality"),
+                OsString::from("22"),
+                OsString::from("-pix_fmt"),
+                OsString::from("nv12"),
+            ]);
+        }
+        HardwareEncoder::Amf => {
+            args.extend([
+                OsString::from("-quality"),
+                OsString::from("balanced"),
+                OsString::from("-rc"),
+                OsString::from("cqp"),
+                OsString::from("-qp_i"),
+                OsString::from("22"),
+                OsString::from("-qp_p"),
+                OsString::from("22"),
+                OsString::from("-pix_fmt"),
+                OsString::from("yuv420p"),
+            ]);
+        }
+        HardwareEncoder::Vaapi => {
+            args.extend([OsString::from("-qp"), OsString::from("22")]);
+        }
+        HardwareEncoder::Custom(_) => {
+            args.extend([OsString::from("-pix_fmt"), OsString::from("yuv420p")]);
+        }
     }
 
     args.extend([
-        OsString::from("-pix_fmt"),
-        OsString::from("yuv420p"),
         OsString::from("-c:a"),
         OsString::from("aac"),
         OsString::from("-b:a"),
@@ -537,6 +641,43 @@ fn build_burn_hardsub_args(
     ]);
 
     args
+}
+
+#[derive(Debug)]
+pub(crate) struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    pub(crate) fn arm(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for attempt in 0..TEMP_REMOVE_RETRIES {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => return,
+                Err(err) if err.kind() == ErrorKind::NotFound => return,
+                Err(_) if attempt + 1 < TEMP_REMOVE_RETRIES => {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt as u64 + 1)));
+                }
+                Err(_) => return,
+            }
+        }
+    }
 }
 
 async fn run_ffmpeg_to_output<F>(
@@ -556,6 +697,7 @@ where
     }
 
     ensure_parent_dir(output_path).await?;
+    let mut temp_guard = TempFileGuard::arm(temp_path);
     let _ = tokio::fs::remove_file(temp_path).await;
 
     let mut cmd = Command::new(ffmpeg_bin);
@@ -653,6 +795,7 @@ where
     }
 
     commit_temp_output(temp_path, output_path).await?;
+    temp_guard.disarm();
     on_progress(1.0);
 
     Ok(())
@@ -1448,6 +1591,331 @@ mod tests {
         assert!(!out_wav.exists());
         let events = recorded.lock().unwrap();
         assert!(events.iter().all(|&p| p < 1.0), "got events: {events:?}");
+    }
+
+    #[test]
+    fn build_burn_hardsub_args_configures_all_encoders_and_even_dimensions() {
+        let video = Path::new("in.mp4");
+        let ass_filter = "ass=filename=sub.ass";
+        let temp = Path::new("out.part.mp4");
+
+        let to_strings = |args: Vec<OsString>| -> Vec<String> {
+            args.into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let has_pair = |args: &[String], flag: &str, val: &str| -> bool {
+            args.windows(2).any(|w| w[0] == flag && w[1] == val)
+        };
+        let vf_of = |args: &[String]| -> String {
+            args.windows(2)
+                .find(|w| w[0] == "-vf")
+                .map(|w| w[1].clone())
+                .expect("missing -vf")
+        };
+
+        let sw = to_strings(build_burn_hardsub_args(
+            video,
+            ass_filter,
+            &HardwareEncoder::SoftwareLibx264,
+            temp,
+        ));
+        assert_eq!(
+            vf_of(&sw),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,ass=filename=sub.ass"
+        );
+        assert!(has_pair(&sw, "-c:v", "libx264"));
+        assert!(has_pair(&sw, "-preset", "fast"));
+        assert!(has_pair(&sw, "-crf", "20"));
+        assert!(has_pair(&sw, "-pix_fmt", "yuv420p"));
+
+        let nvenc = to_strings(build_burn_hardsub_args(
+            video,
+            ass_filter,
+            &HardwareEncoder::Nvenc,
+            temp,
+        ));
+        assert_eq!(
+            vf_of(&nvenc),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,ass=filename=sub.ass"
+        );
+        assert!(has_pair(&nvenc, "-c:v", "h264_nvenc"));
+        assert!(has_pair(&nvenc, "-preset", "p4"));
+        assert!(has_pair(&nvenc, "-cq", "20"));
+        assert!(has_pair(&nvenc, "-b:v", "0"));
+        assert!(has_pair(&nvenc, "-pix_fmt", "yuv420p"));
+
+        let vt = to_strings(build_burn_hardsub_args(
+            video,
+            ass_filter,
+            &HardwareEncoder::VideoToolbox,
+            temp,
+        ));
+        assert_eq!(
+            vf_of(&vt),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,ass=filename=sub.ass"
+        );
+        assert!(has_pair(&vt, "-c:v", "h264_videotoolbox"));
+        assert!(has_pair(&vt, "-q:v", "65"));
+        assert!(has_pair(&vt, "-pix_fmt", "yuv420p"));
+
+        let qsv = to_strings(build_burn_hardsub_args(
+            video,
+            ass_filter,
+            &HardwareEncoder::Qsv,
+            temp,
+        ));
+        assert_eq!(
+            vf_of(&qsv),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,ass=filename=sub.ass"
+        );
+        assert!(has_pair(&qsv, "-c:v", "h264_qsv"));
+        assert!(has_pair(&qsv, "-global_quality", "22"));
+        assert!(has_pair(&qsv, "-pix_fmt", "nv12"));
+        assert!(!has_pair(&qsv, "-pix_fmt", "yuv420p"));
+
+        let amf = to_strings(build_burn_hardsub_args(
+            video,
+            ass_filter,
+            &HardwareEncoder::Amf,
+            temp,
+        ));
+        assert_eq!(
+            vf_of(&amf),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,ass=filename=sub.ass"
+        );
+        assert!(has_pair(&amf, "-c:v", "h264_amf"));
+        assert!(has_pair(&amf, "-quality", "balanced"));
+        assert!(has_pair(&amf, "-rc", "cqp"));
+        assert!(has_pair(&amf, "-qp_i", "22"));
+        assert!(has_pair(&amf, "-qp_p", "22"));
+        assert!(has_pair(&amf, "-pix_fmt", "yuv420p"));
+
+        let vaapi_linux = to_strings(build_burn_hardsub_args_for_os(
+            video,
+            ass_filter,
+            &HardwareEncoder::Vaapi,
+            temp,
+            "linux",
+        ));
+        assert!(has_pair(
+            &vaapi_linux,
+            "-vaapi_device",
+            "/dev/dri/renderD128"
+        ));
+        let vaapi_dev_pos = vaapi_linux
+            .iter()
+            .position(|a| a == "-vaapi_device")
+            .unwrap();
+        let input_pos = vaapi_linux.iter().position(|a| a == "-i").unwrap();
+        assert!(vaapi_dev_pos < input_pos);
+        assert_eq!(
+            vf_of(&vaapi_linux),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,ass=filename=sub.ass,format=nv12,hwupload"
+        );
+        assert!(has_pair(&vaapi_linux, "-c:v", "h264_vaapi"));
+        assert!(has_pair(&vaapi_linux, "-qp", "22"));
+        assert!(!vaapi_linux.iter().any(|a| a == "-pix_fmt"));
+
+        let vaapi_win = to_strings(build_burn_hardsub_args_for_os(
+            video,
+            ass_filter,
+            &HardwareEncoder::Vaapi,
+            temp,
+            "windows",
+        ));
+        assert!(!vaapi_win.iter().any(|a| a == "-vaapi_device"));
+        assert!(!vaapi_win.iter().any(|a| a == "-pix_fmt"));
+
+        let custom = to_strings(build_burn_hardsub_args(
+            video,
+            ass_filter,
+            &HardwareEncoder::Custom("my_enc".to_string()),
+            temp,
+        ));
+        assert!(has_pair(&custom, "-c:v", "my_enc"));
+        assert!(has_pair(&custom, "-pix_fmt", "yuv420p"));
+    }
+
+    #[tokio::test]
+    async fn burn_hardsub_rounds_odd_dimensions_to_even_and_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ffmpeg = resolve_system_ffmpeg().unwrap();
+        let ffprobe = resolve_system_ffprobe().unwrap();
+
+        let odd_mov = tmp.path().join("odd.mov");
+        let mut cmd = Command::new(&ffmpeg);
+        configure_tokio_command(&mut cmd);
+        let gen = cmd
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=321x181:rate=25:duration=1",
+                "-an",
+                "-c:v",
+                "png",
+            ])
+            .arg(&odd_mov)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            gen.status.success(),
+            "odd fixture generation failed: {}",
+            String::from_utf8_lossy(&gen.stderr)
+        );
+
+        let ass_path = tmp.path().join("odd.ass");
+        std::fs::write(
+            &ass_path,
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Primary,Microsoft YaHei,32,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,20,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Primary,,0,0,0,,Odd OK\n",
+        )
+        .unwrap();
+
+        let out_mp4 = tmp.path().join("even_out.mp4");
+        burn_hardsub(
+            &ffmpeg,
+            &odd_mov,
+            &ass_path,
+            None,
+            &out_mp4,
+            &[HardwareEncoder::SoftwareLibx264],
+            CancellationToken::new(),
+            |_, _| {},
+        )
+        .await
+        .expect("burn_hardsub should round odd dimensions cleanly");
+
+        let mut probe_cmd = Command::new(&ffprobe);
+        configure_tokio_command(&mut probe_cmd);
+        let probe_out = probe_cmd
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0:s=x",
+            ])
+            .arg(&out_mp4)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&probe_out.stdout).trim(), "320x180");
+    }
+
+    #[test]
+    fn resolve_effective_fonts_dir_auto_resolves_cjk_dir_and_preserves_custom_path() {
+        let custom = Path::new("/custom/fonts/dir");
+        assert_eq!(
+            resolve_effective_fonts_dir(Some(custom)),
+            Some(custom.to_path_buf())
+        );
+
+        let auto = resolve_effective_fonts_dir(None);
+        if let Some(cjk_font) = resolve_default_cjk_font() {
+            let expected_dir = cjk_font.path.parent().unwrap().to_path_buf();
+            assert_eq!(auto.as_ref(), Some(&expected_dir));
+            assert!(auto.unwrap().is_dir());
+        }
+    }
+
+    #[test]
+    fn temp_file_guard_deletes_file_on_drop_unless_disarmed() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let armed_path = tmp.path().join("armed.part.mp4");
+        std::fs::write(&armed_path, b"partial").unwrap();
+        {
+            let _guard = TempFileGuard::arm(&armed_path);
+            assert!(armed_path.exists());
+        }
+        assert!(
+            !armed_path.exists(),
+            "armed TempFileGuard must delete temp file on drop"
+        );
+
+        let disarmed_path = tmp.path().join("disarmed.part.mp4");
+        std::fs::write(&disarmed_path, b"committed").unwrap();
+        {
+            let mut guard = TempFileGuard::arm(&disarmed_path);
+            guard.disarm();
+        }
+        assert!(
+            disarmed_path.exists(),
+            "disarmed TempFileGuard must preserve file on drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_ffmpeg_future_kills_child_and_removes_part_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ffmpeg = resolve_system_ffmpeg().unwrap();
+        let out_mp4 = tmp.path().join("dropped.mp4");
+        let temp_part = build_temp_part_path(&out_mp4);
+
+        let args = vec![
+            OsString::from("-hide_banner"),
+            OsString::from("-loglevel"),
+            OsString::from("error"),
+            OsString::from("-y"),
+            OsString::from("-f"),
+            OsString::from("lavfi"),
+            OsString::from("-i"),
+            OsString::from("testsrc=size=1280x720:rate=30:duration=30"),
+            OsString::from("-c:v"),
+            OsString::from("libx264"),
+            OsString::from("-preset"),
+            OsString::from("fast"),
+            OsString::from("-f"),
+            OsString::from("mp4"),
+            temp_part.as_os_str().to_os_string(),
+        ];
+
+        let temp_probe = temp_part.clone();
+        let cancel = CancellationToken::new();
+        let mut progress_cb = |_: f32| {};
+        let mut fut = Box::pin(run_ffmpeg_to_output(
+            &ffmpeg,
+            &args,
+            &temp_part,
+            &out_mp4,
+            &cancel,
+            None,
+            &mut progress_cb,
+        ));
+
+        tokio::select! {
+            res = &mut fut => {
+                panic!("expected future to remain in-flight before drop, got {res:?}");
+            }
+            _ = async {
+                for _ in 0..250 {
+                    if temp_probe.is_file() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            } => {}
+        }
+
+        assert!(
+            temp_part.is_file(),
+            "ffmpeg should have created .part.mp4 before drop"
+        );
+        drop(fut);
+        assert!(
+            !temp_part.exists(),
+            "dropping future must clean up .part.mp4 via TempFileGuard"
+        );
+        assert!(!out_mp4.exists());
     }
 
     #[test]
