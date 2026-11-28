@@ -299,6 +299,25 @@ impl PipelineRunner {
         let (current_wav, current_doc, last_doc_path) =
             self.load_preserved_artifacts(task_id, &task.workflow_snapshot.nodes[..inv_idx])?;
 
+        task.cost_summary = if inv_idx == 0 {
+            None
+        } else if let Some(ref preserved_doc) = current_doc {
+            Some(refine_post_asr(
+                preserved_doc,
+                &task.workflow_snapshot,
+                &completed_step_costs,
+                &pricing_ctx,
+            ))
+        } else if let Some(ref probe) = task.media_probe {
+            Some(estimate_pre_run(
+                probe.duration_ms,
+                &task.workflow_snapshot,
+                &pricing_ctx,
+            ))
+        } else {
+            None
+        };
+
         task.status = TaskStatus::Running;
         task.error_summary = None;
         task.updated_at = Utc::now().to_rfc3339();
@@ -307,6 +326,12 @@ impl PipelineRunner {
             task_id: task_id.to_string(),
             status: TaskStatus::Running,
         });
+        if let Some(ref summary) = task.cost_summary {
+            emit(PipelineEvent::CostUpdated {
+                task_id: task_id.to_string(),
+                cost_summary: summary.clone(),
+            });
+        }
 
         let body_res = self
             .run_task_body(
@@ -1309,6 +1334,16 @@ impl PipelineRunner {
         ))
     }
 
+    fn resolve_optional_api_key(&self, api_key_secret_ref: &str) -> CoreResult<String> {
+        if api_key_secret_ref.trim().is_empty() {
+            return Ok(String::new());
+        }
+        Ok(self
+            .secrets
+            .get_secret(api_key_secret_ref)?
+            .unwrap_or_default())
+    }
+
     fn build_cloud_asr_client(
         &self,
         settings: &AppSettings,
@@ -1327,10 +1362,7 @@ impl PipelineRunner {
                 CoreError::InvalidWorkflow("no enabled cloud ASR provider configured".to_string())
             })?,
         };
-        let api_key = self
-            .secrets
-            .get_secret(&provider.api_key_secret_ref)?
-            .unwrap_or_default();
+        let api_key = self.resolve_optional_api_key(&provider.api_key_secret_ref)?;
         let ffmpeg_bin = resolve_ffmpeg_bin(settings)?;
         let mut client = CloudAsrClient::new(
             provider.clone(),
@@ -1401,10 +1433,7 @@ impl PipelineRunner {
                 (dp, model_id, supports_thinking)
             };
 
-        let api_key = self
-            .secrets
-            .get_secret(&provider.api_key_secret_ref)?
-            .unwrap_or_default();
+        let api_key = self.resolve_optional_api_key(&provider.api_key_secret_ref)?;
         LlmClient::new(
             provider.base_url.clone(),
             api_key,
@@ -1963,5 +1992,464 @@ mod tests {
                 status: TaskStatus::Failed,
             } if task_id == "t-post-fail"
         )));
+    }
+
+    #[test]
+    fn build_clients_allow_keyless_providers_with_empty_or_whitespace_secret_ref() {
+        use crate::models::Currency;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_ffmpeg = tmp.path().join("ffmpeg.exe");
+        std::fs::write(&fake_ffmpeg, b"").unwrap();
+
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let runner = PipelineRunner::new(db, cache, secrets);
+
+        let mut settings = AppSettings {
+            ffmpeg_path: Some(fake_ffmpeg.to_string_lossy().into_owned()),
+            active_asr_mode: AsrMode::Cloud,
+            active_cloud_asr_id: Some("local-whisper-http".into()),
+            default_llm_provider_id: Some("ollama".into()),
+            default_llm_model_id: Some("qwen2.5:14b".into()),
+            ..AppSettings::default()
+        };
+
+        for empty_ref in ["", "   \t "] {
+            let asr_providers = vec![AsrProviderConfig {
+                id: "local-whisper-http".into(),
+                name: "Local Whisper Server".into(),
+                base_url: "http://127.0.0.1:8080/v1".into(),
+                model: "whisper-1".into(),
+                api_key_secret_ref: empty_ref.into(),
+                max_file_size_bytes: 24 * 1024 * 1024,
+                price_per_minute: None,
+                currency: Currency::Usd,
+                enabled: true,
+            }];
+            let (_asr_client, model_name) = runner
+                .build_cloud_asr_client(&settings, &asr_providers)
+                .expect("keyless cloud ASR client should build without secret lookup error");
+            assert_eq!(model_name, "whisper-1");
+
+            let llm_providers = vec![LlmProviderConfig {
+                id: "ollama".into(),
+                name: "Ollama".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                api_key_secret_ref: empty_ref.into(),
+                models: vec![LlmModelConfig {
+                    id: "qwen2.5:14b".into(),
+                    display_name: "Qwen 2.5 14B".into(),
+                    supports_thinking: false,
+                    pricing: None,
+                    is_local_free: true,
+                }],
+                default_model_id: Some("qwen2.5:14b".into()),
+                enabled: true,
+            }];
+            let llm_client = runner
+                .build_llm_client(&settings, &llm_providers, None)
+                .expect("keyless LLM client should build without secret lookup error");
+            assert_eq!(llm_client.model_id(), "qwen2.5:14b");
+        }
+
+        // Non-empty invalid secret ref still delegates to SecretStore validation.
+        settings.default_llm_provider_id = Some("bad-ref".into());
+        let bad_llm = vec![LlmProviderConfig {
+            id: "bad-ref".into(),
+            name: "Bad Ref".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key_secret_ref: "../escape".into(),
+            models: vec![LlmModelConfig {
+                id: "m1".into(),
+                display_name: "M1".into(),
+                supports_thinking: false,
+                pricing: None,
+                is_local_free: true,
+            }],
+            default_model_id: Some("m1".into()),
+            enabled: true,
+        }];
+        let err = runner
+            .build_llm_client(&settings, &bad_llm, None)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Storage(_)));
+    }
+
+    #[tokio::test]
+    async fn full_rerun_from_step_zero_clears_stale_final_cost_when_cancelled_before_asr() {
+        use crate::models::{Currency, MediaProbe, ModelPricing, PriceState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dummy_wav = tmp.path().join("clip.wav");
+        std::fs::write(&dummy_wav, b"RIFF").unwrap();
+        let dummy_wav_str = dummy_wav.to_string_lossy().into_owned();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let mut settings = db.load_settings().unwrap();
+        settings.ffprobe_path = Some(
+            tmp.path()
+                .join("missing-ffprobe.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        settings.local_asr.cpu_whisper_bin_path = Some("dummy-whisper".into());
+        settings.local_asr.model_path = Some("dummy-model.bin".into());
+        settings.default_llm_provider_id = Some("p1".into());
+        settings.default_llm_model_id = Some("m1".into());
+        db.save_settings(&settings).unwrap();
+
+        db.upsert_llm_provider(&LlmProviderConfig {
+            id: "p1".into(),
+            name: "Mock".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key_secret_ref: String::new(),
+            models: vec![LlmModelConfig {
+                id: "m1".into(),
+                display_name: "M1".into(),
+                supports_thinking: false,
+                pricing: Some(ModelPricing {
+                    input_per_million: 1.0,
+                    cached_input_per_million: None,
+                    output_per_million: 2.0,
+                    currency: Currency::Usd,
+                }),
+                is_local_free: false,
+            }],
+            default_model_id: Some("m1".into()),
+            enabled: true,
+        })
+        .unwrap();
+
+        let mut extract_disabled = PipelineNode::extract_audio_default();
+        extract_disabled.enabled = false;
+        let asr_node = PipelineNode::asr_default();
+        let translate_node = PipelineNode::default_translate();
+        let snapshot =
+            WorkflowSnapshot::with_nodes(vec![extract_disabled, asr_node, translate_node]);
+
+        let stale_final = aggregate_task_cost(
+            CostEstimateStage::Final,
+            vec![StepCostSummary {
+                node_id: "translate".into(),
+                node_name: "Translate".into(),
+                price_state: PriceState::Actual,
+                currency: Some(Currency::Usd),
+                estimated_tokens_min: None,
+                estimated_tokens_max: None,
+                usage: Some(TokenUsage {
+                    prompt_tokens: 5_000,
+                    completion_tokens: 1_000,
+                    cached_tokens: None,
+                    reasoning_tokens: None,
+                }),
+                actual_cost: Some(0.95),
+                cache_hit_rate: None,
+                cache_savings: None,
+            }],
+            None,
+        );
+
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        // Case A: no media_probe -> rerun_from=Some(0) cancelled before ASR leaves cost_summary = None.
+        let mut task_no_probe =
+            TaskRecord::new_from_preset("t-rerun0-none", &dummy_wav_str, &preset);
+        task_no_probe.workflow_snapshot = snapshot.clone();
+        task_no_probe.status = TaskStatus::Completed;
+        task_no_probe.cost_summary = Some(stale_final.clone());
+        db.create_task(&task_no_probe).unwrap();
+
+        let runner = PipelineRunner::new(Arc::clone(&db), Arc::clone(&cache), secrets);
+        let cancel_a = CancellationToken::new();
+        let cancel_a_sink = cancel_a.clone();
+        let emit_a: EventSink = Arc::new(move |ev| {
+            if matches!(ev, PipelineEvent::NodeStarted { ref node_id, .. } if node_id == "asr") {
+                cancel_a_sink.cancel();
+            }
+        });
+        let err_a = runner
+            .run_task("t-rerun0-none", Some(0), true, cancel_a, emit_a)
+            .await
+            .unwrap_err();
+        assert_eq!(err_a, CoreError::Cancelled);
+        let persisted_a = db.get_task("t-rerun0-none").unwrap().unwrap();
+        assert_eq!(persisted_a.status, TaskStatus::Cancelled);
+        assert_eq!(persisted_a.cost_summary, None);
+
+        // Case B: with media_probe -> rerun_from=Some(0) recalculates PreRun and drops stale Final.
+        let mut task_probed =
+            TaskRecord::new_from_preset("t-rerun0-probe", &dummy_wav_str, &preset);
+        task_probed.workflow_snapshot = snapshot;
+        task_probed.media_probe = Some(MediaProbe {
+            path: dummy_wav_str,
+            format_name: "wav".into(),
+            duration_ms: 120_000,
+            width: 0,
+            height: 0,
+            size_bytes: 2048,
+            video_codec: None,
+            audio_tracks: vec![],
+        });
+        task_probed.status = TaskStatus::Completed;
+        task_probed.cost_summary = Some(stale_final);
+        db.create_task(&task_probed).unwrap();
+
+        let cancel_b = CancellationToken::new();
+        let cancel_b_sink = cancel_b.clone();
+        let events_b = Arc::new(Mutex::new(Vec::new()));
+        let events_b_sink = Arc::clone(&events_b);
+        let emit_b: EventSink = Arc::new(move |ev| {
+            events_b_sink.lock().unwrap().push(ev.clone());
+            if matches!(ev, PipelineEvent::NodeStarted { ref node_id, .. } if node_id == "asr") {
+                cancel_b_sink.cancel();
+            }
+        });
+        let err_b = runner
+            .run_task("t-rerun0-probe", Some(0), true, cancel_b, emit_b)
+            .await
+            .unwrap_err();
+        assert_eq!(err_b, CoreError::Cancelled);
+        let persisted_b = db.get_task("t-rerun0-probe").unwrap().unwrap();
+        assert_eq!(persisted_b.status, TaskStatus::Cancelled);
+        let summary_b = persisted_b.cost_summary.expect("PreRun cost summary");
+        assert_eq!(summary_b.stage, CostEstimateStage::PreRun);
+        assert_eq!(summary_b.total_usage, TokenUsage::default());
+        assert!(events_b.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            PipelineEvent::CostUpdated { task_id, cost_summary }
+            if task_id == "t-rerun0-probe" && cost_summary.stage == CostEstimateStage::PreRun
+        )));
+    }
+
+    #[tokio::test]
+    async fn partial_rerun_after_asr_persists_refreshed_post_asr_cost_on_cancel() {
+        use crate::models::{Currency, ModelPricing, PriceState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let mut settings = db.load_settings().unwrap();
+        settings.default_llm_provider_id = Some("p1".into());
+        settings.default_llm_model_id = Some("m1".into());
+        db.save_settings(&settings).unwrap();
+
+        db.upsert_llm_provider(&LlmProviderConfig {
+            id: "p1".into(),
+            name: "Mock".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key_secret_ref: String::new(),
+            models: vec![LlmModelConfig {
+                id: "m1".into(),
+                display_name: "M1".into(),
+                supports_thinking: false,
+                pricing: Some(ModelPricing {
+                    input_per_million: 1.0,
+                    cached_input_per_million: None,
+                    output_per_million: 2.0,
+                    currency: Currency::Usd,
+                }),
+                is_local_free: false,
+            }],
+            default_model_id: Some("m1".into()),
+            enabled: true,
+        })
+        .unwrap();
+
+        let mut extract_disabled = PipelineNode::extract_audio_default();
+        extract_disabled.enabled = false;
+        let asr_node = PipelineNode::asr_default();
+        let translate_node = PipelineNode::default_translate();
+        let snapshot = WorkflowSnapshot::with_nodes(vec![
+            extract_disabled.clone(),
+            asr_node.clone(),
+            translate_node.clone(),
+        ]);
+
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let mut task = TaskRecord::new_from_preset("t-partial-cost", "clip.mp4", &preset);
+        task.workflow_snapshot = snapshot;
+
+        let extract_hash = compute_node_config_hash(
+            &extract_disabled,
+            task.global_context.as_deref(),
+            task.source_language.as_deref(),
+            &task.target_language,
+            task.selected_audio_track,
+        );
+        let asr_hash = compute_node_config_hash(
+            &asr_node,
+            task.global_context.as_deref(),
+            task.source_language.as_deref(),
+            &task.target_language,
+            task.selected_audio_track,
+        );
+        let translate_hash = compute_node_config_hash(
+            &translate_node,
+            task.global_context.as_deref(),
+            task.source_language.as_deref(),
+            &task.target_language,
+            task.selected_audio_track,
+        );
+
+        let asr_step_cost = StepCostSummary {
+            node_id: asr_node.id.clone(),
+            node_name: asr_node.name.clone(),
+            price_state: PriceState::Actual,
+            currency: Some(Currency::Usd),
+            estimated_tokens_min: None,
+            estimated_tokens_max: None,
+            usage: None,
+            actual_cost: Some(0.05),
+            cache_hit_rate: None,
+            cache_savings: None,
+        };
+        let old_translate_cost = StepCostSummary {
+            node_id: translate_node.id.clone(),
+            node_name: translate_node.name.clone(),
+            price_state: PriceState::Actual,
+            currency: Some(Currency::Usd),
+            estimated_tokens_min: None,
+            estimated_tokens_max: None,
+            usage: Some(TokenUsage {
+                prompt_tokens: 4_000,
+                completion_tokens: 1_000,
+                cached_tokens: None,
+                reasoning_tokens: None,
+            }),
+            actual_cost: Some(0.80),
+            cache_hit_rate: None,
+            cache_savings: None,
+        };
+        task.status = TaskStatus::Completed;
+        task.cost_summary = Some(aggregate_task_cost(
+            CostEstimateStage::Final,
+            vec![asr_step_cost.clone(), old_translate_cost.clone()],
+            None,
+        ));
+        db.create_task(&task).unwrap();
+
+        let asr_path = cache
+            .write_step_doc(
+                "t-partial-cost",
+                &asr_node.id,
+                &SubtitleDocument::sample_two_cues(),
+            )
+            .unwrap();
+        let trans_path = cache
+            .write_step_doc(
+                "t-partial-cost",
+                &translate_node.id,
+                &SubtitleDocument::sample_two_cues(),
+            )
+            .unwrap();
+
+        db.upsert_node_run(&build_skipped_record(
+            "t-partial-cost",
+            &extract_disabled,
+            extract_hash,
+            "disabled",
+        ))
+        .unwrap();
+        db.upsert_node_run(&NodeRunRecord {
+            task_id: "t-partial-cost".into(),
+            node_id: asr_node.id.clone(),
+            node_name: asr_node.name.clone(),
+            node_kind: asr_node.kind,
+            status: NodeStatus::Completed,
+            model_used: Some("whisper-1".into()),
+            backend_used: Some("cloud".into()),
+            config_hash: Some(asr_hash),
+            duration_ms: 100,
+            batches: 1,
+            retries: 0,
+            usage: None,
+            cost_summary: Some(asr_step_cost),
+            input_cache_path: None,
+            output_cache_path: Some(asr_path.to_string_lossy().into_owned()),
+            log_summary: None,
+            sanitized_error: None,
+            updated_at: "2026-11-28T10:00:00Z".into(),
+        })
+        .unwrap();
+        db.upsert_node_run(&NodeRunRecord {
+            task_id: "t-partial-cost".into(),
+            node_id: translate_node.id.clone(),
+            node_name: translate_node.name.clone(),
+            node_kind: translate_node.kind,
+            status: NodeStatus::Completed,
+            model_used: Some("m1".into()),
+            backend_used: Some("llm".into()),
+            config_hash: Some(translate_hash),
+            duration_ms: 100,
+            batches: 1,
+            retries: 0,
+            usage: old_translate_cost.usage.clone(),
+            cost_summary: Some(old_translate_cost),
+            input_cache_path: Some(asr_path.to_string_lossy().into_owned()),
+            output_cache_path: Some(trans_path.to_string_lossy().into_owned()),
+            log_summary: None,
+            sanitized_error: None,
+            updated_at: "2026-11-28T10:00:01Z".into(),
+        })
+        .unwrap();
+
+        let runner = PipelineRunner::new(Arc::clone(&db), cache, secrets);
+        let cancel = CancellationToken::new();
+        let cancel_sink = cancel.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let emit: EventSink = Arc::new(move |ev| {
+            events_sink.lock().unwrap().push(ev.clone());
+            if matches!(ev, PipelineEvent::NodeStarted { ref node_id, .. } if node_id == "translate")
+            {
+                cancel_sink.cancel();
+            }
+        });
+
+        let err = runner
+            .run_task("t-partial-cost", Some(2), true, cancel, emit)
+            .await
+            .unwrap_err();
+        assert_eq!(err, CoreError::Cancelled);
+
+        let persisted = db.get_task("t-partial-cost").unwrap().unwrap();
+        assert_eq!(persisted.status, TaskStatus::Cancelled);
+        let summary = persisted.cost_summary.expect("PostAsr cost summary");
+        assert_eq!(summary.stage, CostEstimateStage::PostAsr);
+        assert_eq!(summary.total_usage, TokenUsage::default());
+        assert_eq!(summary.steps.len(), 2);
+        assert_eq!(summary.steps[0].node_id, "asr");
+        assert_eq!(summary.steps[0].price_state, PriceState::Actual);
+        assert_eq!(summary.steps[0].actual_cost, Some(0.05));
+        assert_eq!(summary.steps[1].node_id, "translate");
+        assert!(matches!(
+            summary.steps[1].price_state,
+            PriceState::EstimatedRange { .. }
+        ));
+        assert_eq!(summary.totals_by_currency[0].actual_spent, 0.05);
+
+        let captured = events.lock().unwrap();
+        let running_pos = captured
+            .iter()
+            .position(|ev| {
+                matches!(
+                    ev,
+                    PipelineEvent::TaskStatusChanged {
+                        task_id,
+                        status: TaskStatus::Running,
+                    } if task_id == "t-partial-cost"
+                )
+            })
+            .expect("Running event");
+        assert!(matches!(
+            captured.get(running_pos + 1),
+            Some(PipelineEvent::CostUpdated { task_id, cost_summary })
+            if task_id == "t-partial-cost" && cost_summary.stage == CostEstimateStage::PostAsr
+        ));
     }
 }

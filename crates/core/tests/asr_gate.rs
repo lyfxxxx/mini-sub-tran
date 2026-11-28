@@ -1009,3 +1009,56 @@ async fn local_whisper_cancellation_kills_child_and_cleans_temp_json() {
         "temp whisper work dirs leaked after cancellation: {after_entries:?}"
     );
 }
+
+#[tokio::test]
+async fn cloud_asr_normalizes_regional_language_codes_and_omits_auto() {
+    let ffmpeg = resolve_system_ffmpeg().expect("system ffmpeg required");
+    let temp = tempfile::tempdir().unwrap();
+    let short_wav = temp.path().join("lang.wav");
+    generate_test_wav(&ffmpeg, &short_wav, 2);
+
+    let server = MockHttpServer::start().await;
+    server.register_asr(
+        "/lang/audio/transcriptions",
+        MockAsrResponse::VerboseJson {
+            language: Some("zh".to_string()),
+            duration: 2.0,
+            text: "你好世界".to_string(),
+            segments: vec![MockAsrSegment {
+                id: 0,
+                start: 0.1,
+                end: 1.8,
+                text: "你好世界".to_string(),
+                words: None,
+            }],
+            words: vec![],
+        },
+    );
+
+    let client = CloudAsrClient::new(
+        cloud_asr_config(server.url("/lang")),
+        "sk-lang-test".to_string(),
+        ffmpeg,
+        None,
+    )
+    .unwrap();
+
+    for lang_opt in [Some("zh-CN"), Some("zh_TW"), None, Some("auto")] {
+        client
+            .transcribe(
+                &short_wav,
+                lang_opt,
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+    }
+
+    let recorded = server.recorded_asr_requests("/lang/audio/transcriptions");
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded[0].language.as_deref(), Some("zh"));
+    assert_eq!(recorded[1].language.as_deref(), Some("zh"));
+    assert_eq!(recorded[2].language, None);
+    assert_eq!(recorded[3].language, None);
+}

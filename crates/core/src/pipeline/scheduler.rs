@@ -7,18 +7,22 @@ use crate::models::{
     ExportFormat, NodeKind, SubtitleDocument, SubtitleStyleTemplate, SynthesisMode, TaskRecord,
     TaskStatus,
 };
-use crate::storage::{atomic_write_bytes, AppDatabase, SecretStore, TaskCacheStore};
+use crate::storage::{
+    atomic_write_bytes, validate_path_segment, AppDatabase, SecretStore, TaskCacheStore,
+};
 use crate::subtitle::{serialize_ass, serialize_srt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+type TaskTokenMap = HashMap<String, CancellationToken>;
 type ExportTokenMap = HashMap<String, Vec<(String, CancellationToken)>>;
+type LockedTokenMaps<'a> = (MutexGuard<'a, TaskTokenMap>, MutexGuard<'a, ExportTokenMap>);
 
 /// Default maximum number of concurrent cloud ASR / LLM tasks.
 pub const DEFAULT_CLOUD_CONCURRENCY: u32 = 3;
@@ -145,6 +149,36 @@ impl JobScheduler {
         self.cloud_task_sem.available_permits()
     }
 
+    fn lock_tokens(&self) -> CoreResult<LockedTokenMaps<'_>> {
+        let task_tokens = self
+            .task_tokens
+            .lock()
+            .map_err(|_| CoreError::Other("scheduler token lock poisoned".to_string()))?;
+        let export_tokens = self
+            .export_tokens_by_task
+            .lock()
+            .map_err(|_| CoreError::Other("scheduler export token lock poisoned".to_string()))?;
+        Ok((task_tokens, export_tokens))
+    }
+
+    fn ensure_task_idle_for_pipeline(
+        task_id: &str,
+        task_tokens: &TaskTokenMap,
+        export_tokens: &ExportTokenMap,
+    ) -> CoreResult<()> {
+        if task_tokens.contains_key(task_id) {
+            return Err(CoreError::InvalidWorkflow(format!(
+                "task '{task_id}' is already running"
+            )));
+        }
+        if export_tokens.contains_key(task_id) {
+            return Err(CoreError::InvalidWorkflow(format!(
+                "task '{task_id}' has active export jobs"
+            )));
+        }
+        Ok(())
+    }
+
     /// Submits a single task pipeline run in the background after preflight proofread validation.
     pub fn submit_task(
         &self,
@@ -158,16 +192,9 @@ impl JobScheduler {
 
         let cancel = CancellationToken::new();
         {
-            let mut tokens = self
-                .task_tokens
-                .lock()
-                .map_err(|_| CoreError::Other("scheduler token lock poisoned".to_string()))?;
-            if tokens.contains_key(&task_id) {
-                return Err(CoreError::InvalidWorkflow(format!(
-                    "task '{task_id}' is already running"
-                )));
-            }
-            tokens.insert(task_id.clone(), cancel.clone());
+            let (mut task_tokens, export_tokens) = self.lock_tokens()?;
+            Self::ensure_task_idle_for_pipeline(&task_id, &task_tokens, &export_tokens)?;
+            task_tokens.insert(task_id.clone(), cancel.clone());
         }
 
         Ok(self.spawn_reserved_task(task_id, rerun_from, allow_overwrite_proofread, cancel))
@@ -195,20 +222,13 @@ impl JobScheduler {
 
         let mut reserved = Vec::with_capacity(ids.len());
         {
-            let mut tokens = self
-                .task_tokens
-                .lock()
-                .map_err(|_| CoreError::Other("scheduler token lock poisoned".to_string()))?;
+            let (mut task_tokens, export_tokens) = self.lock_tokens()?;
             for id in &ids {
-                if tokens.contains_key(id) {
-                    return Err(CoreError::InvalidWorkflow(format!(
-                        "task '{id}' is already running"
-                    )));
-                }
+                Self::ensure_task_idle_for_pipeline(id, &task_tokens, &export_tokens)?;
             }
             for id in ids {
                 let cancel = CancellationToken::new();
-                tokens.insert(id.clone(), cancel.clone());
+                task_tokens.insert(id.clone(), cancel.clone());
                 reserved.push((id, cancel));
             }
         }
@@ -252,16 +272,55 @@ impl JobScheduler {
     }
 
     /// Submits export and/or video synthesis jobs, strictly serializing `HardSubMp4` burn-in.
-    pub fn submit_export_jobs(&self, jobs: Vec<ExportJob>) -> Vec<JoinHandle<CoreResult<()>>> {
-        let mut handles = Vec::with_capacity(jobs.len());
-        for job in jobs {
-            let cancel = CancellationToken::new();
-            if let Ok(mut map) = self.export_tokens_by_task.lock() {
-                map.entry(job.task_id.clone())
-                    .or_default()
-                    .push((job.job_id.clone(), cancel.clone()));
+    pub fn submit_export_jobs(
+        &self,
+        jobs: Vec<ExportJob>,
+    ) -> CoreResult<Vec<JoinHandle<CoreResult<()>>>> {
+        let mut seen_pairs = HashSet::with_capacity(jobs.len());
+        for job in &jobs {
+            validate_path_segment("job_id", &job.job_id)?;
+            validate_path_segment("task_id", &job.task_id)?;
+            if !seen_pairs.insert((job.task_id.as_str(), job.job_id.as_str())) {
+                return Err(CoreError::InvalidWorkflow(format!(
+                    "duplicate export job '{}' for task '{}'",
+                    job.job_id, job.task_id
+                )));
+            }
+        }
+
+        let mut reserved = Vec::with_capacity(jobs.len());
+        {
+            let (task_tokens, mut export_tokens) = self.lock_tokens()?;
+            for job in &jobs {
+                if task_tokens.contains_key(&job.task_id) {
+                    return Err(CoreError::InvalidWorkflow(format!(
+                        "cannot export task '{}' while pipeline is running",
+                        job.task_id
+                    )));
+                }
+                if export_tokens
+                    .get(&job.task_id)
+                    .is_some_and(|entries| entries.iter().any(|(jid, _)| jid == &job.job_id))
+                {
+                    return Err(CoreError::InvalidWorkflow(format!(
+                        "export job '{}' is already active for task '{}'",
+                        job.job_id, job.task_id
+                    )));
+                }
             }
 
+            for job in jobs {
+                let cancel = CancellationToken::new();
+                export_tokens
+                    .entry(job.task_id.clone())
+                    .or_default()
+                    .push((job.job_id.clone(), cancel.clone()));
+                reserved.push((job, cancel));
+            }
+        }
+
+        let mut handles = Vec::with_capacity(reserved.len());
+        for (job, cancel) in reserved {
             self.active_jobs.fetch_add(1, Ordering::SeqCst);
             let active_jobs = Arc::clone(&self.active_jobs);
             let export_tokens = Arc::clone(&self.export_tokens_by_task);
@@ -285,7 +344,7 @@ impl JobScheduler {
                 execute_export_job(runner, hardsub_sem, job, cancel, emit).await
             }));
         }
-        handles
+        Ok(handles)
     }
 
     /// Cancels any active pipeline run and export jobs associated with `task_id`.
@@ -345,6 +404,7 @@ async fn execute_export_job_inner(
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
+    validate_path_segment("job_id", &job.job_id)?;
 
     let task = runner
         .db()
@@ -614,20 +674,22 @@ mod tests {
 
         let srt_out = tmp.path().join("exports").join("out.srt");
         let ass_out = tmp.path().join("exports").join("out.ass");
-        let handles = scheduler.submit_export_jobs(vec![
-            ExportJob {
-                job_id: "j-srt".into(),
-                task_id: "t-exp".into(),
-                output_path: srt_out.clone(),
-                kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
-            },
-            ExportJob {
-                job_id: "j-ass".into(),
-                task_id: "t-exp".into(),
-                output_path: ass_out.clone(),
-                kind: ExportJobKind::SubtitleFile(ExportFormat::Ass),
-            },
-        ]);
+        let handles = scheduler
+            .submit_export_jobs(vec![
+                ExportJob {
+                    job_id: "j-srt".into(),
+                    task_id: "t-exp".into(),
+                    output_path: srt_out.clone(),
+                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                },
+                ExportJob {
+                    job_id: "j-ass".into(),
+                    task_id: "t-exp".into(),
+                    output_path: ass_out.clone(),
+                    kind: ExportJobKind::SubtitleFile(ExportFormat::Ass),
+                },
+            ])
+            .unwrap();
         for h in handles {
             h.await.unwrap().unwrap();
         }
@@ -704,20 +766,22 @@ mod tests {
 
         let srt_out = tmp.path().join("exports").join("race.srt");
         let ass_out = tmp.path().join("exports").join("race.ass");
-        let handles = scheduler.submit_export_jobs(vec![
-            ExportJob {
-                job_id: "j-race-srt".into(),
-                task_id: "t-exp-race".into(),
-                output_path: srt_out,
-                kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
-            },
-            ExportJob {
-                job_id: "j-race-ass".into(),
-                task_id: "t-exp-race".into(),
-                output_path: ass_out,
-                kind: ExportJobKind::SubtitleFile(ExportFormat::Ass),
-            },
-        ]);
+        let handles = scheduler
+            .submit_export_jobs(vec![
+                ExportJob {
+                    job_id: "j-race-srt".into(),
+                    task_id: "t-exp-race".into(),
+                    output_path: srt_out,
+                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                },
+                ExportJob {
+                    job_id: "j-race-ass".into(),
+                    task_id: "t-exp-race".into(),
+                    output_path: ass_out,
+                    kind: ExportJobKind::SubtitleFile(ExportFormat::Ass),
+                },
+            ])
+            .unwrap();
 
         for h in handles {
             h.await.unwrap().unwrap();
@@ -846,5 +910,234 @@ mod tests {
             ev,
             PipelineEvent::TaskStatusChanged { task_id, .. } if task_id == "t-idle"
         )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn scheduler_enforces_pipeline_export_mutual_exclusion_and_validates_job_id() {
+        use crate::pipeline::PipelineEvent;
+        use std::sync::Condvar;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let mut exp_task = TaskRecord::new_from_preset("t-excl-exp", "a.mp4", &preset);
+        exp_task.status = TaskStatus::AwaitingReview;
+        db.create_task(&exp_task).unwrap();
+        cache
+            .write_proofread("t-excl-exp", &SubtitleDocument::sample_two_cues(), false)
+            .unwrap();
+
+        let mut run_task = TaskRecord::new_from_preset("t-excl-run", "b.mp4", &preset);
+        run_task.status = TaskStatus::Pending;
+        db.create_task(&run_task).unwrap();
+        cache
+            .write_proofread("t-excl-run", &SubtitleDocument::sample_two_cues(), false)
+            .unwrap();
+
+        let mut idle_task = TaskRecord::new_from_preset("t-excl-idle", "c.mp4", &preset);
+        idle_task.status = TaskStatus::AwaitingReview;
+        db.create_task(&idle_task).unwrap();
+        cache
+            .write_proofread("t-excl-idle", &SubtitleDocument::sample_two_cues(), false)
+            .unwrap();
+
+        let exp_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let run_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let exp_gate_sink = Arc::clone(&exp_gate);
+        let run_gate_sink = Arc::clone(&run_gate);
+
+        let emit: EventSink = Arc::new(move |ev| match ev {
+            PipelineEvent::ExportProgress { ref task_id, .. } if task_id == "t-excl-exp" => {
+                let (lock, cvar) = &*exp_gate_sink;
+                let mut st = lock.lock().unwrap();
+                st.0 = true;
+                cvar.notify_all();
+                while !st.1 {
+                    let (next, res) = cvar.wait_timeout(st, Duration::from_secs(3)).unwrap();
+                    st = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+            PipelineEvent::TaskStatusChanged {
+                ref task_id,
+                status: TaskStatus::Running,
+            } if task_id == "t-excl-run" => {
+                let (lock, cvar) = &*run_gate_sink;
+                let mut st = lock.lock().unwrap();
+                st.0 = true;
+                cvar.notify_all();
+                while !st.1 {
+                    let (next, res) = cvar.wait_timeout(st, Duration::from_secs(3)).unwrap();
+                    st = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        });
+
+        let scheduler = JobScheduler::from_deps(
+            Arc::clone(&db),
+            Arc::clone(&cache),
+            secrets,
+            DEFAULT_CLOUD_CONCURRENCY,
+            emit,
+        );
+
+        // 1. Path-traversal and invalid job_ids are rejected upfront with CoreError::Storage(_).
+        for bad_job_id in ["../evil", "", "  ", "a/b", "CON"] {
+            let err = scheduler
+                .submit_export_jobs(vec![ExportJob {
+                    job_id: bad_job_id.into(),
+                    task_id: "t-excl-exp".into(),
+                    output_path: tmp.path().join("bad.srt"),
+                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                }])
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Storage(_)),
+                "expected CoreError::Storage for job_id='{bad_job_id}', got {err:?}"
+            );
+            assert!(!scheduler.has_active_jobs());
+        }
+
+        // Duplicate (task_id, job_id) in one submission is rejected atomically.
+        let dup_err = scheduler
+            .submit_export_jobs(vec![
+                ExportJob {
+                    job_id: "dup-j".into(),
+                    task_id: "t-excl-exp".into(),
+                    output_path: tmp.path().join("dup1.srt"),
+                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                },
+                ExportJob {
+                    job_id: "dup-j".into(),
+                    task_id: "t-excl-exp".into(),
+                    output_path: tmp.path().join("dup2.srt"),
+                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(dup_err, CoreError::InvalidWorkflow(_)));
+        assert!(!scheduler.has_active_jobs());
+
+        // Defensive check inside execute_export_job_inner also rejects invalid job_id.
+        let inner_err = execute_export_job_inner(
+            scheduler.runner(),
+            &scheduler.hardsub_sem,
+            &ExportJob {
+                job_id: "../evil".into(),
+                task_id: "t-excl-exp".into(),
+                output_path: tmp.path().join("inner_bad.srt"),
+                kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+            },
+            &CancellationToken::new(),
+            &noop_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(inner_err, CoreError::Storage(_)));
+
+        // 2. Active export blocks submit_task, submit_batch, and colliding export job_id.
+        let mut exp_handles = scheduler
+            .submit_export_jobs(vec![ExportJob {
+                job_id: "active-exp-1".into(),
+                task_id: "t-excl-exp".into(),
+                output_path: tmp.path().join("active.srt"),
+                kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+            }])
+            .unwrap();
+        {
+            let (lock, cvar) = &*exp_gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                let (next, res) = cvar.wait_timeout(st, Duration::from_secs(3)).unwrap();
+                st = next;
+                if res.timed_out() {
+                    panic!("export job did not enter ExportProgress gate in time");
+                }
+            }
+        }
+
+        let task_err = scheduler.submit_task("t-excl-exp", None, true).unwrap_err();
+        assert!(matches!(task_err, CoreError::InvalidWorkflow(_)));
+
+        let batch_err = scheduler
+            .submit_batch(["t-excl-idle", "t-excl-exp"])
+            .unwrap_err();
+        assert!(matches!(batch_err, CoreError::InvalidWorkflow(_)));
+        assert_eq!(
+            db.get_task("t-excl-idle").unwrap().unwrap().status,
+            TaskStatus::AwaitingReview
+        );
+
+        let collide_err = scheduler
+            .submit_export_jobs(vec![ExportJob {
+                job_id: "active-exp-1".into(),
+                task_id: "t-excl-exp".into(),
+                output_path: tmp.path().join("collide.srt"),
+                kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+            }])
+            .unwrap_err();
+        assert!(matches!(collide_err, CoreError::InvalidWorkflow(_)));
+
+        {
+            let (lock, cvar) = &*exp_gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cvar.notify_all();
+        }
+        exp_handles.pop().unwrap().await.unwrap().unwrap();
+        assert!(!scheduler.has_active_jobs());
+
+        // 3. Active pipeline run blocks submit_export_jobs atomically for that task_id.
+        let run_handle = scheduler.submit_task("t-excl-run", None, true).unwrap();
+        {
+            let (lock, cvar) = &*run_gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                let (next, res) = cvar.wait_timeout(st, Duration::from_secs(3)).unwrap();
+                st = next;
+                if res.timed_out() {
+                    panic!("pipeline task did not enter Running state in time");
+                }
+            }
+        }
+
+        let blocked_idle_out = tmp.path().join("blocked_idle.srt");
+        let export_blocked_err = scheduler
+            .submit_export_jobs(vec![
+                ExportJob {
+                    job_id: "j-idle-never".into(),
+                    task_id: "t-excl-idle".into(),
+                    output_path: blocked_idle_out.clone(),
+                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                },
+                ExportJob {
+                    job_id: "j-run-blocked".into(),
+                    task_id: "t-excl-run".into(),
+                    output_path: tmp.path().join("blocked_run.srt"),
+                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(export_blocked_err, CoreError::InvalidWorkflow(_)));
+        assert!(!blocked_idle_out.exists());
+
+        {
+            let (lock, cvar) = &*run_gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cvar.notify_all();
+        }
+        let _ = run_handle.await.unwrap();
+        assert!(!scheduler.has_active_jobs());
     }
 }

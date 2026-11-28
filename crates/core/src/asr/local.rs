@@ -1,5 +1,5 @@
 use super::trait_def::{AsrEngine, AsrOutput, ProgressCallback, TimestampGranularity};
-use super::{parse_wav_duration_ms, validate_existing_file, TempWorkDir};
+use super::{normalize_whisper_lang, parse_wav_duration_ms, validate_existing_file, TempWorkDir};
 use crate::error::{sanitize_secret_text, CoreError, CoreResult};
 use crate::media::configure_tokio_command;
 use crate::models::{
@@ -398,23 +398,6 @@ fn infer_backend_label(bin_path: &Path) -> String {
     } else {
         "vulkan".to_string()
     }
-}
-
-pub(crate) fn normalize_whisper_lang(source_lang: Option<&str>) -> String {
-    let Some(raw) = source_lang.map(str::trim).filter(|s| !s.is_empty()) else {
-        return "auto".to_string();
-    };
-    if raw.eq_ignore_ascii_case("auto") {
-        return "auto".to_string();
-    }
-    let normalized = raw.replace('_', "-");
-    let lower = normalized.to_ascii_lowercase();
-    if let Some((base, _region)) = lower.split_once('-') {
-        if (2..=3).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_alphabetic()) {
-            return base.to_string();
-        }
-    }
-    lower
 }
 
 pub(crate) fn build_whisper_args(

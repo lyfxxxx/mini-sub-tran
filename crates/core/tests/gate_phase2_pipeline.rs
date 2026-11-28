@@ -1258,7 +1258,7 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
         })
         .collect();
 
-    let exp_handles = scheduler.submit_export_jobs(export_jobs.clone());
+    let exp_handles = scheduler.submit_export_jobs(export_jobs.clone()).unwrap();
     assert!(scheduler.has_active_jobs());
     for h in exp_handles {
         h.await.unwrap().unwrap();
@@ -1281,7 +1281,7 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
         output_path: tmp.path().join("out.srt"),
         kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
     };
-    let srt_handles = scheduler.submit_export_jobs(vec![srt_job.clone()]);
+    let srt_handles = scheduler.submit_export_jobs(vec![srt_job.clone()]).unwrap();
     for h in srt_handles {
         h.await.unwrap().unwrap();
     }

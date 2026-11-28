@@ -125,6 +125,23 @@ pub(crate) fn parse_wav_duration_ms(path: &Path) -> Option<u64> {
     Some(((data as u128 * 1000) / rate as u128) as u64)
 }
 
+pub(crate) fn normalize_whisper_lang(source_lang: Option<&str>) -> String {
+    let Some(raw) = source_lang.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "auto".to_string();
+    };
+    if raw.eq_ignore_ascii_case("auto") {
+        return "auto".to_string();
+    }
+    let normalized = raw.replace('_', "-");
+    let lower = normalized.to_ascii_lowercase();
+    if let Some((base, _region)) = lower.split_once('-') {
+        if (2..=3).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return base.to_string();
+        }
+    }
+    lower
+}
+
 pub(crate) fn validate_existing_file(path: &Path, label: &str) -> CoreResult<()> {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => Ok(()),
@@ -136,5 +153,21 @@ pub(crate) fn validate_existing_file(path: &Path, label: &str) -> CoreResult<()>
             "cannot access {label} file '{}': {err}",
             path.display()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_whisper_lang_strips_regional_subtags_and_preserves_auto() {
+        assert_eq!(normalize_whisper_lang(None), "auto");
+        assert_eq!(normalize_whisper_lang(Some("")), "auto");
+        assert_eq!(normalize_whisper_lang(Some("  auto  ")), "auto");
+        assert_eq!(normalize_whisper_lang(Some("zh-CN")), "zh");
+        assert_eq!(normalize_whisper_lang(Some("zh_TW")), "zh");
+        assert_eq!(normalize_whisper_lang(Some("en-US")), "en");
+        assert_eq!(normalize_whisper_lang(Some("ja")), "ja");
     }
 }

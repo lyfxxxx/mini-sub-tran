@@ -1,6 +1,6 @@
 use super::local::parse_hms_ms;
 use super::trait_def::{AsrEngine, AsrOutput, ProgressCallback, TimestampGranularity};
-use super::{parse_wav_duration_ms, validate_existing_file, TempWorkDir};
+use super::{normalize_whisper_lang, parse_wav_duration_ms, validate_existing_file, TempWorkDir};
 use crate::error::{sanitize_secret_text, CoreError, CoreResult};
 use crate::media::{compress_audio_for_cloud, configure_tokio_command, resolve_system_ffprobe};
 use crate::models::{AsrProviderConfig, SubtitleCue, SubtitleDocument, WordTimestamp};
@@ -414,11 +414,9 @@ impl CloudAsrClient {
             }
         }
 
-        if let Some(lang) = source_lang
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        {
-            form = form.text("language", lang.to_string());
+        let normalized_lang = normalize_whisper_lang(source_lang);
+        if normalized_lang != "auto" {
+            form = form.text("language", normalized_lang);
         }
 
         let url = self.endpoint_url();
