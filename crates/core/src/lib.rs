@@ -5,6 +5,7 @@ pub mod error;
 pub mod llm;
 pub mod media;
 pub mod models;
+pub mod pipeline;
 pub mod storage;
 pub mod subtitle;
 
@@ -15,6 +16,7 @@ pub use error::{sanitize_secret_text, CoreError, CoreErrorPayload, CoreResult};
 pub use llm::*;
 pub use media::*;
 pub use models::*;
+pub use pipeline::*;
 pub use storage::*;
 pub use subtitle::*;
 pub use tokio_util::sync::CancellationToken;

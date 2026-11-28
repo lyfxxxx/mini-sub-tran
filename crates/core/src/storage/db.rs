@@ -339,6 +339,32 @@ impl AppDatabase {
         collect_mapped_rows(rows)
     }
 
+    /// Removes node execution records for `task_id` whose `node_id` is not in `keep_node_ids`.
+    pub fn delete_node_runs_for_task_except(
+        &self,
+        task_id: &str,
+        keep_node_ids: &[&str],
+    ) -> CoreResult<()> {
+        let conn = self.lock_conn()?;
+        if keep_node_ids.is_empty() {
+            conn.execute("DELETE FROM node_runs WHERE task_id = ?1", [task_id])?;
+            return Ok(());
+        }
+        let placeholders = (0..keep_node_ids.len())
+            .map(|idx| format!("?{}", idx + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql =
+            format!("DELETE FROM node_runs WHERE task_id = ?1 AND node_id NOT IN ({placeholders})");
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + keep_node_ids.len());
+        params_vec.push(&task_id);
+        for id in keep_node_ids {
+            params_vec.push(id);
+        }
+        conn.execute(&sql, rusqlite::params_from_iter(params_vec))?;
+        Ok(())
+    }
+
     /// Persists non-sensitive application settings.
     pub fn save_settings(&self, settings: &AppSettings) -> CoreResult<()> {
         let settings_json = to_json(settings)?;
@@ -1446,5 +1472,60 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
         assert_eq!(reopened_ver, 2);
+    }
+
+    #[test]
+    fn delete_node_runs_for_task_except_removes_stale_nodes_only_for_target_task() {
+        let db = AppDatabase::open_in_memory().unwrap();
+        let preset = WorkflowPreset::builtin_presets()[1].clone();
+        let t1 = TaskRecord::new_from_preset("t1", "a.mp4", &preset);
+        let t2 = TaskRecord::new_from_preset("t2", "b.mp4", &preset);
+        db.create_task(&t1).unwrap();
+        db.create_task(&t2).unwrap();
+
+        let make_run = |task_id: &str, node_id: &str, kind: NodeKind| NodeRunRecord {
+            task_id: task_id.to_string(),
+            node_id: node_id.to_string(),
+            node_name: node_id.to_string(),
+            node_kind: kind,
+            status: NodeStatus::Completed,
+            model_used: None,
+            backend_used: None,
+            config_hash: Some("h".to_string()),
+            duration_ms: 10,
+            batches: 1,
+            retries: 0,
+            usage: None,
+            cost_summary: None,
+            input_cache_path: None,
+            output_cache_path: None,
+            log_summary: None,
+            sanitized_error: None,
+            updated_at: "2026-11-28T10:00:00Z".to_string(),
+        };
+
+        db.upsert_node_run(&make_run("t1", "extract_audio", NodeKind::ExtractAudio))
+            .unwrap();
+        db.upsert_node_run(&make_run("t1", "asr", NodeKind::Asr))
+            .unwrap();
+        db.upsert_node_run(&make_run("t1", "translate", NodeKind::LlmTransform))
+            .unwrap();
+        db.upsert_node_run(&make_run("t2", "translate", NodeKind::LlmTransform))
+            .unwrap();
+
+        db.delete_node_runs_for_task_except("t1", &["extract_audio", "asr"])
+            .unwrap();
+        let t1_runs: Vec<String> = db
+            .list_node_runs("t1")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.node_id)
+            .collect();
+        assert_eq!(t1_runs, vec!["extract_audio", "asr"]);
+        assert_eq!(db.list_node_runs("t2").unwrap().len(), 1);
+
+        db.delete_node_runs_for_task_except("t1", &[]).unwrap();
+        assert!(db.list_node_runs("t1").unwrap().is_empty());
+        assert_eq!(db.list_node_runs("t2").unwrap().len(), 1);
     }
 }

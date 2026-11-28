@@ -72,14 +72,19 @@ try {
     }
 
     function Invoke-Phase1 {
+        param(
+            [switch]$WithFakeWhisper
+        )
         Assert-CoreZeroTauriDep
         Invoke-GateStep "cargo fmt --check" { & cargo fmt --all -- --check }
         Invoke-GateStep "cargo clippy" { & cargo clippy --workspace --all-targets -- -D warnings }
+        if ($WithFakeWhisper) {
+            Invoke-GateStep "cargo build -p fake-whisper" { & cargo build -p fake-whisper }
+        }
         Invoke-GateStep "cargo test -p mini-sub-core" { & cargo test -p mini-sub-core }
     }
 
     function Invoke-Phase2 {
-        Invoke-GateStep "cargo build -p fake-whisper" { & cargo build -p fake-whisper }
         Invoke-GateStep "gate_phase2_pipeline" { & cargo test -p mini-sub-core --test gate_phase2_pipeline }
     }
 
@@ -115,16 +120,16 @@ try {
             Invoke-Phase1
         }
         "2" {
-            Invoke-Phase1
+            Invoke-Phase1 -WithFakeWhisper
             Invoke-Phase2
         }
         "3" {
-            Invoke-Phase1
+            Invoke-Phase1 -WithFakeWhisper
             Invoke-Phase2
             Invoke-Phase3
         }
         "all" {
-            Invoke-Phase1
+            Invoke-Phase1 -WithFakeWhisper
             Invoke-Phase2
             Invoke-Phase3
             Invoke-PhaseAll

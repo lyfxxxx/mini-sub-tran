@@ -1,0 +1,1798 @@
+use super::hash::compute_node_config_hash;
+use crate::asr::{AsrEngine, AsrOutput, CloudAsrClient, LocalWhisperEngine};
+use crate::cost::{
+    aggregate_task_cost, compute_actual_asr_step_cost, compute_actual_step_cost, estimate_pre_run,
+    refine_post_asr, AsrPricingMode, PricingContext,
+};
+use crate::error::{sanitize_secret_text, CoreError, CoreResult};
+use crate::llm::{run_smart_split, LlmClient, SmartSplitOutcome};
+use crate::media::{
+    extract_audio, probe_media, resolve_system_ffmpeg, resolve_system_ffprobe, HardwareEncoder,
+};
+use crate::models::{
+    AppSettings, AsrMode, AsrProviderConfig, CostEstimateStage, LlmModelConfig, LlmProviderConfig,
+    NodeKind, NodeRunRecord, NodeStatus, PipelineNode, StepCostSummary, SubtitleDocument,
+    TaskCostSummary, TaskRecord, TaskStatus, TokenUsage,
+};
+use crate::storage::{AppDatabase, SecretStore, TaskCacheStore};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+/// Real-time execution and export lifecycle event emitted by the pipeline runner and scheduler.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "event", content = "data")]
+#[allow(clippy::large_enum_variant)]
+pub enum PipelineEvent {
+    NodeStarted {
+        task_id: String,
+        node_id: String,
+        step_index: usize,
+    },
+    NodeProgress {
+        task_id: String,
+        node_id: String,
+        progress: f32,
+    },
+    NodeCompleted {
+        task_id: String,
+        node_id: String,
+        record: NodeRunRecord,
+    },
+    NodeFailed {
+        task_id: String,
+        node_id: String,
+        error: CoreError,
+    },
+    CostUpdated {
+        task_id: String,
+        cost_summary: TaskCostSummary,
+    },
+    TaskStatusChanged {
+        task_id: String,
+        status: TaskStatus,
+    },
+    TaskAwaitingReview {
+        task_id: String,
+    },
+    ExportProgress {
+        job_id: String,
+        task_id: String,
+        progress: f32,
+        encoder: Option<HardwareEncoder>,
+    },
+    ExportCompleted {
+        job_id: String,
+        task_id: String,
+        output_path: PathBuf,
+    },
+    ExportFailed {
+        job_id: String,
+        task_id: String,
+        error: CoreError,
+    },
+}
+
+/// Thread-safe callback receiving real-time [`PipelineEvent`] updates.
+pub type EventSink = Arc<dyn Fn(PipelineEvent) + Send + Sync>;
+
+/// Returns a no-op [`EventSink`].
+pub fn noop_event_sink() -> EventSink {
+    Arc::new(|_| {})
+}
+
+/// Read-only inspection payload for a single pipeline step, including LLM input-vs-output docs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepDetailView {
+    pub node_id: String,
+    pub status: NodeStatus,
+    pub record: Option<NodeRunRecord>,
+    pub input_doc: Option<SubtitleDocument>,
+    pub output_doc: Option<SubtitleDocument>,
+    pub cache_path: Option<PathBuf>,
+}
+
+struct PreflightState {
+    task: TaskRecord,
+    existing_runs: Vec<NodeRunRecord>,
+    invalidated_from: Option<usize>,
+}
+
+/// Linear pipeline execution engine with SHA-256 config-hash cache invalidation,
+/// cascade reruns, proofread overwrite protection, and 3-stage cost accounting.
+#[derive(Clone)]
+pub struct PipelineRunner {
+    db: Arc<AppDatabase>,
+    cache: Arc<TaskCacheStore>,
+    secrets: Arc<dyn SecretStore>,
+    local_whisper_sem: Arc<Semaphore>,
+    cloud_task_sem: Arc<Semaphore>,
+    cloud_asr_chunk_limit_bytes: Option<u64>,
+}
+
+impl PipelineRunner {
+    /// Creates a new [`PipelineRunner`] with default resource semaphores.
+    pub fn new(
+        db: Arc<AppDatabase>,
+        cache: Arc<TaskCacheStore>,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Self {
+        Self {
+            db,
+            cache,
+            secrets,
+            local_whisper_sem: Arc::new(Semaphore::new(1)),
+            cloud_task_sem: Arc::new(Semaphore::new(3)),
+            cloud_asr_chunk_limit_bytes: None,
+        }
+    }
+
+    /// Overrides the shared local-Whisper and cloud-concurrency semaphores (used by `JobScheduler`).
+    pub fn with_semaphores(
+        mut self,
+        local_whisper_sem: Arc<Semaphore>,
+        cloud_task_sem: Arc<Semaphore>,
+    ) -> Self {
+        self.local_whisper_sem = local_whisper_sem;
+        self.cloud_task_sem = cloud_task_sem;
+        self
+    }
+
+    /// Overrides the Cloud ASR multipart chunk size threshold for testing.
+    pub fn with_cloud_asr_chunk_limit_bytes(mut self, limit: u64) -> Self {
+        self.cloud_asr_chunk_limit_bytes = Some(limit.max(1));
+        self
+    }
+
+    pub fn db(&self) -> &Arc<AppDatabase> {
+        &self.db
+    }
+
+    pub fn cache(&self) -> &Arc<TaskCacheStore> {
+        &self.cache
+    }
+
+    pub fn secrets(&self) -> &Arc<dyn SecretStore> {
+        &self.secrets
+    }
+
+    /// Checks whether running `task_id` would overwrite manual proofread edits without confirmation.
+    pub fn check_run_preflight(
+        &self,
+        task_id: &str,
+        rerun_from: Option<usize>,
+        allow_overwrite_proofread: bool,
+    ) -> CoreResult<Option<usize>> {
+        let state = self.compute_preflight(task_id, rerun_from, allow_overwrite_proofread)?;
+        Ok(state.invalidated_from)
+    }
+
+    /// Returns read-only step execution details, including input and output `SubtitleDocument`s.
+    pub fn get_step_detail(&self, task_id: &str, node_id: &str) -> CoreResult<StepDetailView> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| CoreError::Storage(format!("task not found: {task_id}")))?;
+        let runs = self.db.list_node_runs(task_id)?;
+
+        let node_pos = task
+            .workflow_snapshot
+            .nodes
+            .iter()
+            .position(|n| n.id == node_id);
+        let record = runs.into_iter().find(|r| r.node_id == node_id);
+
+        if node_pos.is_none() && record.is_none() {
+            return Err(CoreError::Storage(format!(
+                "node '{node_id}' not found in task '{task_id}'"
+            )));
+        }
+
+        let node_kind = node_pos
+            .map(|pos| task.workflow_snapshot.nodes[pos].kind)
+            .or_else(|| record.as_ref().map(|r| r.node_kind))
+            .unwrap_or(NodeKind::LlmTransform);
+
+        let status = match (&record, node_pos) {
+            (Some(rec), _) => rec.status,
+            (None, Some(pos)) if !task.workflow_snapshot.nodes[pos].enabled => NodeStatus::Skipped,
+            (None, _) => NodeStatus::Pending,
+        };
+
+        let output_doc = if node_kind == NodeKind::ExtractAudio {
+            None
+        } else {
+            self.cache.read_step_doc(task_id, node_id)?
+        };
+
+        let input_doc = match node_kind {
+            NodeKind::ExtractAudio | NodeKind::Asr => None,
+            NodeKind::SmartSplit | NodeKind::LlmTransform => {
+                self.resolve_step_input_doc(&task, node_pos, record.as_ref())?
+            }
+        };
+
+        let cache_path = record
+            .as_ref()
+            .and_then(|r| r.output_cache_path.as_deref())
+            .map(PathBuf::from)
+            .or_else(|| {
+                if node_kind == NodeKind::ExtractAudio {
+                    let wav = self.audio_cache_path(task_id);
+                    wav.is_file().then_some(wav)
+                } else if output_doc.is_some() {
+                    Some(
+                        self.cache
+                            .task_dir(task_id)
+                            .join("steps")
+                            .join(format!("{node_id}.json")),
+                    )
+                } else {
+                    None
+                }
+            });
+
+        Ok(StepDetailView {
+            node_id: node_id.to_string(),
+            status,
+            record,
+            input_doc,
+            output_doc,
+            cache_path,
+        })
+    }
+
+    /// Executes the linear task pipeline from the earliest invalidated or requested step.
+    pub async fn run_task(
+        &self,
+        task_id: &str,
+        rerun_from: Option<usize>,
+        allow_overwrite_proofread: bool,
+        cancel: CancellationToken,
+        emit: EventSink,
+    ) -> CoreResult<()> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let preflight = self.compute_preflight(task_id, rerun_from, allow_overwrite_proofread)?;
+        let mut task = preflight.task;
+        let existing_runs = preflight.existing_runs;
+        let settings = self.db.load_settings()?;
+        let llm_providers = self.db.list_llm_providers()?;
+        let asr_providers = self.db.list_asr_providers()?;
+        let pricing_ctx =
+            PricingContext::from_settings_and_providers(&settings, &llm_providers, &asr_providers);
+
+        let Some(inv_idx) = preflight.invalidated_from else {
+            if self.cache.read_proofread(task_id)?.is_none() {
+                if let Some(doc) = self.find_last_cached_doc(&task)? {
+                    self.cache.write_proofread(task_id, &doc, false)?;
+                }
+            }
+            if task.status != TaskStatus::AwaitingReview {
+                task.status = TaskStatus::AwaitingReview;
+                task.error_summary = None;
+                task.updated_at = Utc::now().to_rfc3339();
+                self.db.update_task(&task)?;
+                emit(PipelineEvent::TaskStatusChanged {
+                    task_id: task_id.to_string(),
+                    status: TaskStatus::AwaitingReview,
+                });
+            }
+            emit(PipelineEvent::TaskAwaitingReview {
+                task_id: task_id.to_string(),
+            });
+            return Ok(());
+        };
+
+        self.clear_invalidated_state(task_id, &task, &existing_runs, inv_idx)?;
+
+        let mut completed_step_costs = collect_preserved_step_costs(&existing_runs[..inv_idx]);
+        let (mut current_wav, mut current_doc, mut last_doc_path) =
+            self.load_preserved_artifacts(task_id, &task.workflow_snapshot.nodes[..inv_idx])?;
+
+        task.status = TaskStatus::Running;
+        task.error_summary = None;
+        task.updated_at = Utc::now().to_rfc3339();
+        self.db.update_task(&task)?;
+        emit(PipelineEvent::TaskStatusChanged {
+            task_id: task_id.to_string(),
+            status: TaskStatus::Running,
+        });
+
+        if inv_idx == 0 {
+            if let Err(err) = self
+                .ensure_pre_run_probe_and_cost(&mut task, &settings, &pricing_ctx, &emit)
+                .await
+            {
+                return self.handle_task_level_error(&mut task, err, &emit);
+            }
+        }
+
+        let total_nodes = task.workflow_snapshot.nodes.len();
+        for step_index in inv_idx..total_nodes {
+            if cancel.is_cancelled() {
+                return self.handle_task_level_error(&mut task, CoreError::Cancelled, &emit);
+            }
+
+            let node = task.workflow_snapshot.nodes[step_index].clone();
+            let config_hash = compute_node_config_hash(
+                &node,
+                task.global_context.as_deref(),
+                task.source_language.as_deref(),
+                &task.target_language,
+                task.selected_audio_track,
+            );
+
+            if !node.enabled {
+                let record = build_skipped_record(task_id, &node, config_hash, "disabled");
+                self.db.upsert_node_run(&record)?;
+                emit(PipelineEvent::NodeCompleted {
+                    task_id: task_id.to_string(),
+                    node_id: node.id,
+                    record,
+                });
+                continue;
+            }
+
+            match node.kind {
+                NodeKind::ExtractAudio => {
+                    let wav_path = self.audio_cache_path(task_id);
+                    let res = self
+                        .execute_extract_audio_step(
+                            &mut task,
+                            &node,
+                            step_index,
+                            config_hash,
+                            &wav_path,
+                            &settings,
+                            &cancel,
+                            &emit,
+                        )
+                        .await;
+                    match res {
+                        Ok(step_cost) => {
+                            current_wav = Some(wav_path);
+                            completed_step_costs.push(step_cost);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                NodeKind::Asr => {
+                    let wav_path = match self.resolve_audio_input_path(&task, current_wav.as_ref())
+                    {
+                        Ok(p) => p,
+                        Err(err) => return self.handle_task_level_error(&mut task, err, &emit),
+                    };
+
+                    let res = self
+                        .execute_asr_step(
+                            &mut task,
+                            &node,
+                            step_index,
+                            config_hash,
+                            &wav_path,
+                            &settings,
+                            &asr_providers,
+                            &pricing_ctx,
+                            &cancel,
+                            &emit,
+                        )
+                        .await;
+
+                    match res {
+                        Ok((doc, out_path, step_cost)) => {
+                            completed_step_costs.push(step_cost);
+                            self.update_post_step_cost_summary(
+                                &mut task,
+                                step_index,
+                                &doc,
+                                &completed_step_costs,
+                                &pricing_ctx,
+                                &emit,
+                            )?;
+                            current_doc = Some(doc);
+                            last_doc_path = Some(out_path);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                NodeKind::SmartSplit | NodeKind::LlmTransform => {
+                    let Some(input_doc) = current_doc.clone() else {
+                        return self.handle_task_level_error(
+                            &mut task,
+                            CoreError::InvalidWorkflow(format!(
+                                "no subtitle document available before LLM step '{}'",
+                                node.id
+                            )),
+                            &emit,
+                        );
+                    };
+
+                    let res = self
+                        .execute_llm_step(
+                            &mut task,
+                            &node,
+                            step_index,
+                            config_hash,
+                            &input_doc,
+                            last_doc_path.as_deref(),
+                            &settings,
+                            &llm_providers,
+                            &pricing_ctx,
+                            &cancel,
+                            &emit,
+                        )
+                        .await;
+
+                    match res {
+                        Ok((out_doc, out_path, step_cost)) => {
+                            completed_step_costs.push(step_cost);
+                            self.update_post_step_cost_summary(
+                                &mut task,
+                                step_index,
+                                &out_doc,
+                                &completed_step_costs,
+                                &pricing_ctx,
+                                &emit,
+                            )?;
+                            current_doc = Some(out_doc);
+                            last_doc_path = Some(out_path);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+
+        if let Some(final_doc) = current_doc {
+            self.cache.write_proofread(task_id, &final_doc, false)?;
+        }
+
+        let final_cost = aggregate_task_cost(
+            CostEstimateStage::Final,
+            completed_step_costs,
+            pricing_ctx.usd_to_cny_rate,
+        );
+        if task.cost_summary.as_ref() != Some(&final_cost) {
+            task.cost_summary = Some(final_cost.clone());
+            emit(PipelineEvent::CostUpdated {
+                task_id: task_id.to_string(),
+                cost_summary: final_cost,
+            });
+        }
+
+        task.status = TaskStatus::AwaitingReview;
+        task.error_summary = None;
+        task.updated_at = Utc::now().to_rfc3339();
+        self.db.update_task(&task)?;
+        emit(PipelineEvent::TaskStatusChanged {
+            task_id: task_id.to_string(),
+            status: TaskStatus::AwaitingReview,
+        });
+        emit(PipelineEvent::TaskAwaitingReview {
+            task_id: task_id.to_string(),
+        });
+        Ok(())
+    }
+
+    fn audio_cache_path(&self, task_id: &str) -> PathBuf {
+        self.cache.task_dir(task_id).join("audio.wav")
+    }
+
+    fn compute_preflight(
+        &self,
+        task_id: &str,
+        rerun_from: Option<usize>,
+        allow_overwrite_proofread: bool,
+    ) -> CoreResult<PreflightState> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| CoreError::Storage(format!("task not found: {task_id}")))?;
+        task.workflow_snapshot.validate()?;
+
+        if let Some(idx) = rerun_from {
+            if idx >= task.workflow_snapshot.nodes.len() {
+                return Err(CoreError::InvalidWorkflow(format!(
+                    "rerun step index {idx} out of bounds (len={})",
+                    task.workflow_snapshot.nodes.len()
+                )));
+            }
+        }
+
+        let existing_runs = self.db.list_node_runs(task_id)?;
+        let mut first_mismatch = None;
+
+        for (idx, node) in task.workflow_snapshot.nodes.iter().enumerate() {
+            let expected_hash = compute_node_config_hash(
+                node,
+                task.global_context.as_deref(),
+                task.source_language.as_deref(),
+                &task.target_language,
+                task.selected_audio_track,
+            );
+            if !self.is_cached_step_valid(task_id, node, existing_runs.get(idx), &expected_hash)? {
+                first_mismatch = Some(idx);
+                break;
+            }
+        }
+
+        if first_mismatch.is_none() && existing_runs.len() > task.workflow_snapshot.nodes.len() {
+            first_mismatch = Some(task.workflow_snapshot.nodes.len());
+        }
+
+        let invalidated_from = match (first_mismatch, rerun_from) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        if invalidated_from.is_some()
+            && !allow_overwrite_proofread
+            && self.cache.has_manual_proofread_edits(task_id)?
+        {
+            return Err(CoreError::ProofreadOverwriteRequiresConfirmation);
+        }
+
+        Ok(PreflightState {
+            task,
+            existing_runs,
+            invalidated_from,
+        })
+    }
+
+    fn is_cached_step_valid(
+        &self,
+        task_id: &str,
+        node: &PipelineNode,
+        prev_run: Option<&NodeRunRecord>,
+        expected_hash: &str,
+    ) -> CoreResult<bool> {
+        let Some(prev) = prev_run else {
+            return Ok(false);
+        };
+        if prev.node_id != node.id
+            || prev.node_kind != node.kind
+            || prev.config_hash.as_deref() != Some(expected_hash)
+        {
+            return Ok(false);
+        }
+        if !node.enabled {
+            return Ok(prev.status == NodeStatus::Skipped);
+        }
+
+        match node.kind {
+            NodeKind::ExtractAudio => Ok(
+                prev.status == NodeStatus::Completed && self.audio_cache_path(task_id).is_file()
+            ),
+            NodeKind::Asr | NodeKind::LlmTransform => Ok(prev.status == NodeStatus::Completed
+                && self.cache.read_step_doc(task_id, &node.id)?.is_some()),
+            NodeKind::SmartSplit => Ok(matches!(
+                prev.status,
+                NodeStatus::Completed | NodeStatus::Skipped
+            ) && self.cache.read_step_doc(task_id, &node.id)?.is_some()),
+        }
+    }
+
+    fn clear_invalidated_state(
+        &self,
+        task_id: &str,
+        task: &TaskRecord,
+        existing_runs: &[NodeRunRecord],
+        inv_idx: usize,
+    ) -> CoreResult<()> {
+        let keep_ids: Vec<&str> = task.workflow_snapshot.nodes[..inv_idx]
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        self.db
+            .delete_node_runs_for_task_except(task_id, &keep_ids)?;
+
+        let mut clear_step_ids: Vec<String> = task.workflow_snapshot.nodes[inv_idx..]
+            .iter()
+            .filter(|n| n.kind != NodeKind::ExtractAudio)
+            .map(|n| n.id.clone())
+            .collect();
+        for old_run in existing_runs {
+            if !keep_ids.contains(&old_run.node_id.as_str())
+                && old_run.node_kind != NodeKind::ExtractAudio
+                && !clear_step_ids.contains(&old_run.node_id)
+            {
+                clear_step_ids.push(old_run.node_id.clone());
+            }
+        }
+        let clear_refs: Vec<&str> = clear_step_ids.iter().map(String::as_str).collect();
+        self.cache.delete_step_caches_from(task_id, &clear_refs)?;
+
+        let extract_invalidated = task.workflow_snapshot.nodes[inv_idx..]
+            .iter()
+            .any(|n| n.kind == NodeKind::ExtractAudio);
+        if extract_invalidated {
+            let wav_path = self.audio_cache_path(task_id);
+            match std::fs::remove_file(&wav_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn load_preserved_artifacts(
+        &self,
+        task_id: &str,
+        preserved_nodes: &[PipelineNode],
+    ) -> CoreResult<(Option<PathBuf>, Option<SubtitleDocument>, Option<PathBuf>)> {
+        let mut current_wav = None;
+        let mut current_doc = None;
+        let mut last_doc_path = None;
+
+        for node in preserved_nodes {
+            if !node.enabled {
+                continue;
+            }
+            match node.kind {
+                NodeKind::ExtractAudio => {
+                    let wav = self.audio_cache_path(task_id);
+                    if wav.is_file() {
+                        current_wav = Some(wav);
+                    }
+                }
+                NodeKind::Asr | NodeKind::SmartSplit | NodeKind::LlmTransform => {
+                    if let Some(doc) = self.cache.read_step_doc(task_id, &node.id)? {
+                        current_doc = Some(doc);
+                        last_doc_path = Some(
+                            self.cache
+                                .task_dir(task_id)
+                                .join("steps")
+                                .join(format!("{}.json", node.id)),
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok((current_wav, current_doc, last_doc_path))
+    }
+
+    fn find_last_cached_doc(&self, task: &TaskRecord) -> CoreResult<Option<SubtitleDocument>> {
+        for node in task.workflow_snapshot.nodes.iter().rev() {
+            if node.enabled && node.kind != NodeKind::ExtractAudio {
+                if let Some(doc) = self.cache.read_step_doc(&task.id, &node.id)? {
+                    return Ok(Some(doc));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve_step_input_doc(
+        &self,
+        task: &TaskRecord,
+        node_pos: Option<usize>,
+        record: Option<&NodeRunRecord>,
+    ) -> CoreResult<Option<SubtitleDocument>> {
+        if let Some(input_path) = record.and_then(|r| r.input_cache_path.as_deref()) {
+            let p = Path::new(input_path);
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                && p.is_file()
+            {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if let Ok(Some(doc)) = self.cache.read_step_doc(&task.id, stem) {
+                        return Ok(Some(doc));
+                    }
+                }
+            }
+        }
+
+        if let Some(pos) = node_pos {
+            for prev in task.workflow_snapshot.nodes[..pos].iter().rev() {
+                if prev.kind == NodeKind::ExtractAudio {
+                    continue;
+                }
+                if prev.enabled {
+                    if let Some(doc) = self.cache.read_step_doc(&task.id, &prev.id)? {
+                        return Ok(Some(doc));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn ensure_pre_run_probe_and_cost(
+        &self,
+        task: &mut TaskRecord,
+        settings: &AppSettings,
+        pricing_ctx: &PricingContext,
+        emit: &EventSink,
+    ) -> CoreResult<()> {
+        if task.media_probe.is_none() {
+            if let Some(ffprobe_bin) = resolve_ffprobe_bin_opt(settings) {
+                let probe = probe_media(&ffprobe_bin, Path::new(&task.source_media_path)).await?;
+                task.media_probe = Some(probe);
+            }
+        }
+
+        if task.cost_summary.is_none() {
+            if let Some(ref probe) = task.media_probe {
+                let pre = estimate_pre_run(probe.duration_ms, &task.workflow_snapshot, pricing_ctx);
+                task.cost_summary = Some(pre.clone());
+                self.db.update_task(task)?;
+                emit(PipelineEvent::CostUpdated {
+                    task_id: task.id.clone(),
+                    cost_summary: pre,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_extract_audio_step(
+        &self,
+        task: &mut TaskRecord,
+        node: &PipelineNode,
+        step_index: usize,
+        config_hash: String,
+        wav_path: &Path,
+        settings: &AppSettings,
+        cancel: &CancellationToken,
+        emit: &EventSink,
+    ) -> CoreResult<StepCostSummary> {
+        let started = Instant::now();
+        let running = build_running_record(&task.id, node, &config_hash, Some("ffmpeg"), None);
+        self.db.upsert_node_run(&running)?;
+        emit(PipelineEvent::NodeStarted {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            step_index,
+        });
+
+        let ffmpeg_bin = match resolve_ffmpeg_bin(settings) {
+            Ok(p) => p,
+            Err(err) => {
+                return Err(self.record_node_failure(
+                    task,
+                    node,
+                    config_hash,
+                    None,
+                    Some("ffmpeg".to_string()),
+                    started.elapsed().as_millis() as u64,
+                    0,
+                    0,
+                    None,
+                    Some(task.source_media_path.clone()),
+                    err,
+                    emit,
+                )?);
+            }
+        };
+
+        let task_id_owned = task.id.clone();
+        let node_id_owned = node.id.clone();
+        let emit_prog = Arc::clone(emit);
+        let res = extract_audio(
+            &ffmpeg_bin,
+            Path::new(&task.source_media_path),
+            task.selected_audio_track,
+            wav_path,
+            cancel.clone(),
+            move |progress| {
+                emit_prog(PipelineEvent::NodeProgress {
+                    task_id: task_id_owned.clone(),
+                    node_id: node_id_owned.clone(),
+                    progress,
+                });
+            },
+        )
+        .await;
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if let Err(err) = res {
+            return Err(self.record_node_failure(
+                task,
+                node,
+                config_hash,
+                None,
+                Some("ffmpeg".to_string()),
+                duration_ms,
+                0,
+                0,
+                None,
+                Some(task.source_media_path.clone()),
+                err,
+                emit,
+            )?);
+        }
+
+        let step_cost =
+            compute_actual_asr_step_cost(&node.id, &node.name, 0, &AsrPricingMode::LocalFree);
+        let record = NodeRunRecord {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            node_name: node.name.clone(),
+            node_kind: node.kind,
+            status: NodeStatus::Completed,
+            model_used: None,
+            backend_used: Some("ffmpeg".to_string()),
+            config_hash: Some(config_hash),
+            duration_ms,
+            batches: 1,
+            retries: 0,
+            usage: None,
+            cost_summary: Some(step_cost.clone()),
+            input_cache_path: Some(task.source_media_path.clone()),
+            output_cache_path: Some(wav_path.to_string_lossy().into_owned()),
+            log_summary: Some(format!("track={}", task.selected_audio_track)),
+            sanitized_error: None,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        self.db.upsert_node_run(&record)?;
+        emit(PipelineEvent::NodeCompleted {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            record,
+        });
+        Ok(step_cost)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_asr_step(
+        &self,
+        task: &mut TaskRecord,
+        node: &PipelineNode,
+        step_index: usize,
+        config_hash: String,
+        wav_path: &Path,
+        settings: &AppSettings,
+        asr_providers: &[AsrProviderConfig],
+        pricing_ctx: &PricingContext,
+        cancel: &CancellationToken,
+        emit: &EventSink,
+    ) -> CoreResult<(SubtitleDocument, PathBuf, StepCostSummary)> {
+        let sem = match settings.active_asr_mode {
+            AsrMode::Local => &self.local_whisper_sem,
+            AsrMode::Cloud => &self.cloud_task_sem,
+        };
+        let _permit = match acquire_cancellable_permit(sem, cancel).await {
+            Ok(p) => p,
+            Err(err) => return self.handle_task_level_error(task, err, emit),
+        };
+
+        let started = Instant::now();
+        let running = build_running_record(&task.id, node, &config_hash, None, None);
+        self.db.upsert_node_run(&running)?;
+        emit(PipelineEvent::NodeStarted {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            step_index,
+        });
+
+        let (asr_res, model_used) = match settings.active_asr_mode {
+            AsrMode::Local => {
+                let model_name = Some(settings.local_asr.model_name.clone());
+                let engine = match LocalWhisperEngine::from_config(&settings.local_asr) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        return Err(self.record_node_failure(
+                            task,
+                            node,
+                            config_hash,
+                            model_name,
+                            None,
+                            started.elapsed().as_millis() as u64,
+                            0,
+                            0,
+                            None,
+                            Some(wav_path.to_string_lossy().into_owned()),
+                            err,
+                            emit,
+                        )?);
+                    }
+                };
+                let cb = make_asr_progress_cb(&task.id, &node.id, emit);
+                let out = engine
+                    .transcribe(
+                        wav_path,
+                        task.source_language.as_deref(),
+                        cancel.clone(),
+                        cb,
+                    )
+                    .await;
+                (out, model_name)
+            }
+            AsrMode::Cloud => {
+                let client_res = self.build_cloud_asr_client(settings, asr_providers);
+                match client_res {
+                    Ok((client, model_name)) => {
+                        let cb = make_asr_progress_cb(&task.id, &node.id, emit);
+                        let out = client
+                            .transcribe(
+                                wav_path,
+                                task.source_language.as_deref(),
+                                cancel.clone(),
+                                cb,
+                            )
+                            .await;
+                        (out, Some(model_name))
+                    }
+                    Err(err) => (Err(err), None),
+                }
+            }
+        };
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let asr_out: AsrOutput = match asr_res {
+            Ok(out) => out,
+            Err(err) => {
+                return Err(self.record_node_failure(
+                    task,
+                    node,
+                    config_hash,
+                    model_used,
+                    None,
+                    elapsed_ms,
+                    0,
+                    0,
+                    None,
+                    Some(wav_path.to_string_lossy().into_owned()),
+                    err,
+                    emit,
+                )?);
+            }
+        };
+
+        let out_path = self
+            .cache
+            .write_step_doc(&task.id, &node.id, &asr_out.document)?;
+        let step_cost = compute_actual_asr_step_cost(
+            &node.id,
+            &node.name,
+            asr_out.duration_ms,
+            &pricing_ctx.asr_pricing,
+        );
+        let log_summary = Some(format!(
+            "backend={} lang={} cues={} word_ts={}",
+            asr_out.backend_used,
+            asr_out.detected_language.as_deref().unwrap_or("unknown"),
+            asr_out.document.cues.len(),
+            asr_out.document.has_word_timestamps
+        ));
+
+        let record = NodeRunRecord {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            node_name: node.name.clone(),
+            node_kind: node.kind,
+            status: NodeStatus::Completed,
+            model_used,
+            backend_used: Some(asr_out.backend_used),
+            config_hash: Some(config_hash),
+            duration_ms: elapsed_ms,
+            batches: 1,
+            retries: 0,
+            usage: None,
+            cost_summary: Some(step_cost.clone()),
+            input_cache_path: Some(wav_path.to_string_lossy().into_owned()),
+            output_cache_path: Some(out_path.to_string_lossy().into_owned()),
+            log_summary,
+            sanitized_error: None,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        self.db.upsert_node_run(&record)?;
+        emit(PipelineEvent::NodeCompleted {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            record,
+        });
+
+        Ok((asr_out.document, out_path, step_cost))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_llm_step(
+        &self,
+        task: &mut TaskRecord,
+        node: &PipelineNode,
+        step_index: usize,
+        config_hash: String,
+        input_doc: &SubtitleDocument,
+        input_cache_path: Option<&Path>,
+        settings: &AppSettings,
+        llm_providers: &[LlmProviderConfig],
+        pricing_ctx: &PricingContext,
+        cancel: &CancellationToken,
+        emit: &EventSink,
+    ) -> CoreResult<(SubtitleDocument, PathBuf, StepCostSummary)> {
+        let _permit = match acquire_cancellable_permit(&self.cloud_task_sem, cancel).await {
+            Ok(p) => p,
+            Err(err) => return self.handle_task_level_error(task, err, emit),
+        };
+
+        let started = Instant::now();
+        let input_path_str = input_cache_path.map(|p| p.to_string_lossy().into_owned());
+        let running = build_running_record(&task.id, node, &config_hash, Some("llm"), None);
+        self.db.upsert_node_run(&running)?;
+        emit(PipelineEvent::NodeStarted {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            step_index,
+        });
+
+        let Some(llm_cfg) = node.llm_config.as_ref() else {
+            return Err(self.record_node_failure(
+                task,
+                node,
+                config_hash,
+                None,
+                Some("llm".to_string()),
+                started.elapsed().as_millis() as u64,
+                0,
+                0,
+                None,
+                input_path_str,
+                CoreError::InvalidWorkflow(format!("node '{}' missing llm_config", node.id)),
+                emit,
+            )?);
+        };
+
+        let client = match self.build_llm_client(
+            settings,
+            llm_providers,
+            llm_cfg.model_override_id.as_deref(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                return Err(self.record_node_failure(
+                    task,
+                    node,
+                    config_hash,
+                    llm_cfg.model_override_id.clone(),
+                    Some("llm".to_string()),
+                    started.elapsed().as_millis() as u64,
+                    0,
+                    0,
+                    None,
+                    input_path_str,
+                    err,
+                    emit,
+                )?);
+            }
+        };
+
+        let task_id_owned = task.id.clone();
+        let node_id_owned = node.id.clone();
+        let emit_prog = Arc::clone(emit);
+        let progress_cb = move |progress: f32| {
+            emit_prog(PipelineEvent::NodeProgress {
+                task_id: task_id_owned.clone(),
+                node_id: node_id_owned.clone(),
+                progress,
+            });
+        };
+
+        let (out_doc, node_status, telemetry_opt, log_summary) = match node.kind {
+            NodeKind::SmartSplit => {
+                match run_smart_split(
+                    input_doc,
+                    llm_cfg,
+                    &client,
+                    task.global_context.as_deref(),
+                    &task.target_language,
+                    cancel.clone(),
+                    progress_cb,
+                )
+                .await
+                {
+                    Ok((doc, outcome, tel)) => {
+                        let (status, summary) = match outcome {
+                            SmartSplitOutcome::Applied => (
+                                NodeStatus::Completed,
+                                Some(format!("cues={}", doc.cues.len())),
+                            ),
+                            SmartSplitOutcome::SkippedNoWordTimestamps => (
+                                NodeStatus::Skipped,
+                                Some("skipped: no word timestamps".to_string()),
+                            ),
+                        };
+                        (doc, status, tel, summary)
+                    }
+                    Err(err) => {
+                        return Err(self.record_node_failure(
+                            task,
+                            node,
+                            config_hash,
+                            Some(client.model_id().to_string()),
+                            Some("llm".to_string()),
+                            started.elapsed().as_millis() as u64,
+                            0,
+                            0,
+                            None,
+                            input_path_str,
+                            err,
+                            emit,
+                        )?);
+                    }
+                }
+            }
+            NodeKind::LlmTransform => {
+                match client
+                    .execute_transform_node(
+                        input_doc,
+                        llm_cfg,
+                        task.global_context.as_deref(),
+                        &task.target_language,
+                        cancel.clone(),
+                        progress_cb,
+                    )
+                    .await
+                {
+                    Ok((doc, tel)) => {
+                        let summary = Some(format!("cues={}", doc.cues.len()));
+                        (doc, NodeStatus::Completed, Some(tel), summary)
+                    }
+                    Err(err) => {
+                        return Err(self.record_node_failure(
+                            task,
+                            node,
+                            config_hash,
+                            Some(client.model_id().to_string()),
+                            Some("llm".to_string()),
+                            started.elapsed().as_millis() as u64,
+                            0,
+                            0,
+                            None,
+                            input_path_str,
+                            err,
+                            emit,
+                        )?);
+                    }
+                }
+            }
+            NodeKind::ExtractAudio | NodeKind::Asr => unreachable!("handled in outer match"),
+        };
+
+        let out_path = self.cache.write_step_doc(&task.id, &node.id, &out_doc)?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        let (step_cost, model_used, duration_ms, batches, retries, usage) = match telemetry_opt {
+            Some(tel) => {
+                let (pricing, is_local_free) = resolve_node_pricing(
+                    pricing_ctx,
+                    llm_cfg.model_override_id.as_deref(),
+                    &tel.model_used,
+                );
+                let cost = compute_actual_step_cost(
+                    &node.id,
+                    &node.name,
+                    &tel.usage,
+                    pricing,
+                    is_local_free,
+                );
+                (
+                    cost,
+                    Some(tel.model_used),
+                    tel.duration_ms.max(elapsed_ms.min(1)),
+                    tel.batches,
+                    tel.retries,
+                    Some(tel.usage),
+                )
+            }
+            None => {
+                let cost = compute_actual_asr_step_cost(
+                    &node.id,
+                    &node.name,
+                    0,
+                    &AsrPricingMode::LocalFree,
+                );
+                (cost, None, elapsed_ms, 0, 0, None)
+            }
+        };
+
+        let record = NodeRunRecord {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            node_name: node.name.clone(),
+            node_kind: node.kind,
+            status: node_status,
+            model_used,
+            backend_used: Some("llm".to_string()),
+            config_hash: Some(config_hash),
+            duration_ms,
+            batches,
+            retries,
+            usage,
+            cost_summary: Some(step_cost.clone()),
+            input_cache_path: input_path_str,
+            output_cache_path: Some(out_path.to_string_lossy().into_owned()),
+            log_summary,
+            sanitized_error: None,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        self.db.upsert_node_run(&record)?;
+        emit(PipelineEvent::NodeCompleted {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            record,
+        });
+
+        Ok((out_doc, out_path, step_cost))
+    }
+
+    fn resolve_audio_input_path(
+        &self,
+        task: &TaskRecord,
+        current_wav: Option<&PathBuf>,
+    ) -> CoreResult<PathBuf> {
+        if let Some(wav) = current_wav {
+            if wav.is_file() {
+                return Ok(wav.clone());
+            }
+        }
+        let cached_wav = self.audio_cache_path(&task.id);
+        if cached_wav.is_file() {
+            return Ok(cached_wav);
+        }
+        let source = PathBuf::from(&task.source_media_path);
+        if source
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            && source.is_file()
+        {
+            return Ok(source);
+        }
+        Err(CoreError::InvalidWorkflow(
+            "extract_audio must run before ASR to produce WAV audio".to_string(),
+        ))
+    }
+
+    fn build_cloud_asr_client(
+        &self,
+        settings: &AppSettings,
+        asr_providers: &[AsrProviderConfig],
+    ) -> CoreResult<(CloudAsrClient, String)> {
+        let provider = match settings.active_cloud_asr_id.as_deref() {
+            Some(id) => asr_providers
+                .iter()
+                .find(|p| p.id == id && p.enabled)
+                .ok_or_else(|| {
+                    CoreError::InvalidWorkflow(format!(
+                        "active cloud ASR provider '{id}' not found or disabled"
+                    ))
+                })?,
+            None => asr_providers.iter().find(|p| p.enabled).ok_or_else(|| {
+                CoreError::InvalidWorkflow("no enabled cloud ASR provider configured".to_string())
+            })?,
+        };
+        let api_key = self
+            .secrets
+            .get_secret(&provider.api_key_secret_ref)?
+            .unwrap_or_default();
+        let ffmpeg_bin = resolve_ffmpeg_bin(settings)?;
+        let mut client = CloudAsrClient::new(
+            provider.clone(),
+            api_key,
+            ffmpeg_bin,
+            settings.proxy_url.clone(),
+        )?;
+        if let Some(limit) = self.cloud_asr_chunk_limit_bytes {
+            client = client.with_chunk_limit_bytes(limit);
+        }
+        Ok((client, provider.model.clone()))
+    }
+
+    fn build_llm_client(
+        &self,
+        settings: &AppSettings,
+        llm_providers: &[LlmProviderConfig],
+        model_override_id: Option<&str>,
+    ) -> CoreResult<LlmClient> {
+        let default_provider = match settings.default_llm_provider_id.as_deref() {
+            Some(id) => llm_providers.iter().find(|p| p.id == id && p.enabled),
+            None => llm_providers.iter().find(|p| p.enabled),
+        };
+
+        let (provider, model_id, supports_thinking) =
+            if let Some(override_id) = model_override_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((p, m)) = default_provider
+                    .and_then(|p| find_model_in_provider(p, override_id).map(|m| (p, m)))
+                    .or_else(|| {
+                        llm_providers
+                            .iter()
+                            .filter(|p| p.enabled)
+                            .find_map(|p| find_model_in_provider(p, override_id).map(|m| (p, m)))
+                    })
+                {
+                    (p, m.id.clone(), m.supports_thinking)
+                } else if let Some(dp) = default_provider {
+                    (dp, override_id.to_string(), false)
+                } else {
+                    return Err(CoreError::InvalidWorkflow(format!(
+                        "no enabled LLM provider available for model '{override_id}'"
+                    )));
+                }
+            } else {
+                let dp = default_provider.ok_or_else(|| {
+                    CoreError::InvalidWorkflow("no enabled default LLM provider configured".into())
+                })?;
+                let model_id = settings
+                    .default_llm_model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        dp.default_model_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .or_else(|| dp.models.first().map(|m| m.id.clone()))
+                    .ok_or_else(|| {
+                        CoreError::InvalidWorkflow("no LLM model id configured".to_string())
+                    })?;
+                let supports_thinking = find_model_in_provider(dp, &model_id)
+                    .map(|m| m.supports_thinking)
+                    .unwrap_or(false);
+                (dp, model_id, supports_thinking)
+            };
+
+        let api_key = self
+            .secrets
+            .get_secret(&provider.api_key_secret_ref)?
+            .unwrap_or_default();
+        LlmClient::new(
+            provider.base_url.clone(),
+            api_key,
+            model_id,
+            supports_thinking,
+            settings.proxy_url.clone(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_node_failure(
+        &self,
+        task: &mut TaskRecord,
+        node: &PipelineNode,
+        config_hash: String,
+        model_used: Option<String>,
+        backend_used: Option<String>,
+        duration_ms: u64,
+        batches: u32,
+        retries: u32,
+        usage: Option<TokenUsage>,
+        input_cache_path: Option<String>,
+        err: CoreError,
+        emit: &EventSink,
+    ) -> CoreResult<CoreError> {
+        let is_cancel = err == CoreError::Cancelled;
+        let sanitized_err_str = sanitize_secret_text(&err.to_string());
+        let record = NodeRunRecord {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            node_name: node.name.clone(),
+            node_kind: node.kind,
+            status: if is_cancel {
+                NodeStatus::Cancelled
+            } else {
+                NodeStatus::Failed
+            },
+            model_used,
+            backend_used,
+            config_hash: Some(config_hash),
+            duration_ms,
+            batches,
+            retries,
+            usage,
+            cost_summary: None,
+            input_cache_path,
+            output_cache_path: None,
+            log_summary: None,
+            sanitized_error: (!is_cancel).then_some(sanitized_err_str.clone()),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        self.db.upsert_node_run(&record)?;
+        emit(PipelineEvent::NodeFailed {
+            task_id: task.id.clone(),
+            node_id: node.id.clone(),
+            error: err.clone(),
+        });
+
+        let new_status = if is_cancel {
+            TaskStatus::Cancelled
+        } else {
+            TaskStatus::Failed
+        };
+        task.status = new_status;
+        task.error_summary = (!is_cancel).then_some(sanitized_err_str);
+        task.updated_at = Utc::now().to_rfc3339();
+        self.db.update_task(task)?;
+        emit(PipelineEvent::TaskStatusChanged {
+            task_id: task.id.clone(),
+            status: new_status,
+        });
+        Ok(err)
+    }
+
+    fn update_post_step_cost_summary(
+        &self,
+        task: &mut TaskRecord,
+        step_index: usize,
+        doc: &SubtitleDocument,
+        completed_step_costs: &[StepCostSummary],
+        pricing_ctx: &PricingContext,
+        emit: &EventSink,
+    ) -> CoreResult<()> {
+        let has_remaining =
+            has_remaining_enabled_nodes(&task.workflow_snapshot.nodes[step_index + 1..]);
+        let summary = if has_remaining {
+            refine_post_asr(
+                doc,
+                &task.workflow_snapshot,
+                completed_step_costs,
+                pricing_ctx,
+            )
+        } else {
+            aggregate_task_cost(
+                CostEstimateStage::Final,
+                completed_step_costs.to_vec(),
+                pricing_ctx.usd_to_cny_rate,
+            )
+        };
+        task.cost_summary = Some(summary.clone());
+        task.updated_at = Utc::now().to_rfc3339();
+        self.db.update_task(task)?;
+        emit(PipelineEvent::CostUpdated {
+            task_id: task.id.clone(),
+            cost_summary: summary,
+        });
+        Ok(())
+    }
+
+    fn handle_task_level_error<T>(
+        &self,
+        task: &mut TaskRecord,
+        err: CoreError,
+        emit: &EventSink,
+    ) -> CoreResult<T> {
+        let is_cancel = err == CoreError::Cancelled;
+        let new_status = if is_cancel {
+            TaskStatus::Cancelled
+        } else {
+            TaskStatus::Failed
+        };
+        task.status = new_status;
+        task.error_summary = (!is_cancel).then_some(sanitize_secret_text(&err.to_string()));
+        task.updated_at = Utc::now().to_rfc3339();
+        let _ = self.db.update_task(task);
+        emit(PipelineEvent::TaskStatusChanged {
+            task_id: task.id.clone(),
+            status: new_status,
+        });
+        Err(err)
+    }
+}
+
+pub(crate) fn resolve_ffmpeg_bin(settings: &AppSettings) -> CoreResult<PathBuf> {
+    if let Some(configured) = settings
+        .ffmpeg_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(configured);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(CoreError::FfmpegMissing);
+    }
+    resolve_system_ffmpeg()
+}
+
+pub(crate) fn resolve_ffprobe_bin_opt(settings: &AppSettings) -> Option<PathBuf> {
+    if let Some(configured) = settings
+        .ffprobe_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(configured);
+        if p.is_file() {
+            return Some(p);
+        }
+        return None;
+    }
+    if let Ok(ffmpeg_bin) = resolve_ffmpeg_bin(settings) {
+        if let Some(dir) = ffmpeg_bin.parent() {
+            for candidate in ["ffprobe.exe", "ffprobe"] {
+                let p = dir.join(candidate);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    resolve_system_ffprobe().ok()
+}
+
+fn resolve_node_pricing<'a>(
+    pricing_ctx: &'a PricingContext,
+    model_override_id: Option<&str>,
+    model_used: &str,
+) -> (Option<&'a crate::models::ModelPricing>, bool) {
+    if let Some(override_id) = model_override_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return pricing_ctx.resolve_llm_pricing(Some(override_id));
+    }
+    if pricing_ctx.default_model_id.is_some() {
+        return pricing_ctx.resolve_llm_pricing(None);
+    }
+    pricing_ctx.resolve_llm_pricing(Some(model_used))
+}
+
+fn find_model_in_provider<'a>(
+    provider: &'a LlmProviderConfig,
+    model_id: &str,
+) -> Option<&'a LlmModelConfig> {
+    provider.models.iter().find(|m| m.id == model_id)
+}
+
+fn collect_preserved_step_costs(preserved_runs: &[NodeRunRecord]) -> Vec<StepCostSummary> {
+    preserved_runs
+        .iter()
+        .filter_map(|r| r.cost_summary.clone())
+        .collect()
+}
+
+fn has_remaining_enabled_nodes(nodes: &[PipelineNode]) -> bool {
+    nodes.iter().any(|n| n.enabled)
+}
+
+fn build_running_record(
+    task_id: &str,
+    node: &PipelineNode,
+    config_hash: &str,
+    backend_used: Option<&str>,
+    model_used: Option<String>,
+) -> NodeRunRecord {
+    NodeRunRecord {
+        task_id: task_id.to_string(),
+        node_id: node.id.clone(),
+        node_name: node.name.clone(),
+        node_kind: node.kind,
+        status: NodeStatus::Running,
+        model_used,
+        backend_used: backend_used.map(ToString::to_string),
+        config_hash: Some(config_hash.to_string()),
+        duration_ms: 0,
+        batches: 0,
+        retries: 0,
+        usage: None,
+        cost_summary: None,
+        input_cache_path: None,
+        output_cache_path: None,
+        log_summary: None,
+        sanitized_error: None,
+        updated_at: Utc::now().to_rfc3339(),
+    }
+}
+
+fn build_skipped_record(
+    task_id: &str,
+    node: &PipelineNode,
+    config_hash: String,
+    reason: &str,
+) -> NodeRunRecord {
+    NodeRunRecord {
+        task_id: task_id.to_string(),
+        node_id: node.id.clone(),
+        node_name: node.name.clone(),
+        node_kind: node.kind,
+        status: NodeStatus::Skipped,
+        model_used: None,
+        backend_used: None,
+        config_hash: Some(config_hash),
+        duration_ms: 0,
+        batches: 0,
+        retries: 0,
+        usage: None,
+        cost_summary: None,
+        input_cache_path: None,
+        output_cache_path: None,
+        log_summary: Some(reason.to_string()),
+        sanitized_error: None,
+        updated_at: Utc::now().to_rfc3339(),
+    }
+}
+
+fn make_asr_progress_cb(
+    task_id: &str,
+    node_id: &str,
+    emit: &EventSink,
+) -> crate::asr::ProgressCallback {
+    let tid = task_id.to_string();
+    let nid = node_id.to_string();
+    let sink = Arc::clone(emit);
+    Arc::new(move |progress| {
+        sink(PipelineEvent::NodeProgress {
+            task_id: tid.clone(),
+            node_id: nid.clone(),
+            progress,
+        });
+    })
+}
+
+async fn acquire_cancellable_permit(
+    sem: &Arc<Semaphore>,
+    cancel: &CancellationToken,
+) -> CoreResult<OwnedSemaphorePermit> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(CoreError::Cancelled),
+        permit = Arc::clone(sem).acquire_owned() => permit.map_err(|_| CoreError::Other("scheduler semaphore closed".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{SubtitleCue, WorkflowPreset};
+    use crate::storage::InMemorySecretStore;
+
+    #[test]
+    fn pipeline_event_serializes_cleanly_and_step_detail_resolves_docs() {
+        let ev = PipelineEvent::NodeStarted {
+            task_id: "t1".into(),
+            node_id: "asr".into(),
+            step_index: 1,
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        let decoded: PipelineEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, ev);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let preset = WorkflowPreset::builtin_presets()[1].clone();
+        let task = TaskRecord::new_from_preset("t1", "clip.mp4", &preset);
+        db.create_task(&task).unwrap();
+
+        let asr_doc = SubtitleDocument {
+            language: Some("en".into()),
+            has_word_timestamps: false,
+            cues: vec![SubtitleCue {
+                id: 1,
+                start_ms: 0,
+                end_ms: 1000,
+                source_text: "Hello".into(),
+                target_text: None,
+                words: None,
+            }],
+        };
+        let proof_doc = SubtitleDocument {
+            language: Some("en".into()),
+            has_word_timestamps: false,
+            cues: vec![SubtitleCue {
+                id: 1,
+                start_ms: 0,
+                end_ms: 1000,
+                source_text: "Hello!".into(),
+                target_text: None,
+                words: None,
+            }],
+        };
+        let trans_doc = SubtitleDocument {
+            language: Some("en".into()),
+            has_word_timestamps: false,
+            cues: vec![SubtitleCue {
+                id: 1,
+                start_ms: 0,
+                end_ms: 1000,
+                source_text: "Hello!".into(),
+                target_text: Some("你好！".into()),
+                words: None,
+            }],
+        };
+
+        let asr_path = cache.write_step_doc("t1", "asr", &asr_doc).unwrap();
+        let proof_path = cache
+            .write_step_doc("t1", "proofread_source", &proof_doc)
+            .unwrap();
+        let trans_path = cache.write_step_doc("t1", "translate", &trans_doc).unwrap();
+
+        // Mark smart_split as disabled/skipped so proofread_source reads from asr
+        let mut updated = task.workflow_snapshot.clone();
+        updated.nodes[2].enabled = false;
+        db.update_task_snapshot("t1", &updated).unwrap();
+
+        db.upsert_node_run(&NodeRunRecord {
+            task_id: "t1".into(),
+            node_id: "translate".into(),
+            node_name: "Translate".into(),
+            node_kind: NodeKind::LlmTransform,
+            status: NodeStatus::Completed,
+            model_used: Some("gpt-4o-mini".into()),
+            backend_used: Some("llm".into()),
+            config_hash: Some("h".into()),
+            duration_ms: 120,
+            batches: 1,
+            retries: 0,
+            usage: None,
+            cost_summary: None,
+            input_cache_path: Some(proof_path.to_string_lossy().into_owned()),
+            output_cache_path: Some(trans_path.to_string_lossy().into_owned()),
+            log_summary: None,
+            sanitized_error: None,
+            updated_at: "2026-11-28T10:00:00Z".into(),
+        })
+        .unwrap();
+
+        let runner = PipelineRunner::new(db, cache, secrets);
+        let proof_detail = runner.get_step_detail("t1", "proofread_source").unwrap();
+        assert_eq!(proof_detail.status, NodeStatus::Pending);
+        assert_eq!(proof_detail.input_doc, Some(asr_doc));
+        assert_eq!(proof_detail.output_doc, Some(proof_doc.clone()));
+        assert_eq!(proof_detail.cache_path, Some(proof_path));
+
+        let trans_detail = runner.get_step_detail("t1", "translate").unwrap();
+        assert_eq!(trans_detail.status, NodeStatus::Completed);
+        assert_eq!(trans_detail.input_doc, Some(proof_doc));
+        assert_eq!(trans_detail.output_doc, Some(trans_doc));
+        assert_eq!(trans_detail.cache_path, Some(trans_path));
+        let _ = asr_path;
+    }
+
+    #[tokio::test]
+    async fn run_task_aborts_immediately_when_cancelled_and_guards_manual_proofread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let task = TaskRecord::new_from_preset("t-guard", "clip.mp4", &preset);
+        db.create_task(&task).unwrap();
+
+        cache
+            .write_proofread("t-guard", &SubtitleDocument::sample_two_cues(), true)
+            .unwrap();
+
+        let runner = PipelineRunner::new(db, cache, secrets);
+        let guard_err = runner
+            .run_task(
+                "t-guard",
+                None,
+                false,
+                CancellationToken::new(),
+                noop_event_sink(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(guard_err, CoreError::ProofreadOverwriteRequiresConfirmation);
+
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let cancel_err = runner
+            .run_task("t-guard", None, true, pre_cancel, noop_event_sink())
+            .await
+            .unwrap_err();
+        assert_eq!(cancel_err, CoreError::Cancelled);
+    }
+}

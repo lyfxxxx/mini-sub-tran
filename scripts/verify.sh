@@ -45,14 +45,17 @@ check_core_zero_tauri() {
 }
 
 run_phase1() {
+  local with_fake_whisper="${1:-0}"
   check_core_zero_tauri
   run_step "cargo fmt --check" cargo fmt --all -- --check
   run_step "cargo clippy" cargo clippy --workspace --all-targets -- -D warnings
+  if [ "$with_fake_whisper" = "1" ]; then
+    run_step "cargo build -p fake-whisper" cargo build -p fake-whisper
+  fi
   run_step "cargo test -p mini-sub-core" cargo test -p mini-sub-core
 }
 
 run_phase2() {
-  run_step "cargo build -p fake-whisper" cargo build -p fake-whisper
   run_step "gate_phase2_pipeline" cargo test -p mini-sub-core --test gate_phase2_pipeline
 }
 
@@ -86,16 +89,16 @@ case "$TARGET" in
     run_phase1
     ;;
   2)
-    run_phase1
+    run_phase1 1
     run_phase2
     ;;
   3)
-    run_phase1
+    run_phase1 1
     run_phase2
     run_phase3
     ;;
   all)
-    run_phase1
+    run_phase1 1
     run_phase2
     run_phase3
     run_phase_all

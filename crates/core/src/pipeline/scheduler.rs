@@ -1,0 +1,622 @@
+use super::runner::{
+    resolve_ffmpeg_bin, resolve_ffprobe_bin_opt, EventSink, PipelineEvent, PipelineRunner,
+};
+use crate::error::{CoreError, CoreResult};
+use crate::media::{burn_hardsub, detect_available_encoders, mux_softsub, probe_media};
+use crate::models::{
+    ExportFormat, NodeKind, SubtitleDocument, SubtitleStyleTemplate, SynthesisMode, TaskRecord,
+    TaskStatus,
+};
+use crate::storage::{atomic_write_bytes, AppDatabase, SecretStore, TaskCacheStore};
+use crate::subtitle::{serialize_ass, serialize_srt};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+type ExportTokenMap = HashMap<String, Vec<(String, CancellationToken)>>;
+
+/// Default maximum number of concurrent cloud ASR / LLM tasks.
+pub const DEFAULT_CLOUD_CONCURRENCY: u32 = 3;
+
+/// Output target specification for a queued export or video synthesis job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+#[allow(clippy::large_enum_variant)]
+pub enum ExportJobKind {
+    SubtitleFile(ExportFormat),
+    VideoSynthesis {
+        mode: SynthesisMode,
+        style: SubtitleStyleTemplate,
+        fonts_dir: Option<PathBuf>,
+    },
+}
+
+/// Queued subtitle export or video synthesis request executed by [`JobScheduler`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportJob {
+    pub job_id: String,
+    pub task_id: String,
+    pub output_path: PathBuf,
+    pub kind: ExportJobKind,
+}
+
+struct ActiveJobGuard {
+    active_jobs: Arc<AtomicUsize>,
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ActiveJobGuard {
+    fn new(active_jobs: Arc<AtomicUsize>, cleanup: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            active_jobs,
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.cleanup.take() {
+            f();
+        }
+        self.active_jobs.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct TempSubFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempSubFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Resource-isolated background task and export scheduler.
+///
+/// Enforces single-slot serialization (`Semaphore(1)`) for Local Whisper ASR and FFmpeg hard-subtitle
+/// burn-in while permitting bounded concurrency for Cloud ASR / LLM pipelines.
+#[derive(Clone)]
+pub struct JobScheduler {
+    runner: PipelineRunner,
+    local_whisper_sem: Arc<Semaphore>,
+    hardsub_sem: Arc<Semaphore>,
+    cloud_task_sem: Arc<Semaphore>,
+    emit: EventSink,
+    active_jobs: Arc<AtomicUsize>,
+    task_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    export_tokens_by_task: Arc<Mutex<ExportTokenMap>>,
+}
+
+impl JobScheduler {
+    /// Creates a [`JobScheduler`] wrapping `runner` with isolated resource semaphores.
+    pub fn new(runner: PipelineRunner, cloud_concurrency: u32, emit: EventSink) -> Self {
+        let local_whisper_sem = Arc::new(Semaphore::new(1));
+        let hardsub_sem = Arc::new(Semaphore::new(1));
+        let cloud_task_sem = Arc::new(Semaphore::new(cloud_concurrency.max(1) as usize));
+        let runner =
+            runner.with_semaphores(Arc::clone(&local_whisper_sem), Arc::clone(&cloud_task_sem));
+        Self {
+            runner,
+            local_whisper_sem,
+            hardsub_sem,
+            cloud_task_sem,
+            emit,
+            active_jobs: Arc::new(AtomicUsize::new(0)),
+            task_tokens: Arc::new(Mutex::new(HashMap::new())),
+            export_tokens_by_task: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Convenience constructor building an internal [`PipelineRunner`] from shared storage handles.
+    pub fn from_deps(
+        db: Arc<AppDatabase>,
+        cache: Arc<TaskCacheStore>,
+        secrets: Arc<dyn SecretStore>,
+        cloud_concurrency: u32,
+        emit: EventSink,
+    ) -> Self {
+        Self::new(
+            PipelineRunner::new(db, cache, secrets),
+            cloud_concurrency,
+            emit,
+        )
+    }
+
+    pub fn runner(&self) -> &PipelineRunner {
+        &self.runner
+    }
+
+    pub fn local_whisper_permits(&self) -> usize {
+        self.local_whisper_sem.available_permits()
+    }
+
+    pub fn hardsub_permits(&self) -> usize {
+        self.hardsub_sem.available_permits()
+    }
+
+    pub fn cloud_task_permits(&self) -> usize {
+        self.cloud_task_sem.available_permits()
+    }
+
+    /// Submits a single task pipeline run in the background after preflight proofread validation.
+    pub fn submit_task(
+        &self,
+        task_id: impl Into<String>,
+        rerun_from: Option<usize>,
+        allow_overwrite_proofread: bool,
+    ) -> CoreResult<JoinHandle<CoreResult<()>>> {
+        let task_id = task_id.into();
+        self.runner
+            .check_run_preflight(&task_id, rerun_from, allow_overwrite_proofread)?;
+
+        let cancel = CancellationToken::new();
+        {
+            let mut tokens = self
+                .task_tokens
+                .lock()
+                .map_err(|_| CoreError::Other("scheduler token lock poisoned".to_string()))?;
+            if tokens.contains_key(&task_id) {
+                return Err(CoreError::InvalidWorkflow(format!(
+                    "task '{task_id}' is already running"
+                )));
+            }
+            tokens.insert(task_id.clone(), cancel.clone());
+        }
+
+        self.active_jobs.fetch_add(1, Ordering::SeqCst);
+        let active_jobs = Arc::clone(&self.active_jobs);
+        let task_tokens = Arc::clone(&self.task_tokens);
+        let runner = self.runner.clone();
+        let emit = Arc::clone(&self.emit);
+        let tid_cleanup = task_id.clone();
+
+        Ok(tokio::spawn(async move {
+            let _guard = ActiveJobGuard::new(active_jobs, move || {
+                if let Ok(mut map) = task_tokens.lock() {
+                    map.remove(&tid_cleanup);
+                }
+            });
+            runner
+                .run_task(
+                    &task_id,
+                    rerun_from,
+                    allow_overwrite_proofread,
+                    cancel,
+                    emit,
+                )
+                .await
+        }))
+    }
+
+    /// Submits multiple tasks to execute concurrently under resource isolation constraints.
+    pub fn submit_batch<I, S>(&self, task_ids: I) -> CoreResult<Vec<JoinHandle<CoreResult<()>>>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let ids: Vec<String> = task_ids
+            .into_iter()
+            .map(|s| s.as_ref().to_string())
+            .collect();
+        for id in &ids {
+            self.runner.check_run_preflight(id, None, false)?;
+        }
+        {
+            let tokens = self
+                .task_tokens
+                .lock()
+                .map_err(|_| CoreError::Other("scheduler token lock poisoned".to_string()))?;
+            for id in &ids {
+                if tokens.contains_key(id) {
+                    return Err(CoreError::InvalidWorkflow(format!(
+                        "task '{id}' is already running"
+                    )));
+                }
+            }
+        }
+
+        let mut handles = Vec::with_capacity(ids.len());
+        for id in ids {
+            handles.push(self.submit_task(id, None, false)?);
+        }
+        Ok(handles)
+    }
+
+    /// Submits export and/or video synthesis jobs, strictly serializing `HardSubMp4` burn-in.
+    pub fn submit_export_jobs(&self, jobs: Vec<ExportJob>) -> Vec<JoinHandle<CoreResult<()>>> {
+        let mut handles = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let cancel = CancellationToken::new();
+            if let Ok(mut map) = self.export_tokens_by_task.lock() {
+                map.entry(job.task_id.clone())
+                    .or_default()
+                    .push((job.job_id.clone(), cancel.clone()));
+            }
+
+            self.active_jobs.fetch_add(1, Ordering::SeqCst);
+            let active_jobs = Arc::clone(&self.active_jobs);
+            let export_tokens = Arc::clone(&self.export_tokens_by_task);
+            let runner = self.runner.clone();
+            let hardsub_sem = Arc::clone(&self.hardsub_sem);
+            let emit = Arc::clone(&self.emit);
+            let tid_cleanup = job.task_id.clone();
+            let jid_cleanup = job.job_id.clone();
+
+            handles.push(tokio::spawn(async move {
+                let _guard = ActiveJobGuard::new(active_jobs, move || {
+                    if let Ok(mut map) = export_tokens.lock() {
+                        if let Some(entries) = map.get_mut(&tid_cleanup) {
+                            entries.retain(|(jid, _)| jid != &jid_cleanup);
+                            if entries.is_empty() {
+                                map.remove(&tid_cleanup);
+                            }
+                        }
+                    }
+                });
+                execute_export_job(runner, hardsub_sem, job, cancel, emit).await
+            }));
+        }
+        handles
+    }
+
+    /// Cancels any active pipeline run and export jobs associated with `task_id`.
+    pub fn cancel_task(&self, task_id: &str) -> bool {
+        let mut cancelled_any = false;
+        if let Ok(tokens) = self.task_tokens.lock() {
+            if let Some(tok) = tokens.get(task_id) {
+                tok.cancel();
+                cancelled_any = true;
+            }
+        }
+        if let Ok(export_map) = self.export_tokens_by_task.lock() {
+            if let Some(entries) = export_map.get(task_id) {
+                for (_, tok) in entries {
+                    tok.cancel();
+                    cancelled_any = true;
+                }
+            }
+        }
+        cancelled_any
+    }
+
+    /// Returns `true` while any submitted pipeline task or export job is still running.
+    pub fn has_active_jobs(&self) -> bool {
+        self.active_jobs.load(Ordering::SeqCst) > 0
+    }
+}
+
+async fn execute_export_job(
+    runner: PipelineRunner,
+    hardsub_sem: Arc<Semaphore>,
+    job: ExportJob,
+    cancel: CancellationToken,
+    emit: EventSink,
+) -> CoreResult<()> {
+    let res = execute_export_job_inner(&runner, &hardsub_sem, &job, &cancel, &emit).await;
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            emit(PipelineEvent::ExportFailed {
+                job_id: job.job_id,
+                task_id: job.task_id,
+                error: err.clone(),
+            });
+            Err(err)
+        }
+    }
+}
+
+async fn execute_export_job_inner(
+    runner: &PipelineRunner,
+    hardsub_sem: &Arc<Semaphore>,
+    job: &ExportJob,
+    cancel: &CancellationToken,
+    emit: &EventSink,
+) -> CoreResult<()> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+
+    let mut task = runner
+        .db()
+        .get_task(&job.task_id)?
+        .ok_or_else(|| CoreError::Storage(format!("task not found: {}", job.task_id)))?;
+    let settings = runner.db().load_settings()?;
+    let doc = load_export_subtitle_doc(runner, &task)?;
+
+    match &job.kind {
+        ExportJobKind::SubtitleFile(format) => {
+            let style = resolve_task_style(runner.db(), &task)?;
+            let content = match format {
+                ExportFormat::Srt => serialize_srt(&doc, style.bilingual_order),
+                ExportFormat::Ass => {
+                    let (res_x, res_y) = resolve_play_res(&task, &settings).await;
+                    serialize_ass(&doc, &style, res_x, res_y)
+                }
+            };
+
+            let out_path = job.output_path.clone();
+            tokio::task::spawn_blocking(move || {
+                atomic_write_bytes(&out_path, content.as_bytes(), false)
+            })
+            .await
+            .map_err(|e| CoreError::Storage(format!("export write join failed: {e}")))??;
+
+            emit(PipelineEvent::ExportProgress {
+                job_id: job.job_id.clone(),
+                task_id: job.task_id.clone(),
+                progress: 1.0,
+                encoder: None,
+            });
+            emit(PipelineEvent::ExportCompleted {
+                job_id: job.job_id.clone(),
+                task_id: job.task_id.clone(),
+                output_path: job.output_path.clone(),
+            });
+        }
+        ExportJobKind::VideoSynthesis {
+            mode,
+            style,
+            fonts_dir,
+        } => {
+            let ffmpeg_bin = resolve_ffmpeg_bin(&settings)?;
+            let (res_x, res_y) = resolve_play_res(&task, &settings).await;
+            let (sub_ext, sub_content) = match mode {
+                SynthesisMode::SoftSubMp4 => ("srt", serialize_srt(&doc, style.bilingual_order)),
+                SynthesisMode::SoftSubMkv | SynthesisMode::HardSubMp4 => {
+                    ("ass", serialize_ass(&doc, style, res_x, res_y))
+                }
+            };
+
+            let temp_sub_path = runner
+                .cache()
+                .task_dir(&job.task_id)
+                .join(format!("export_{}.{sub_ext}", job.job_id));
+            let temp_sub_write = temp_sub_path.clone();
+            tokio::task::spawn_blocking(move || {
+                atomic_write_bytes(&temp_sub_write, sub_content.as_bytes(), false)
+            })
+            .await
+            .map_err(|e| CoreError::Storage(format!("temp subtitle write failed: {e}")))??;
+            let _temp_guard = TempSubFileGuard {
+                path: temp_sub_path.clone(),
+            };
+
+            match mode {
+                SynthesisMode::SoftSubMkv | SynthesisMode::SoftSubMp4 => {
+                    emit(PipelineEvent::ExportProgress {
+                        job_id: job.job_id.clone(),
+                        task_id: job.task_id.clone(),
+                        progress: 0.0,
+                        encoder: None,
+                    });
+                    mux_softsub(
+                        &ffmpeg_bin,
+                        Path::new(&task.source_media_path),
+                        &temp_sub_path,
+                        &job.output_path,
+                        *mode,
+                        cancel.clone(),
+                    )
+                    .await?;
+                    emit(PipelineEvent::ExportProgress {
+                        job_id: job.job_id.clone(),
+                        task_id: job.task_id.clone(),
+                        progress: 1.0,
+                        encoder: None,
+                    });
+                    emit(PipelineEvent::ExportCompleted {
+                        job_id: job.job_id.clone(),
+                        task_id: job.task_id.clone(),
+                        output_path: job.output_path.clone(),
+                    });
+                }
+                SynthesisMode::HardSubMp4 => {
+                    let _permit = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                        permit = Arc::clone(hardsub_sem).acquire_owned() => {
+                            permit.map_err(|_| CoreError::Other("hardsub semaphore closed".to_string()))?
+                        }
+                    };
+                    if cancel.is_cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
+
+                    emit(PipelineEvent::ExportProgress {
+                        job_id: job.job_id.clone(),
+                        task_id: job.task_id.clone(),
+                        progress: 0.0,
+                        encoder: None,
+                    });
+                    let preferred_encoders = detect_available_encoders(&ffmpeg_bin).await;
+                    let jid = job.job_id.clone();
+                    let tid = job.task_id.clone();
+                    let emit_prog = Arc::clone(emit);
+                    burn_hardsub(
+                        &ffmpeg_bin,
+                        Path::new(&task.source_media_path),
+                        &temp_sub_path,
+                        fonts_dir.as_deref(),
+                        &job.output_path,
+                        &preferred_encoders,
+                        cancel.clone(),
+                        move |progress, encoder| {
+                            emit_prog(PipelineEvent::ExportProgress {
+                                job_id: jid.clone(),
+                                task_id: tid.clone(),
+                                progress,
+                                encoder: Some(encoder),
+                            });
+                        },
+                    )
+                    .await?;
+
+                    emit(PipelineEvent::ExportCompleted {
+                        job_id: job.job_id.clone(),
+                        task_id: job.task_id.clone(),
+                        output_path: job.output_path.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    if task.status == TaskStatus::AwaitingReview {
+        task.status = TaskStatus::Completed;
+        task.updated_at = Utc::now().to_rfc3339();
+        runner.db().update_task(&task)?;
+        emit(PipelineEvent::TaskStatusChanged {
+            task_id: task.id.clone(),
+            status: TaskStatus::Completed,
+        });
+    }
+
+    Ok(())
+}
+
+fn load_export_subtitle_doc(
+    runner: &PipelineRunner,
+    task: &TaskRecord,
+) -> CoreResult<SubtitleDocument> {
+    if let Some(doc) = runner.cache().read_proofread(&task.id)? {
+        return Ok(doc);
+    }
+    for node in task.workflow_snapshot.nodes.iter().rev() {
+        if node.enabled && node.kind != NodeKind::ExtractAudio {
+            if let Some(doc) = runner.cache().read_step_doc(&task.id, &node.id)? {
+                return Ok(doc);
+            }
+        }
+    }
+    Err(CoreError::Storage(format!(
+        "no subtitle document available to export for task '{}'",
+        task.id
+    )))
+}
+
+fn resolve_task_style(db: &AppDatabase, task: &TaskRecord) -> CoreResult<SubtitleStyleTemplate> {
+    let templates = db.list_style_templates()?;
+    if let Some(style_id) = task.style_template_id.as_deref() {
+        if let Some(found) = templates.iter().find(|t| t.id == style_id) {
+            return Ok(found.clone());
+        }
+    }
+    Ok(templates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| SubtitleStyleTemplate::builtin_templates()[0].clone()))
+}
+
+async fn resolve_play_res(task: &TaskRecord, settings: &crate::models::AppSettings) -> (u32, u32) {
+    if let Some(ref probe) = task.media_probe {
+        if probe.width > 0 && probe.height > 0 {
+            return (probe.width, probe.height);
+        }
+    }
+    if let Some(ffprobe_bin) = resolve_ffprobe_bin_opt(settings) {
+        if let Ok(probe) = probe_media(&ffprobe_bin, Path::new(&task.source_media_path)).await {
+            if probe.width > 0 && probe.height > 0 {
+                return (probe.width, probe.height);
+            }
+        }
+    }
+    (1920, 1080)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{SubtitleDocument, WorkflowPreset};
+    use crate::pipeline::noop_event_sink;
+    use crate::storage::{AppDatabase, InMemorySecretStore, TaskCacheStore};
+    use std::fs;
+
+    #[test]
+    fn scheduler_initializes_isolated_semaphores_and_idle_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let scheduler = JobScheduler::from_deps(
+            db,
+            cache,
+            secrets,
+            DEFAULT_CLOUD_CONCURRENCY,
+            noop_event_sink(),
+        );
+
+        assert_eq!(scheduler.local_whisper_permits(), 1);
+        assert_eq!(scheduler.hardsub_permits(), 1);
+        assert_eq!(scheduler.cloud_task_permits(), 3);
+        assert!(!scheduler.has_active_jobs());
+        assert!(!scheduler.cancel_task("nonexistent"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_exports_srt_and_ass_from_proofread_and_guards_manual_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let mut task = TaskRecord::new_from_preset("t-exp", "clip.mp4", &preset);
+        task.status = TaskStatus::AwaitingReview;
+        db.create_task(&task).unwrap();
+        cache
+            .write_proofread("t-exp", &SubtitleDocument::sample_two_cues(), true)
+            .unwrap();
+
+        let scheduler = JobScheduler::from_deps(
+            Arc::clone(&db),
+            Arc::clone(&cache),
+            secrets,
+            DEFAULT_CLOUD_CONCURRENCY,
+            noop_event_sink(),
+        );
+
+        assert_eq!(
+            scheduler.submit_task("t-exp", None, false).unwrap_err(),
+            CoreError::ProofreadOverwriteRequiresConfirmation
+        );
+        assert!(!scheduler.has_active_jobs());
+
+        let srt_out = tmp.path().join("exports").join("out.srt");
+        let ass_out = tmp.path().join("exports").join("out.ass");
+        let handles = scheduler.submit_export_jobs(vec![
+            ExportJob {
+                job_id: "j-srt".into(),
+                task_id: "t-exp".into(),
+                output_path: srt_out.clone(),
+                kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+            },
+            ExportJob {
+                job_id: "j-ass".into(),
+                task_id: "t-exp".into(),
+                output_path: ass_out.clone(),
+                kind: ExportJobKind::SubtitleFile(ExportFormat::Ass),
+            },
+        ]);
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+        assert!(!scheduler.has_active_jobs());
+        assert!(fs::read_to_string(&srt_out).unwrap().contains("你好世界"));
+        assert!(fs::read_to_string(&ass_out)
+            .unwrap()
+            .contains("Dialogue: 0,"));
+        assert_eq!(
+            db.get_task("t-exp").unwrap().unwrap().status,
+            TaskStatus::Completed
+        );
+    }
+}
