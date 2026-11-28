@@ -78,29 +78,37 @@ pub async fn resolve_play_res(task: &TaskRecord, settings: &AppSettings) -> (u32
     (1920, 1080)
 }
 
-/// Resolves an optional font directory containing the selected primary or secondary font family.
-pub async fn resolve_fonts_dir_for_style(style: &SubtitleStyleTemplate) -> Option<PathBuf> {
-    let primary_family = style.primary.font_name.clone();
-    let secondary_family = style.secondary.font_name.clone();
-    tokio::task::spawn_blocking(move || {
-        let fonts = detect_system_fonts();
-        for target_family in [primary_family, secondary_family] {
-            if let Some(font) = fonts
-                .iter()
-                .find(|f| f.family.eq_ignore_ascii_case(target_family.trim()))
-            {
-                if let Some(dir) = font.path.parent() {
-                    if !dir.as_os_str().is_empty() && dir.is_dir() {
-                        return Some(dir.to_path_buf());
-                    }
+/// Discovers installed system fonts on a blocking thread pool.
+pub async fn detect_system_fonts_async() -> CoreResult<Vec<mini_sub_core::SystemFont>> {
+    tokio::task::spawn_blocking(detect_system_fonts)
+        .await
+        .map_err(|e| CoreError::Other(format!("font scan join failed: {e}")))
+}
+
+/// Looks up the parent font directory for the selected primary or secondary font family from a scanned font list.
+pub fn find_fonts_dir_in_list(
+    fonts: &[mini_sub_core::SystemFont],
+    style: &SubtitleStyleTemplate,
+) -> Option<PathBuf> {
+    for target_family in [&style.primary.font_name, &style.secondary.font_name] {
+        if let Some(font) = fonts
+            .iter()
+            .find(|f| f.family.eq_ignore_ascii_case(target_family.trim()))
+        {
+            if let Some(dir) = font.path.parent() {
+                if !dir.as_os_str().is_empty() && dir.is_dir() {
+                    return Some(dir.to_path_buf());
                 }
             }
         }
-        None
-    })
-    .await
-    .ok()
-    .flatten()
+    }
+    None
+}
+
+/// Resolves an optional font directory containing the selected primary or secondary font family.
+pub async fn resolve_fonts_dir_for_style(style: &SubtitleStyleTemplate) -> Option<PathBuf> {
+    let fonts = detect_system_fonts_async().await.ok()?;
+    find_fonts_dir_in_list(&fonts, style)
 }
 
 /// Normalizes an optional string, returning `None` when blank.

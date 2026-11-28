@@ -1,16 +1,18 @@
 use super::{
-    clean_opt_str, load_task_or_err, load_task_subtitle_doc, resolve_fonts_dir_for_style,
-    resolve_play_res, resolve_style_template, to_payload,
+    clean_opt_str, detect_system_fonts_async, find_fonts_dir_in_list, load_task_or_err,
+    load_task_subtitle_doc, resolve_fonts_dir_for_style, resolve_play_res, resolve_style_template,
+    to_payload,
 };
 use crate::events::TaskProgressEvent;
 use crate::state::AppState;
 use mini_sub_core::{
     atomic_write_bytes, extract_frame, render_ass_frame_preview, resolve_ffmpeg_bin, serialize_ass,
     serialize_srt, CoreError, CoreErrorPayload, ExportFormat, ExportJob, ExportJobKind,
-    SubtitleDocument, SubtitleStyleTemplate, SynthesisMode, TaskRecord, TaskStatus,
+    SubtitleDocument, SubtitleStyleTemplate, SynthesisMode, SystemFont, TaskRecord, TaskStatus,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 use tauri::{AppHandle, State};
 use tauri_specta::Event as _;
 
@@ -63,13 +65,21 @@ pub async fn get_proofread(
     task_id: String,
 ) -> Result<ProofreadDocDto, CoreErrorPayload> {
     let task = load_task_or_err(&state.db, &task_id).map_err(to_payload)?;
-    let is_manual = state
-        .cache
-        .has_manual_proofread_edits(&task_id)
-        .map_err(to_payload)?;
-    let doc = load_task_subtitle_doc(&state.cache, &task)
-        .map_err(to_payload)?
-        .unwrap_or_default();
+    let cache = state.cache.clone();
+    let tid = task_id.clone();
+    let (doc, is_manual) = tokio::task::spawn_blocking(move || -> mini_sub_core::CoreResult<_> {
+        let is_manual = cache.has_manual_proofread_edits(&tid)?;
+        let doc = load_task_subtitle_doc(&cache, &task)?.unwrap_or_default();
+        Ok((doc, is_manual))
+    })
+    .await
+    .map_err(|e| {
+        to_payload(CoreError::Storage(format!(
+            "get_proofread join failed: {e}"
+        )))
+    })?
+    .map_err(to_payload)?;
+
     Ok(ProofreadDocDto {
         task_id,
         doc,
@@ -87,9 +97,14 @@ pub async fn save_proofread(
     is_manual: bool,
 ) -> Result<(), CoreErrorPayload> {
     let _task = load_task_or_err(&state.db, &task_id).map_err(to_payload)?;
-    state
-        .cache
-        .write_proofread(&task_id, &doc, is_manual)
+    let cache = state.cache.clone();
+    tokio::task::spawn_blocking(move || cache.write_proofread(&task_id, &doc, is_manual))
+        .await
+        .map_err(|e| {
+            to_payload(CoreError::Storage(format!(
+                "save_proofread join failed: {e}"
+            )))
+        })?
         .map_err(to_payload)?;
     Ok(())
 }
@@ -138,7 +153,15 @@ pub async fn render_precise_preview(
     let task = load_task_or_err(&state.db, &task_id).map_err(to_payload)?;
     let settings = state.db.load_settings().map_err(to_payload)?;
     let ffmpeg_bin = resolve_ffmpeg_bin(&settings).map_err(to_payload)?;
-    let doc = load_task_subtitle_doc(&state.cache, &task)
+    let cache = state.cache.clone();
+    let task_clone = task.clone();
+    let doc = tokio::task::spawn_blocking(move || load_task_subtitle_doc(&cache, &task_clone))
+        .await
+        .map_err(|e| {
+            to_payload(CoreError::Storage(format!(
+                "load subtitle join failed: {e}"
+            )))
+        })?
         .map_err(to_payload)?
         .ok_or_else(|| {
             to_payload(CoreError::Storage(format!(
@@ -210,7 +233,15 @@ pub async fn export_subtitles(
 ) -> Result<String, CoreErrorPayload> {
     let task = load_task_or_err(&state.db, &task_id).map_err(to_payload)?;
     let settings = state.db.load_settings().map_err(to_payload)?;
-    let doc = load_task_subtitle_doc(&state.cache, &task)
+    let cache = state.cache.clone();
+    let task_clone = task.clone();
+    let doc = tokio::task::spawn_blocking(move || load_task_subtitle_doc(&cache, &task_clone))
+        .await
+        .map_err(|e| {
+            to_payload(CoreError::Storage(format!(
+                "load subtitle join failed: {e}"
+            )))
+        })?
         .map_err(to_payload)?
         .ok_or_else(|| {
             to_payload(CoreError::Storage(format!(
@@ -231,7 +262,8 @@ pub async fn export_subtitles(
         settings.default_export_dir.as_deref(),
         &state.app_data_dir,
         ext,
-    );
+    )
+    .map_err(to_payload)?;
 
     let content = match format {
         ExportFormat::Srt => serialize_srt(&doc, resolved_style.bilingual_order),
@@ -276,13 +308,16 @@ pub async fn queue_export_jobs(
     let settings = state.db.load_settings().map_err(to_payload)?;
     let mut jobs = Vec::with_capacity(requests.len());
     let mut job_ids = Vec::with_capacity(requests.len());
+    let mut used_paths: HashSet<String> = HashSet::with_capacity(requests.len());
+    let mut cached_system_fonts: Option<Vec<SystemFont>> = None;
 
     for req in requests {
         let task = load_task_or_err(&state.db, &req.task_id).map_err(to_payload)?;
         let job_id = uuid::Uuid::new_v4().to_string();
         let explicit_out = clean_opt_str(req.output_path);
+        let is_explicit = explicit_out.is_some();
 
-        let (output_path, kind) = match req.target {
+        let (raw_output_path, suffix_ext, kind) = match req.target {
             ExportTargetKind::SubtitleFile { format } => {
                 let ext = match format {
                     ExportFormat::Srt => "srt",
@@ -294,8 +329,9 @@ pub async fn queue_export_jobs(
                     settings.default_export_dir.as_deref(),
                     &state.app_data_dir,
                     ext,
-                );
-                (out, ExportJobKind::SubtitleFile(format))
+                )
+                .map_err(to_payload)?;
+                (out, ext, ExportJobKind::SubtitleFile(format))
             }
             ExportTargetKind::VideoSynthesis {
                 mode,
@@ -309,7 +345,12 @@ pub async fn queue_export_jobs(
                     task.style_template_id.as_deref(),
                 )
                 .map_err(to_payload)?;
-                let fonts_dir = resolve_fonts_dir_for_style(&style).await;
+                if cached_system_fonts.is_none() {
+                    cached_system_fonts = detect_system_fonts_async().await.ok();
+                }
+                let fonts_dir = cached_system_fonts
+                    .as_deref()
+                    .and_then(|fonts| find_fonts_dir_in_list(fonts, &style));
                 let suffix = match mode {
                     SynthesisMode::SoftSubMkv => "softsub.mkv",
                     SynthesisMode::SoftSubMp4 => "softsub.mp4",
@@ -321,9 +362,11 @@ pub async fn queue_export_jobs(
                     settings.default_export_dir.as_deref(),
                     &state.app_data_dir,
                     suffix,
-                );
+                )
+                .map_err(to_payload)?;
                 (
                     out,
+                    suffix,
                     ExportJobKind::VideoSynthesis {
                         mode,
                         style,
@@ -332,6 +375,15 @@ pub async fn queue_export_jobs(
                 )
             }
         };
+
+        let output_path = allocate_unique_export_path(
+            raw_output_path,
+            is_explicit,
+            suffix_ext,
+            Path::new(&task.source_media_path),
+            &mut used_paths,
+        )
+        .map_err(to_payload)?;
 
         job_ids.push(job_id.clone());
         jobs.push(ExportJob {
@@ -349,18 +401,56 @@ pub async fn queue_export_jobs(
     Ok(job_ids)
 }
 
-fn resolve_export_output_path(
+pub(crate) fn resolve_export_output_path(
     task: &TaskRecord,
     explicit_output_path: Option<String>,
     default_export_dir: Option<&str>,
     app_data_dir: &Path,
     suffix_ext: &str,
-) -> PathBuf {
-    if let Some(path) = explicit_output_path {
-        return PathBuf::from(path);
+) -> mini_sub_core::CoreResult<PathBuf> {
+    let source_path = Path::new(&task.source_media_path);
+
+    if let Some(raw_path) = explicit_output_path {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidWorkflow(
+                "export output_path cannot be empty".to_string(),
+            ));
+        }
+        if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+            return Err(CoreError::InvalidWorkflow(format!(
+                "export output_path '{trimmed}' must include a file name, not a trailing directory separator"
+            )));
+        }
+
+        let candidate = PathBuf::from(trimmed);
+        let has_valid_parent = candidate
+            .parent()
+            .is_some_and(|p| !p.as_os_str().is_empty());
+        let has_valid_name = candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.trim().is_empty());
+        if !has_valid_parent || !has_valid_name {
+            return Err(CoreError::InvalidWorkflow(format!(
+                "export output_path '{trimmed}' must include a non-empty parent directory and file name"
+            )));
+        }
+        if candidate.is_dir() {
+            return Err(CoreError::InvalidWorkflow(format!(
+                "export output_path '{}' points to an existing directory",
+                candidate.display()
+            )));
+        }
+        if paths_refer_to_same_file(&candidate, source_path) {
+            return Err(CoreError::InvalidWorkflow(format!(
+                "export output_path '{}' must not overwrite the source media file",
+                candidate.display()
+            )));
+        }
+        return Ok(candidate);
     }
 
-    let source_path = Path::new(&task.source_media_path);
     let stem = source_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -380,9 +470,234 @@ fn resolve_export_output_path(
         .unwrap_or_else(|| app_data_dir.join("exports"));
 
     let candidate = target_dir.join(format!("{stem}.{suffix_ext}"));
-    if candidate == source_path {
-        target_dir.join(format!("{stem}.output.{suffix_ext}"))
+    if paths_refer_to_same_file(&candidate, source_path) {
+        Ok(target_dir.join(format!("{stem}.output.{suffix_ext}")))
     } else {
-        candidate
+        Ok(candidate)
+    }
+}
+
+pub(crate) fn allocate_unique_export_path(
+    candidate: PathBuf,
+    is_explicit: bool,
+    suffix_ext: &str,
+    source_path: &Path,
+    used_paths: &mut HashSet<String>,
+) -> mini_sub_core::CoreResult<PathBuf> {
+    let key = path_dedup_key(&candidate);
+    if is_explicit {
+        if !used_paths.insert(key) {
+            return Err(CoreError::InvalidWorkflow(format!(
+                "duplicate explicit export output_path '{}' in batch",
+                candidate.display()
+            )));
+        }
+        return Ok(candidate);
+    }
+
+    if used_paths.insert(key) {
+        return Ok(candidate);
+    }
+
+    let parent = candidate.parent().unwrap_or_else(|| Path::new(""));
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("subtitles");
+
+    let mut counter = 2usize;
+    loop {
+        let next = parent.join(format!("{stem}_{counter}.{suffix_ext}"));
+        if !paths_refer_to_same_file(&next, source_path) && used_paths.insert(path_dedup_key(&next))
+        {
+            return Ok(next);
+        }
+        counter += 1;
+    }
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    path_dedup_key(a) == path_dedup_key(b)
+}
+
+fn path_dedup_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+
+    let normalized_path = PathBuf::from(stripped);
+    let mut prefix_str = String::new();
+    let mut parts: Vec<String> = Vec::new();
+    let mut has_root = false;
+
+    for comp in normalized_path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix_str = p.as_os_str().to_string_lossy().into_owned();
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(last) = parts.last() {
+                    if last != ".." {
+                        parts.pop();
+                        continue;
+                    }
+                }
+                if !has_root {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(s) => {
+                parts.push(s.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if !prefix_str.is_empty() {
+        out.push_str(&prefix_str);
+    }
+    if has_root {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+
+    #[cfg(windows)]
+    {
+        out.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mini_sub_core::WorkflowPreset;
+
+    #[test]
+    fn resolve_export_output_path_rejects_source_overwrite_directories_and_missing_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_path = tmp.path().join("exports");
+        std::fs::create_dir_all(&dir_path).unwrap();
+
+        let source_file = tmp.path().join("demo.mp4");
+        std::fs::write(&source_file, b"video").unwrap();
+
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let task = TaskRecord::new_from_preset("t-1", source_file.to_string_lossy(), &preset);
+
+        // Reject explicit path pointing to same file (even via relative/separator variants).
+        let same_variant = tmp.path().join(".").join("demo.mp4");
+        assert!(matches!(
+            resolve_export_output_path(
+                &task,
+                Some(same_variant.to_string_lossy().into_owned()),
+                None,
+                tmp.path(),
+                "hardsub.mp4"
+            ),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+
+        // Reject explicit path pointing to an existing directory or trailing slash.
+        assert!(matches!(
+            resolve_export_output_path(
+                &task,
+                Some(dir_path.to_string_lossy().into_owned()),
+                None,
+                tmp.path(),
+                "srt"
+            ),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+        assert!(matches!(
+            resolve_export_output_path(
+                &task,
+                Some(format!("{}/", dir_path.display())),
+                None,
+                tmp.path(),
+                "srt"
+            ),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+
+        // Reject bare filename with empty parent dir.
+        assert!(matches!(
+            resolve_export_output_path(
+                &task,
+                Some("bare_output.srt".to_string()),
+                None,
+                tmp.path(),
+                "srt"
+            ),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+
+        // Valid explicit output path succeeds.
+        let valid_out = dir_path.join("custom.srt");
+        assert_eq!(
+            resolve_export_output_path(
+                &task,
+                Some(valid_out.to_string_lossy().into_owned()),
+                None,
+                tmp.path(),
+                "srt"
+            )
+            .unwrap(),
+            valid_out
+        );
+    }
+
+    #[test]
+    fn allocate_unique_export_path_deduplicates_auto_batch_collisions_and_rejects_duplicate_explicit(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("exports");
+        let src1 = tmp.path().join("a").join("clip.mp4");
+        let src2 = tmp.path().join("b").join("clip.mp4");
+
+        let mut used = HashSet::new();
+        let p1 = allocate_unique_export_path(
+            out_dir.join("clip.hardsub.mp4"),
+            false,
+            "hardsub.mp4",
+            &src1,
+            &mut used,
+        )
+        .unwrap();
+        let p2 = allocate_unique_export_path(
+            out_dir.join("clip.hardsub.mp4"),
+            false,
+            "hardsub.mp4",
+            &src2,
+            &mut used,
+        )
+        .unwrap();
+        assert_eq!(p1, out_dir.join("clip.hardsub.mp4"));
+        assert_eq!(p2, out_dir.join("clip_2.hardsub.mp4"));
+
+        let explicit = out_dir.join("fixed.srt");
+        allocate_unique_export_path(explicit.clone(), true, "srt", &src1, &mut used).unwrap();
+        assert!(matches!(
+            allocate_unique_export_path(explicit, true, "srt", &src2, &mut used),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
     }
 }

@@ -17,7 +17,8 @@ pub(crate) fn storage_err(err: impl std::fmt::Display) -> CoreError {
     CoreError::Storage(sanitize_secret_text(&err.to_string()))
 }
 
-pub(crate) fn validate_path_segment(label: &str, value: &str) -> CoreResult<()> {
+/// Validates that `value` is a single safe path segment without traversal, separators, or Windows reserved names.
+pub fn validate_path_segment(label: &str, value: &str) -> CoreResult<()> {
     if value.is_empty() || value.trim() != value || value.trim().is_empty() {
         return Err(CoreError::Storage(format!(
             "invalid {label}: must not be empty or have surrounding whitespace"

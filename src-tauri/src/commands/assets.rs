@@ -1,13 +1,13 @@
-use super::{clean_opt_str, to_payload};
+use super::{clean_opt_str, detect_system_fonts_async, to_payload};
 use crate::events::DownloadProgressEvent;
 use crate::state::AppState;
 use mini_sub_core::{
-    detect_available_encoders, detect_system_fonts, resolve_asset_url, resolve_ffmpeg_bin,
-    resolve_ffprobe_bin_opt, AssetKind, CoreError, CoreErrorPayload, HardwareEncoder, MirrorConfig,
-    ResumableDownloader, SystemFont,
+    detect_available_encoders, resolve_asset_url, resolve_ffmpeg_bin, resolve_ffprobe_bin_opt,
+    validate_path_segment, AppDatabase, AppSettings, AssetKind, CoreError, CoreErrorPayload,
+    HardwareEncoder, MirrorConfig, ResumableDownloader, SystemFont,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, State};
 use tauri_specta::Event as _;
 use tokio_util::sync::CancellationToken;
@@ -96,8 +96,8 @@ pub async fn download_asset(
     state: State<'_, AppState>,
     request: DownloadAssetRequest,
 ) -> Result<String, CoreErrorPayload> {
-    let mut settings = state.db.load_settings().map_err(to_payload)?;
-    let default_mirrors = MirrorConfig::from_settings(&settings);
+    let initial_settings = state.db.load_settings().map_err(to_payload)?;
+    let default_mirrors = MirrorConfig::from_settings(&initial_settings);
     let mirrors = MirrorConfig {
         github_mirror_prefix: clean_opt_str(request.github_mirror_prefix)
             .or(default_mirrors.github_mirror_prefix),
@@ -154,28 +154,64 @@ pub async fn download_asset(
     }
 
     let dest_str = dest.to_string_lossy().into_owned();
-    let mut updated_settings = false;
-    match request.kind {
-        AssetKind::WhisperModel if file_name.to_ascii_lowercase().ends_with(".bin") => {
-            settings.local_asr.model_path = Some(dest_str.clone());
-            settings.local_asr.model_name = request.asset_id;
-            updated_settings = true;
-        }
-        AssetKind::Ffmpeg if !is_archive_filename(&file_name) => {
-            settings.ffmpeg_path = Some(dest_str.clone());
-            updated_settings = true;
-        }
-        AssetKind::WhisperCli if !is_archive_filename(&file_name) => {
-            settings.local_asr.whisper_bin_path = Some(dest_str.clone());
-            updated_settings = true;
-        }
-        _ => {}
-    }
-    if updated_settings {
-        state.db.save_settings(&settings).map_err(to_payload)?;
-    }
+    persist_downloaded_asset_settings(
+        &state.db,
+        request.kind,
+        &request.asset_id,
+        &file_name,
+        &dest_str,
+    )
+    .map_err(to_payload)?;
 
     Ok(dest_str)
+}
+
+/// Reloads latest `AppSettings` after an async download and updates only the newly downloaded asset field.
+pub(crate) fn persist_downloaded_asset_settings(
+    db: &AppDatabase,
+    kind: AssetKind,
+    asset_id: &str,
+    file_name: &str,
+    dest_str: &str,
+) -> mini_sub_core::CoreResult<()> {
+    static SETTINGS_MERGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SETTINGS_MERGE_LOCK
+        .lock()
+        .map_err(|_| CoreError::Storage("settings merge lock poisoned".to_string()))?;
+    let mut latest = db.load_settings()?;
+    if merge_downloaded_asset_into_settings(&mut latest, kind, asset_id, file_name, dest_str) {
+        db.save_settings(&latest)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn merge_downloaded_asset_into_settings(
+    settings: &mut AppSettings,
+    kind: AssetKind,
+    asset_id: &str,
+    file_name: &str,
+    dest_str: &str,
+) -> bool {
+    match kind {
+        AssetKind::WhisperModel if file_name.to_ascii_lowercase().ends_with(".bin") => {
+            settings.local_asr.model_path = Some(dest_str.to_string());
+            settings.local_asr.model_name = asset_id.to_string();
+            true
+        }
+        AssetKind::Ffmpeg if !is_archive_filename(file_name) => {
+            settings.ffmpeg_path = Some(dest_str.to_string());
+            true
+        }
+        AssetKind::WhisperCli if !is_archive_filename(file_name) => {
+            if asset_id.to_ascii_lowercase().contains("cpu") {
+                settings.local_asr.cpu_whisper_bin_path = Some(dest_str.to_string());
+            } else {
+                settings.local_asr.whisper_bin_path = Some(dest_str.to_string());
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Validates and registers a user-selected local `ffmpeg`, `ffprobe`, `whisper-cli`, or `.bin` model path.
@@ -233,9 +269,7 @@ pub async fn import_local_asset(
 #[tauri::command]
 #[specta::specta]
 pub async fn list_system_fonts() -> Result<Vec<SystemFont>, CoreErrorPayload> {
-    tokio::task::spawn_blocking(detect_system_fonts)
-        .await
-        .map_err(|e| to_payload(CoreError::Other(format!("font scan join failed: {e}"))))
+    detect_system_fonts_async().await.map_err(to_payload)
 }
 
 /// Computes total disk cache size and task directory count under the app cache root.
@@ -296,7 +330,7 @@ pub(crate) fn compute_cache_stats_sync(
     })
 }
 
-fn resolve_safe_asset_filename(
+pub(crate) fn resolve_safe_asset_filename(
     explicit: Option<String>,
     url: &str,
     asset_id: &str,
@@ -312,22 +346,90 @@ fn resolve_safe_asset_filename(
         })
         .unwrap_or_else(|| format!("{asset_id}.bin"));
 
-    let mut comps = Path::new(&candidate).components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None)
-            if !candidate.contains('/')
-                && !candidate.contains('\\')
-                && !candidate.contains("..") =>
-        {
-            Ok(candidate)
-        }
-        _ => Err(CoreError::Storage(format!(
-            "invalid asset filename: '{candidate}'"
-        ))),
-    }
+    validate_path_segment("asset filename", &candidate)?;
+    Ok(candidate)
 }
 
 fn is_archive_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_safe_asset_filename_rejects_traversal_colons_trailing_dots_and_reserved_names() {
+        for bad in [
+            "",
+            "   ",
+            "..",
+            "../evil.bin",
+            "dir/evil.bin",
+            "dir\\evil.bin",
+            "C:evil.bin",
+            "CON",
+            "con.bin",
+            "NUL",
+            "COM1.exe",
+            "LPT9",
+            "model.bin.",
+            "bad\0name.bin",
+            "bad\nname.bin",
+        ] {
+            assert!(
+                resolve_safe_asset_filename(
+                    Some(bad.to_string()),
+                    "https://example.com/a.bin",
+                    "a"
+                )
+                .is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+
+        assert_eq!(
+            resolve_safe_asset_filename(
+                None,
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_0.bin?download=true",
+                "base"
+            )
+            .unwrap(),
+            "ggml-base-q5_0.bin"
+        );
+    }
+
+    #[test]
+    fn persist_downloaded_asset_settings_preserves_concurrent_settings_edits() {
+        let db = AppDatabase::open_in_memory().unwrap();
+        let initial = db.load_settings().unwrap();
+        assert_eq!(initial.accent_color, "#007AFF");
+
+        // Simulate concurrent user edit happening while download was in flight.
+        let mut concurrent = initial;
+        concurrent.accent_color = "#34C759".to_string();
+        concurrent.ui_language = "en-US".to_string();
+        concurrent.proxy_url = Some("http://127.0.0.1:7890".to_string());
+        db.save_settings(&concurrent).unwrap();
+
+        persist_downloaded_asset_settings(
+            &db,
+            AssetKind::WhisperModel,
+            "ggml-small-q5_0",
+            "ggml-small-q5_0.bin",
+            "D:/app/assets/models/ggml-small-q5_0.bin",
+        )
+        .unwrap();
+
+        let reloaded = db.load_settings().unwrap();
+        assert_eq!(reloaded.accent_color, "#34C759");
+        assert_eq!(reloaded.ui_language, "en-US");
+        assert_eq!(reloaded.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            reloaded.local_asr.model_path.as_deref(),
+            Some("D:/app/assets/models/ggml-small-q5_0.bin")
+        );
+        assert_eq!(reloaded.local_asr.model_name, "ggml-small-q5_0");
+    }
 }
