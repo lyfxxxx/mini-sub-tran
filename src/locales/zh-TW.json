@@ -138,6 +138,16 @@
     "deleteNode": "刪除",
     "nodeEnabled": "已啟用",
     "nodeDisabled": "已停用",
+    "unsavedSnapshotHint": "流程有未儲存的變更",
+    "presetNamePrompt": "新範本名稱",
+    "presetSaved": "已另存為新工作流範本",
+    "snapshotSaved": "流程變更已儲存",
+    "globalContext": "影片背景與術語表",
+    "editConfig": "編輯參數",
+    "hideConfig": "收合參數",
+    "copied": "已複製",
+    "copyPath": "複製路徑",
+    "taskParameters": "任務參數",
     "stepDetail": {
       "title": "節點唯讀詳情",
       "modelUsed": "使用模型",
@@ -153,7 +163,12 @@
       "cachePath": "快取位置",
       "openFolder": "開啟目錄",
       "errorLog": "錯誤診斷（已去敏）",
-      "empty": "該節點尚未產生執行紀錄"
+      "empty": "該節點尚未產生執行紀錄",
+      "diffTruncated": "目前僅顯示前 {shown} / 共 {total} 條字幕",
+      "wordTimestamps": "詞級時間戳",
+      "segmentTimestamps": "句級時間戳",
+      "noDiffChanges": "該步驟無字幕條目對比",
+      "logSummary": "執行摘要"
     },
     "noTaskSelected": "請從左側選擇一個任務，或新增任務",
     "placeholderNote": "此任務的處理流程、字幕校對與樣式匯出工作區"
@@ -173,7 +188,12 @@
     "manualDirtyBadge": "含手動校對改動",
     "unsavedChanges": "有未儲存變更",
     "empty": "流水線完成辨識或翻譯後將在此載入字幕文件",
-    "filterMatches": "符合 {count} 條"
+    "filterMatches": "符合 {count} 條",
+    "startTime": "開始",
+    "endTime": "結束",
+    "invalidTimeRange": "時間戳格式無效或開始時間大於等於結束時間",
+    "sourcePlaceholder": "輸入原文字幕...",
+    "targetPlaceholder": "輸入譯文..."
   },
   "styleExport": {
     "title": "字幕樣式預覽與匯出",
@@ -214,7 +234,21 @@
     "synthesizeSoftMp4": "合成軟字幕 MP4",
     "synthesizeHardMp4": "燒錄硬字幕 MP4",
     "exportSuccess": "已匯出至：{path}",
-    "exportProgress": "合成進度 {percent}%"
+    "exportProgress": "合成進度 {percent}%",
+    "templateSaved": "樣式範本已儲存",
+    "precisePreviewActive": "libass 引擎精準影格預覽",
+    "liveOverlayActive": "即時樣式疊加預覽",
+    "noPreviewCue": "暫無可預覽字幕行",
+    "alignmentOptions": {
+      "1": "左下",
+      "2": "底部置中",
+      "3": "右下",
+      "5": "正中",
+      "8": "頂部置中"
+    },
+    "saveTemplateAction": "儲存",
+    "exportJobStatus": "匯出與合成任務",
+    "exportQueued": "已加入匯出佇列"
   },
   "cost": {
     "stage": {

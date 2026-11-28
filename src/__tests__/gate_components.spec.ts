@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { nextTick } from 'vue';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { apiClient, CoreClientError, resetApiClient, setApiClient } from '@/api/client';
@@ -6,14 +7,19 @@ import { createMockApiClient } from '@/mocks/tauriMock';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
+import { useTaskStore } from '@/stores/useTaskStore';
 import { cloneData } from '@/utils/workflow';
 import SidebarNav from '@/components/SidebarNav.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
+import PipelineStepList from '@/components/PipelineStepList.vue';
+import ProofreadTable from '@/components/ProofreadTable.vue';
+import StylePreviewPanel from '@/components/StylePreviewPanel.vue';
 import NewTaskView from '@/views/NewTaskView.vue';
 import BatchView from '@/views/BatchView.vue';
 import ModelsEnginesView from '@/views/ModelsEnginesView.vue';
 import SettingsView from '@/views/SettingsView.vue';
 import WorkflowPresetsView from '@/views/WorkflowPresetsView.vue';
+import TaskDetailView from '@/views/TaskDetailView.vue';
 import App from '@/App.vue';
 
 function parseDisplayedCostRange(text: string): { min: number; max: number } {
@@ -280,10 +286,10 @@ describe('Phase 3 Task 3 UI component gates', () => {
     const banner = wrapper.get('[data-testid="global-error-banner"]');
     expect(banner.text()).toMatch(/FFmpeg/i);
 
-    // Navigate to TaskDetail placeholder cleanly
+    // Navigate to TaskDetailView cleanly
     await wrapper.get('[data-testid="history-task-task-1"]').trigger('click');
     await flushPromises();
-    expect(wrapper.get('[data-testid="task-detail-placeholder"]').text()).toContain('TED_Talk_Demo.mp4');
+    expect(wrapper.get('[data-testid="task-detail-view"]').text()).toContain('TED_Talk_Demo.mp4');
 
     wrapper.unmount();
     expect(appStore.listenersReady).toBe(false);
@@ -447,5 +453,346 @@ describe('Phase 3 Task 3 UI component gates', () => {
     expect((wrapper.get('[data-testid="save-asr-btn"]').element as HTMLButtonElement).disabled).toBe(
       false,
     );
+  });
+});
+
+describe('Phase 3 Task 4 UI component gates', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('g3_3_proofread_virtual_scroll_bounds_dom_for_10k_cues', async () => {
+    const cues = Array.from({ length: 10_000 }, (_, i) => ({
+      id: i + 1,
+      start_ms: i * 1000,
+      end_ms: i * 1000 + 800,
+      source_text: `Source line ${i + 1}`,
+      target_text: `第 ${i + 1} 句译文`,
+      words: null,
+    }));
+
+    const wrapper = mount(ProofreadTable, { props: { cues } });
+    await flushPromises();
+    await nextTick();
+
+    const cueRows = wrapper.findAll('[data-testid="cue-row"]');
+    expect(cueRows.length).toBeGreaterThan(0);
+    expect(cueRows.length).toBeLessThan(80);
+  });
+
+  it('gate 9: ProofreadTable supports search, inline edits, timestamp validation, merge next, delete, and manual save', async () => {
+    const mock = createMockApiClient();
+    const saveSpy = vi.spyOn(mock, 'saveProofread');
+    setApiClient(mock);
+
+    const taskStore = useTaskStore();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(ProofreadTable, {
+      props: {
+        cues: taskStore.activeProofreadDoc!.doc.cues,
+        taskId: 'task-1',
+        language: taskStore.activeProofreadDoc!.doc.language,
+        hasWordTimestamps: taskStore.activeProofreadDoc!.doc.has_word_timestamps,
+        isManual: taskStore.activeProofreadDoc!.is_manual,
+      },
+    });
+    await flushPromises();
+
+    // Edit cue 1 target text
+    const targetInput = wrapper.get('[data-testid="cue-target-1"]');
+    await targetInput.setValue('校对修改第一句');
+    expect(wrapper.find('[data-testid="proofread-manual-badge"]').exists()).toBe(true);
+
+    // Invalid timestamp (end <= start) shows error and disables save
+    await wrapper.get('[data-testid="cue-end-1"]').setValue('00:00.500');
+    await nextTick();
+    expect(wrapper.find('[data-testid="cue-time-error-1"]').exists()).toBe(true);
+    expect((wrapper.get('[data-testid="save-proofread-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    // Fix timestamp (end > start)
+    await wrapper.get('[data-testid="cue-end-1"]').setValue('00:03.900');
+    await nextTick();
+    expect(wrapper.find('[data-testid="cue-time-error-1"]').exists()).toBe(false);
+
+    // Search filter narrows rendered cues while preserving cue IDs
+    await wrapper.get('[data-testid="proofread-search"]').setValue('校对修改第一句');
+    await nextTick();
+    expect(wrapper.findAll('[data-testid="cue-row"]')).toHaveLength(1);
+    await wrapper.get('[data-testid="proofread-search"]').setValue('');
+    await nextTick();
+
+    // Merge cue 1 with cue 2 (4 -> 3 cues) and delete cue 4 (3 -> 2 cues)
+    await wrapper.get('[data-testid="cue-merge-1"]').trigger('click');
+    await nextTick();
+    expect(wrapper.findAll('[data-testid="cue-row"]')).toHaveLength(3);
+
+    await wrapper.get('[data-testid="cue-delete-4"]').trigger('click');
+    await nextTick();
+    expect(wrapper.findAll('[data-testid="cue-row"]')).toHaveLength(2);
+
+    // Save proofread
+    await wrapper.get('[data-testid="save-proofread-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(saveSpy.mock.calls[0][0]).toBe('task-1');
+    expect(saveSpy.mock.calls[0][1].cues).toHaveLength(2);
+    expect(saveSpy.mock.calls[0][1].cues[0].target_text).toContain('校对修改第一句');
+    expect(saveSpy.mock.calls[0][1].cues[0].end_ms).toBe(7600);
+    expect(saveSpy.mock.calls[0][2]).toBe(true);
+  });
+
+  it('gate 10: PipelineStepList inspects read-only step details and guards manual proofread edits before rerun', async () => {
+    const mock = createMockApiClient();
+    const rerunSpy = vi.spyOn(mock, 'rerunFromStep');
+    setApiClient(mock);
+
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(PipelineStepList);
+    await flushPromises();
+
+    // Top cost header shows stage, tokens, and non-fake cache hit rate
+    const costHeader = wrapper.get('[data-testid="task-cost-header"]');
+    expect(costHeader.text()).toContain('%');
+
+    // Click executed LLM step "translate" to load StepDetailView
+    await wrapper.get('[data-testid="inspect-step-translate"]').trigger('click');
+    await flushPromises();
+
+    const detailPanel = wrapper.get('[data-testid="step-detail-panel"]');
+    expect(detailPanel.text()).toContain('gpt-4o-mini');
+    expect(detailPanel.text()).toContain('openai_compatible');
+    expect(detailPanel.get('[data-testid="step-diff-comparison"]').text()).toContain('Welcom');
+    expect(detailPanel.get('[data-testid="step-diff-comparison"]').text()).toContain('欢迎各位');
+
+    // Save manual proofread edits
+    const editedDoc = cloneData(taskStore.activeProofreadDoc!.doc);
+    editedDoc.cues[0].target_text = '保留我的手工修改';
+    await taskStore.saveProofread(editedDoc, true);
+    await flushPromises();
+
+    // Rerun step index 4 (translate) without confirmation -> opens modal
+    await wrapper.get('[data-testid="rerun-step-4"]').trigger('click');
+    await flushPromises();
+
+    expect(rerunSpy).toHaveBeenCalledWith('task-1', 4, false);
+    expect(wrapper.find('[data-testid="proofread-overwrite-modal"]').exists()).toBe(true);
+
+    // Cancel preserves manual proofread edits
+    await wrapper.get('[data-testid="rerun-confirm-cancel"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="proofread-overwrite-modal"]').exists()).toBe(false);
+    expect(taskStore.activeProofreadDoc?.is_manual).toBe(true);
+    expect(taskStore.activeProofreadDoc?.doc.cues[0].target_text).toBe('保留我的手工修改');
+
+    // Proceed overwrites and cascades rerun
+    await wrapper.get('[data-testid="rerun-step-4"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="rerun-confirm-proceed"]').trigger('click');
+    await flushPromises();
+
+    expect(rerunSpy).toHaveBeenLastCalledWith('task-1', 4, true);
+    expect(taskStore.activeProofreadDoc?.is_manual).toBe(false);
+    expect(taskStore.activeProofreadDoc?.doc.cues[0].target_text).not.toBe('保留我的手工修改');
+  });
+
+  it('gate 11: StylePreviewPanel updates live CSS fontSize, switches frames, renders libass preview, and exports with active style', async () => {
+    const mock = createMockApiClient();
+    const extractSpy = vi.spyOn(mock, 'extractPreviewFrame');
+    const preciseSpy = vi.spyOn(mock, 'renderPrecisePreview');
+    const exportSubSpy = vi.spyOn(mock, 'exportSubtitles');
+    const queueExportSpy = vi.spyOn(mock, 'queueExportJobs');
+    setApiClient(mock);
+
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(StylePreviewPanel);
+    await flushPromises();
+
+    expect(extractSpy).toHaveBeenCalled();
+    expect(wrapper.find('[data-testid="preview-frame-img"]').exists()).toBe(true);
+
+    const initialFontPx = Number.parseFloat(
+      (wrapper.get('[data-testid="preview-primary-line"]').element as HTMLElement).style.fontSize,
+    );
+    await wrapper.get('[data-testid="style-primary-font-size"]').setValue('76');
+    await nextTick();
+    const enlargedFontPx = Number.parseFloat(
+      (wrapper.get('[data-testid="preview-primary-line"]').element as HTMLElement).style.fontSize,
+    );
+    expect(enlargedFontPx).toBeGreaterThan(initialFontPx);
+
+    // Switch preview cue -> re-extracts frame at cue 2 midpoint
+    await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+    await flushPromises();
+    expect(extractSpy).toHaveBeenLastCalledWith('task-1', 5900);
+
+    // Trigger precise libass preview with active edited style
+    await wrapper.get('[data-testid="precise-preview-btn"]').trigger('click');
+    await flushPromises();
+    expect(preciseSpy).toHaveBeenCalledWith(
+      'task-1',
+      2,
+      5900,
+      expect.objectContaining({
+        primary: expect.objectContaining({ font_size: 76 }),
+      }),
+    );
+
+    // Editing slider again restores live CSS overlay
+    await wrapper.get('[data-testid="style-primary-font-size"]').setValue('78');
+    await nextTick();
+    expect(wrapper.find('[data-testid="preview-subtitle-overlay"]').exists()).toBe(true);
+
+    // Export .ass & queue hard_sub_mp4 with active edited style
+    await wrapper.get('[data-testid="export-ass-btn"]').trigger('click');
+    await flushPromises();
+    expect(exportSubSpy).toHaveBeenCalledWith(
+      'task-1',
+      'ass',
+      null,
+      expect.objectContaining({
+        primary: expect.objectContaining({ font_size: 78 }),
+      }),
+    );
+
+    await wrapper.get('[data-testid="export-hard-mp4-btn"]').trigger('click');
+    await flushPromises();
+    expect(queueExportSpy).toHaveBeenCalledWith([
+      {
+        task_id: 'task-1',
+        output_path: null,
+        target: {
+          kind: 'video_synthesis',
+          mode: 'hard_sub_mp4',
+          style_template_id: expect.any(String),
+          style_override: expect.objectContaining({
+            primary: expect.objectContaining({ font_size: 78 }),
+          }),
+        },
+      },
+    ]);
+  });
+
+  it('gate 12: TaskDetailView switches between Pipeline/Proofread/Style tabs and navigates back to BatchView', async () => {
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    await configStore.loadAll();
+
+    const preset = configStore.workflowPresets[1];
+    const created = await apiClient.createTasks(
+      [
+        {
+          source_media_path: '/mock/media/part1.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: preset.id,
+            preset_name: preset.name,
+            nodes: cloneData(preset.nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'Part 1',
+        },
+        {
+          source_media_path: '/mock/media/part2.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: preset.id,
+            preset_name: preset.name,
+            nodes: cloneData(preset.nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'Part 2',
+        },
+      ],
+      'Mini Series',
+      true,
+    );
+
+    await appStore.refreshHistory();
+    appStore.openTask(created.task_ids[0]);
+
+    const wrapper = mount(TaskDetailView);
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="task-detail-title"]').text()).toContain('Part 1');
+    expect(wrapper.find('[data-testid="task-cost-header"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="tab-proofread"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="proofread-search"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="tab-style"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="style-preview-stage"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="back-to-batch-btn"]').trigger('click');
+    expect(appStore.activeView).toBe('batch');
+    expect(appStore.selectedBatchId).toBe(created.batch_id);
+  });
+
+  it('gate 13: PipelineStepList auto-saves edited snapshot before rerun and saves flow as custom preset', async () => {
+    const mock = createMockApiClient();
+    const updateSnapshotSpy = vi.spyOn(mock, 'updateTaskSnapshot');
+    const savePresetSpy = vi.spyOn(mock, 'saveWorkflowPreset');
+    setApiClient(mock);
+
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(PipelineStepList);
+    await flushPromises();
+
+    // Toggle proofread_source off without manually clicking Save Changes first
+    await wrapper.get('[data-testid="step-toggle-proofread_source"]').setValue(false);
+    await nextTick();
+
+    // Rerun from step 3 -> automatically persists edited snapshot first
+    await wrapper.get('[data-testid="rerun-step-3"]').trigger('click');
+    await flushPromises();
+
+    expect(updateSnapshotSpy).toHaveBeenCalledTimes(1);
+    expect(
+      taskStore.activeTaskDetail?.task.workflow_snapshot.nodes.find(
+        (n) => n.id === 'proofread_source',
+      )?.enabled,
+    ).toBe(false);
+
+    // Save current flow as a new non-builtin workflow preset
+    await wrapper.get('[data-testid="save-as-preset-btn"]').trigger('click');
+    await wrapper.get('[data-testid="new-preset-name-input"]').setValue('Custom Task Flow');
+    await wrapper.get('[data-testid="confirm-save-preset-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(savePresetSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Custom Task Flow',
+        is_builtin: false,
+      }),
+    );
+    expect(configStore.workflowPresets.some((p) => p.name === 'Custom Task Flow')).toBe(true);
   });
 });

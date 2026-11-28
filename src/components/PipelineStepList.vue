@@ -1,0 +1,1227 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  BookmarkPlus,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Edit3,
+  Plus,
+  RotateCcw,
+  Save,
+  Trash2,
+  X,
+} from 'lucide-vue-next';
+import { CoreClientError } from '@/api/client';
+import type {
+  NodeRunRecord,
+  NodeStatus,
+  PipelineNode,
+  StepCostSummary,
+  SubtitleCue,
+} from '@/bindings';
+import CostSummaryPopover from '@/components/CostSummaryPopover.vue';
+import { useI18n } from '@/composables/useI18n';
+import { useAppStore } from '@/stores/useAppStore';
+import { useConfigStore } from '@/stores/useConfigStore';
+import { useTaskStore } from '@/stores/useTaskStore';
+import {
+  formatCueTimestamp,
+  formatCurrency,
+  formatPercent,
+  formatStepDuration,
+  formatTokenCount,
+  resolveStepI18nKey,
+  statusBadgeClass,
+} from '@/utils/format';
+import {
+  canMoveWorkflowNode,
+  cloneData,
+  createCustomLlmNode,
+  createSmartSplitNode,
+  generateClientId,
+  validateWorkflowNodes,
+} from '@/utils/workflow';
+
+const MAX_DIFF_CUES = 50;
+
+const { t, translateBuiltinName } = useI18n();
+const appStore = useAppStore();
+const configStore = useConfigStore();
+const taskStore = useTaskStore();
+
+const draftNodes = ref<PipelineNode[]>([]);
+const draftContext = ref<string>('');
+const baselineSnapshotJson = ref<string>('[]');
+const baselineContext = ref<string>('');
+const editingNodeId = ref<string | null>(null);
+const savingSnapshot = ref(false);
+const snapshotSavedToast = ref(false);
+const rerunning = ref(false);
+const pendingRerunStepIndex = ref<number | null>(null);
+
+const presetModalOpen = ref(false);
+const newPresetName = ref('');
+const savingPreset = ref(false);
+const presetSavedToast = ref(false);
+const copiedPath = ref<string | null>(null);
+
+const taskDetail = computed(() => taskStore.activeTaskDetail);
+const task = computed(() => taskDetail.value?.task ?? null);
+const isRunning = computed(() => task.value?.status === 'running');
+const costSummary = computed(() => task.value?.cost_summary ?? null);
+
+const allModels = computed(() =>
+  configStore.llmProviders.flatMap((p) =>
+    p.models.map((m) => ({
+      id: m.id,
+      label: `${p.name} · ${m.display_name || m.id}`,
+    })),
+  ),
+);
+
+watch(
+  () => [
+    task.value?.id,
+    task.value?.updated_at,
+    task.value ? JSON.stringify(task.value.workflow_snapshot.nodes) : '',
+  ],
+  () => {
+    const current = task.value;
+    if (!current) {
+      draftNodes.value = [];
+      draftContext.value = '';
+      baselineSnapshotJson.value = '[]';
+      baselineContext.value = '';
+      editingNodeId.value = null;
+      return;
+    }
+    const nextNodes = cloneData(current.workflow_snapshot.nodes);
+    const nextContext = current.global_context ?? '';
+    draftNodes.value = nextNodes;
+    draftContext.value = nextContext;
+    baselineSnapshotJson.value = JSON.stringify(nextNodes);
+    baselineContext.value = nextContext.trim();
+    snapshotSavedToast.value = false;
+  },
+  { immediate: true },
+);
+
+const hasUnsavedSnapshotChanges = computed(() => {
+  if (!task.value) {
+    return false;
+  }
+  return (
+    JSON.stringify(draftNodes.value) !== baselineSnapshotJson.value ||
+    draftContext.value.trim() !== baselineContext.value
+  );
+});
+
+const snapshotValidationError = computed<string | null>(() => {
+  if (!draftNodes.value.length) {
+    return null;
+  }
+  const issue = validateWorkflowNodes(draftNodes.value);
+  return issue ? t(issue.key, issue.params) : null;
+});
+
+const hasSmartSplit = computed(() =>
+  draftNodes.value.some((n) => n.kind === 'smart_split'),
+);
+
+const totalTokens = computed(() => {
+  if (!costSummary.value) {
+    return 0;
+  }
+  return (
+    costSummary.value.total_usage.prompt_tokens +
+    costSummary.value.total_usage.completion_tokens
+  );
+});
+
+const totalCacheSavings = computed(() => {
+  if (!costSummary.value) {
+    return [];
+  }
+  return costSummary.value.totals_by_currency.filter((amt) => amt.cache_savings > 0);
+});
+
+function getNodeRun(nodeId: string): NodeRunRecord | null {
+  return taskDetail.value?.node_runs.find((r) => r.node_id === nodeId) ?? null;
+}
+
+function resolveDisplayStatus(node: PipelineNode, idx: number): NodeStatus {
+  const run = getNodeRun(node.id);
+  if (run?.status === 'running') {
+    return 'running';
+  }
+  const invalidatedFrom = taskDetail.value?.invalidated_from ?? null;
+  if (invalidatedFrom !== null && idx >= invalidatedFrom && !isRunning.value) {
+    return node.enabled ? 'invalidated' : 'skipped';
+  }
+  if (run) {
+    return run.status;
+  }
+  return node.enabled ? 'pending' : 'skipped';
+}
+
+function resolveStepCost(nodeId: string): StepCostSummary | null {
+  const run = getNodeRun(nodeId);
+  if (run?.cost_summary) {
+    return run.cost_summary;
+  }
+  return costSummary.value?.steps.find((s) => s.node_id === nodeId) ?? null;
+}
+
+function stepDisplayName(node: PipelineNode): string {
+  const key = resolveStepI18nKey(node.id, draftNodes.value) ?? node.i18n_key;
+  return translateBuiltinName(key, node.name);
+}
+
+function formatStepCostLabel(step: StepCostSummary): string {
+  const ps = step.price_state;
+  if (ps.kind === 'local_free') {
+    return t('cost.localFree');
+  }
+  if (ps.kind === 'unconfigured') {
+    return t('cost.unconfigured');
+  }
+  const cur = step.currency ?? 'usd';
+  if (ps.kind === 'estimated_range') {
+    return t('cost.estimatedRange', {
+      min: formatCurrency(ps.min, cur),
+      max: formatCurrency(ps.max, cur),
+    });
+  }
+  return formatCurrency(step.actual_cost ?? 0, cur);
+}
+
+function formatStepTokenLabel(step: StepCostSummary): string | null {
+  if (step.usage) {
+    const total = step.usage.prompt_tokens + step.usage.completion_tokens;
+    return `${formatTokenCount(total)} tok`;
+  }
+  if (step.estimated_tokens_max !== null && step.estimated_tokens_min !== null) {
+    return t('cost.tokenRange', {
+      min: formatTokenCount(step.estimated_tokens_min),
+      max: formatTokenCount(step.estimated_tokens_max),
+    });
+  }
+  return null;
+}
+
+async function inspectStep(nodeId: string): Promise<void> {
+  try {
+    if (taskStore.selectedNodeId === nodeId) {
+      await taskStore.selectStep(null);
+      return;
+    }
+    await taskStore.selectStep(nodeId);
+  } catch (err) {
+    appStore.setError(err);
+  }
+}
+
+function toggleNodeEditor(nodeId: string): void {
+  editingNodeId.value = editingNodeId.value === nodeId ? null : nodeId;
+}
+
+function addSmartSplitStep(): void {
+  if (isRunning.value || hasSmartSplit.value) {
+    return;
+  }
+  const asrIdx = draftNodes.value.findIndex((n) => n.kind === 'asr');
+  const insertAt = asrIdx >= 0 ? asrIdx + 1 : 0;
+  const node = createSmartSplitNode();
+  draftNodes.value.splice(insertAt, 0, node);
+  editingNodeId.value = node.id;
+}
+
+function addCustomLlmStep(): void {
+  if (isRunning.value) {
+    return;
+  }
+  const node = createCustomLlmNode(
+    draftNodes.value,
+    `Step ${draftNodes.value.length + 1}`,
+  );
+  draftNodes.value.push(node);
+  editingNodeId.value = node.id;
+}
+
+function moveNode(index: number, direction: -1 | 1): void {
+  if (isRunning.value || !canMoveWorkflowNode(draftNodes.value, index, direction)) {
+    return;
+  }
+  const target = index + direction;
+  const tmp = draftNodes.value[index];
+  draftNodes.value[index] = draftNodes.value[target];
+  draftNodes.value[target] = tmp;
+}
+
+function removeNode(index: number): void {
+  if (isRunning.value) {
+    return;
+  }
+  const node = draftNodes.value[index];
+  if (!node || node.kind === 'extract_audio' || node.kind === 'asr') {
+    return;
+  }
+  draftNodes.value.splice(index, 1);
+  if (editingNodeId.value === node.id) {
+    editingNodeId.value = null;
+  }
+}
+
+function setMaxLineChars(node: PipelineNode, raw: string): void {
+  if (!node.llm_config) {
+    return;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    node.llm_config.max_line_chars = null;
+    return;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  node.llm_config.max_line_chars = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
+async function saveSnapshotChanges(): Promise<boolean> {
+  if (!task.value || isRunning.value || snapshotValidationError.value || savingSnapshot.value) {
+    return false;
+  }
+  savingSnapshot.value = true;
+  appStore.clearError();
+  try {
+    await taskStore.updateTaskSnapshot({
+      task_id: task.value.id,
+      workflow_snapshot: {
+        preset_id: task.value.workflow_snapshot.preset_id,
+        preset_name: task.value.workflow_snapshot.preset_name,
+        nodes: cloneData(draftNodes.value),
+      },
+      source_language: null,
+      target_language: null,
+      global_context: draftContext.value.trim() || null,
+      selected_audio_track: null,
+      style_template_id: null,
+    });
+    await taskStore.refreshActiveTask();
+    snapshotSavedToast.value = true;
+    return true;
+  } catch (err) {
+    appStore.setError(err);
+    return false;
+  } finally {
+    savingSnapshot.value = false;
+  }
+}
+
+function openSaveAsPresetModal(): void {
+  if (!task.value || snapshotValidationError.value) {
+    return;
+  }
+  newPresetName.value = `${task.value.title} Flow`;
+  presetModalOpen.value = true;
+  presetSavedToast.value = false;
+}
+
+async function confirmSaveAsPreset(): Promise<void> {
+  const trimmed = newPresetName.value.trim();
+  if (!trimmed || snapshotValidationError.value || savingPreset.value) {
+    return;
+  }
+  savingPreset.value = true;
+  appStore.clearError();
+  try {
+    await configStore.saveWorkflowPreset({
+      id: generateClientId('preset'),
+      name: trimmed,
+      i18n_key: null,
+      description: task.value ? `Cloned from ${task.value.title}` : null,
+      is_builtin: false,
+      nodes: cloneData(draftNodes.value),
+      created_at: new Date().toISOString(),
+    });
+    presetModalOpen.value = false;
+    presetSavedToast.value = true;
+  } catch (err) {
+    appStore.setError(err);
+  } finally {
+    savingPreset.value = false;
+  }
+}
+
+async function handleRerunFromStep(stepIndex: number): Promise<void> {
+  if (!task.value || isRunning.value || rerunning.value || snapshotValidationError.value) {
+    return;
+  }
+  rerunning.value = true;
+  appStore.clearError();
+  try {
+    if (hasUnsavedSnapshotChanges.value) {
+      const ok = await saveSnapshotChanges();
+      if (!ok) {
+        return;
+      }
+    }
+    await taskStore.rerunFromStep(stepIndex, false);
+    await appStore.refreshHistory();
+  } catch (err) {
+    if (
+      err instanceof CoreClientError &&
+      err.errorCode === 'proofread_overwrite_requires_confirmation'
+    ) {
+      pendingRerunStepIndex.value = stepIndex;
+      return;
+    }
+    appStore.setError(err);
+  } finally {
+    rerunning.value = false;
+  }
+}
+
+function cancelOverwriteRerun(): void {
+  pendingRerunStepIndex.value = null;
+}
+
+async function confirmOverwriteRerun(): Promise<void> {
+  const idx = pendingRerunStepIndex.value;
+  if (idx === null || rerunning.value) {
+    return;
+  }
+  pendingRerunStepIndex.value = null;
+  rerunning.value = true;
+  appStore.clearError();
+  try {
+    await taskStore.rerunFromStep(idx, true);
+    await appStore.refreshHistory();
+  } catch (err) {
+    appStore.setError(err);
+  } finally {
+    rerunning.value = false;
+  }
+}
+
+async function copyCachePath(path: string): Promise<void> {
+  try {
+    await globalThis.navigator?.clipboard?.writeText(path);
+    copiedPath.value = path;
+  } catch {
+    copiedPath.value = path;
+  }
+}
+
+const activeStepDetail = computed(() => taskStore.activeStepDetail);
+const activeStepRecord = computed(() => activeStepDetail.value?.record ?? null);
+const activeStepUsage = computed(
+  () => activeStepRecord.value?.usage ?? activeStepRecord.value?.cost_summary?.usage ?? null,
+);
+const activeStepCacheRate = computed(() => {
+  const costRate = activeStepRecord.value?.cost_summary?.cache_hit_rate;
+  if (costRate !== null && costRate !== undefined) {
+    return costRate;
+  }
+  const usage = activeStepUsage.value;
+  if (usage && usage.cached_tokens !== null && usage.prompt_tokens > 0) {
+    return Math.min(1, Math.max(0, usage.cached_tokens / usage.prompt_tokens));
+  }
+  return null;
+});
+
+interface DiffRow {
+  id: number;
+  inputCue: SubtitleCue | null;
+  outputCue: SubtitleCue | null;
+}
+
+const diffStats = computed(() => {
+  const inputCues = activeStepDetail.value?.input_doc?.cues ?? [];
+  const outputCues = activeStepDetail.value?.output_doc?.cues ?? [];
+  const total = Math.max(inputCues.length, outputCues.length);
+  const limit = Math.min(total, MAX_DIFF_CUES);
+  const outputById = new Map<number, SubtitleCue>();
+  for (const cue of outputCues) {
+    outputById.set(cue.id, cue);
+  }
+  const rows: DiffRow[] = [];
+  if (inputCues.length > 0) {
+    for (let i = 0; i < Math.min(inputCues.length, MAX_DIFF_CUES); i++) {
+      const inp = inputCues[i];
+      const out = outputById.get(inp.id) ?? outputCues[i] ?? null;
+      rows.push({ id: inp.id, inputCue: inp, outputCue: out });
+    }
+  } else {
+    for (let i = 0; i < Math.min(outputCues.length, MAX_DIFF_CUES); i++) {
+      const out = outputCues[i];
+      rows.push({ id: out.id, inputCue: null, outputCue: out });
+    }
+  }
+  return { rows, total, shown: limit, hasInput: inputCues.length > 0, hasOutput: outputCues.length > 0 };
+});
+</script>
+
+<template>
+  <div v-if="task" class="space-y-5">
+    <!-- Top Cost & Telemetry Header -->
+    <section data-testid="task-cost-header" class="space-y-3">
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div class="clarity-card p-3.5 space-y-1">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs text-ink-muted">{{ t('taskDetail.overviewCost') }}</span>
+            <span
+              v-if="costSummary"
+              class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-accent-soft text-ink"
+            >
+              {{ t(`cost.stage.${costSummary.stage}`) }}
+            </span>
+          </div>
+          <div class="text-base font-semibold tabular-nums text-ink">
+            <template v-if="costSummary && costSummary.totals_by_currency.length > 0">
+              <span v-for="(amt, idx) in costSummary.totals_by_currency" :key="amt.currency">
+                <span v-if="idx > 0"> + </span>
+                <template v-if="costSummary.stage === 'final' || amt.actual_spent > 0">
+                  {{ formatCurrency(amt.actual_spent, amt.currency) }}
+                  <span v-if="amt.estimated_max > 0" class="text-xs font-normal text-ink-secondary">
+                    + {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
+                  </span>
+                </template>
+                <template v-else>
+                  {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
+                </template>
+              </span>
+            </template>
+            <template v-else-if="costSummary?.has_unconfigured_pricing">
+              {{ t('cost.unconfigured') }}
+            </template>
+            <template v-else-if="costSummary">
+              {{ t('cost.localFree') }}
+            </template>
+            <template v-else>—</template>
+          </div>
+        </div>
+
+        <div class="clarity-card p-3.5 space-y-1">
+          <div class="text-xs text-ink-muted">{{ t('taskDetail.totalTokens') }}</div>
+          <div class="text-base font-semibold tabular-nums text-ink">
+            <template v-if="totalTokens > 0">
+              {{ formatTokenCount(totalTokens) }}
+              <span
+                v-if="costSummary?.total_usage.reasoning_tokens"
+                class="text-xs font-normal text-ink-secondary ml-1"
+              >
+                ({{ t('cost.reasoningTokens', { count: formatTokenCount(costSummary.total_usage.reasoning_tokens) }) }})
+              </span>
+            </template>
+            <template v-else>0</template>
+          </div>
+        </div>
+
+        <div class="clarity-card p-3.5 space-y-1">
+          <div class="text-xs text-ink-muted">{{ t('taskDetail.cacheHitRate') }}</div>
+          <div class="flex flex-wrap items-baseline gap-2">
+            <span
+              v-if="costSummary && costSummary.overall_cache_hit_rate !== null"
+              data-testid="task-cache-hit-rate"
+              class="text-base font-semibold tabular-nums text-emerald-600 dark:text-emerald-400"
+            >
+              {{ formatPercent(costSummary.overall_cache_hit_rate) }}%
+            </span>
+            <span v-else class="text-base font-semibold text-ink-muted">—</span>
+
+            <span
+              v-for="amt in totalCacheSavings"
+              :key="`savings-${amt.currency}`"
+              class="text-xs text-emerald-600 dark:text-emerald-400 tabular-nums"
+            >
+              {{ t('cost.cacheSavings', { amount: formatCurrency(amt.cache_savings, amt.currency) }) }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <CostSummaryPopover
+        :summary="costSummary"
+        :nodes="task.workflow_snapshot.nodes"
+        :default-expanded="false"
+      />
+    </section>
+
+    <!-- Task-level context & toolbar -->
+    <section class="clarity-card p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="space-y-0.5">
+          <h2 class="text-sm font-semibold text-ink">{{ t('newTask.pipelinePreview') }}</h2>
+          <p v-if="hasUnsavedSnapshotChanges" class="text-xs text-amber-600 dark:text-amber-400">
+            {{ t('taskDetail.unsavedSnapshotHint') }}
+          </p>
+          <p v-else-if="snapshotSavedToast" class="text-xs text-emerald-600 dark:text-emerald-400">
+            {{ t('taskDetail.snapshotSaved') }}
+          </p>
+          <p v-else-if="presetSavedToast" class="text-xs text-emerald-600 dark:text-emerald-400">
+            {{ t('taskDetail.presetSaved') }}
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="!hasSmartSplit"
+            type="button"
+            data-testid="add-smart-split-step-btn"
+            :disabled="isRunning"
+            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-45"
+            @click="addSmartSplitStep"
+          >
+            <Plus class="w-3.5 h-3.5" />
+            <span>{{ t('presets.addSmartSplit') }}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="add-llm-step-btn"
+            :disabled="isRunning"
+            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-45"
+            @click="addCustomLlmStep"
+          >
+            <Plus class="w-3.5 h-3.5" />
+            <span>{{ t('taskDetail.addNode') }}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="save-as-preset-btn"
+            :disabled="Boolean(snapshotValidationError)"
+            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-surface-muted disabled:opacity-45"
+            @click="openSaveAsPresetModal"
+          >
+            <BookmarkPlus class="w-3.5 h-3.5" />
+            <span>{{ t('taskDetail.saveAsPreset') }}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="save-snapshot-btn"
+            :disabled="isRunning || Boolean(snapshotValidationError) || !hasUnsavedSnapshotChanges || savingSnapshot"
+            class="btn-accent inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold"
+            @click="saveSnapshotChanges"
+          >
+            <Save class="w-3.5 h-3.5" />
+            <span>{{ t('taskDetail.saveSnapshot') }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="snapshotValidationError"
+        class="px-3 py-2 rounded-[10px] bg-rose-500/15 text-xs text-rose-700 dark:text-rose-300"
+      >
+        {{ t('presets.validationError') }}: {{ snapshotValidationError }}
+      </div>
+
+      <label class="block space-y-1">
+        <span class="text-xs font-medium text-ink-secondary">{{ t('taskDetail.globalContext') }}</span>
+        <textarea
+          v-model="draftContext"
+          data-testid="task-global-context"
+          rows="2"
+          :disabled="isRunning"
+          :placeholder="t('newTask.globalContextPlaceholder')"
+          class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-xs text-ink focus:outline-none focus:border-accent disabled:opacity-60"
+        />
+      </label>
+    </section>
+
+    <!-- Linear Step Cards -->
+    <div class="space-y-3">
+      <div
+        v-for="(node, idx) in draftNodes"
+        :key="node.id"
+        :data-testid="`step-card-${node.id}`"
+        class="clarity-card p-4 space-y-3 transition-colors"
+        :class="taskStore.selectedNodeId === node.id ? 'border-accent' : ''"
+        @click="inspectStep(node.id)"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <button
+            type="button"
+            :data-testid="`inspect-step-${node.id}`"
+            class="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+            @click.stop="inspectStep(node.id)"
+          >
+            <span class="text-xs font-semibold tabular-nums text-ink-muted w-5 shrink-0">
+              {{ idx + 1 }}.
+            </span>
+            <span
+              class="text-sm font-semibold truncate"
+              :class="node.enabled ? 'text-ink' : 'text-ink-muted line-through'"
+            >
+              {{ stepDisplayName(node) }}
+            </span>
+            <span class="text-[11px] px-2 py-0.5 rounded-full bg-surface-muted text-ink-muted border border-hairline shrink-0">
+              {{ node.kind }}
+            </span>
+            <span
+              :data-testid="`step-status-${node.id}`"
+              class="text-[11px] px-2 py-0.5 rounded-full border font-medium shrink-0"
+              :class="statusBadgeClass(resolveDisplayStatus(node, idx))"
+            >
+              {{ t(`status.${resolveDisplayStatus(node, idx)}`) }}
+            </span>
+          </button>
+
+          <div class="flex flex-wrap items-center gap-2 shrink-0" @click.stop>
+            <template v-if="resolveStepCost(node.id)">
+              <span
+                v-if="formatStepTokenLabel(resolveStepCost(node.id)!)"
+                class="text-xs text-ink-muted tabular-nums"
+              >
+                {{ formatStepTokenLabel(resolveStepCost(node.id)!) }}
+              </span>
+              <span class="text-xs font-medium tabular-nums text-ink">
+                {{ formatStepCostLabel(resolveStepCost(node.id)!) }}
+              </span>
+            </template>
+
+            <label
+              v-if="node.kind === 'smart_split' || node.kind === 'llm_transform'"
+              class="inline-flex items-center gap-1 text-xs text-ink-secondary cursor-pointer"
+            >
+              <input
+                v-model="node.enabled"
+                :data-testid="`step-toggle-${node.id}`"
+                type="checkbox"
+                :disabled="isRunning"
+                class="rounded accent-[var(--accent)]"
+              />
+              <span>{{ node.enabled ? t('taskDetail.nodeEnabled') : t('taskDetail.nodeDisabled') }}</span>
+            </label>
+
+            <button
+              v-if="node.llm_config"
+              type="button"
+              :data-testid="`edit-node-${node.id}`"
+              :disabled="isRunning"
+              class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline text-xs text-ink-secondary hover:bg-surface-muted disabled:opacity-40"
+              @click="toggleNodeEditor(node.id)"
+            >
+              <Edit3 class="w-3 h-3" />
+              <span>{{ editingNodeId === node.id ? t('taskDetail.hideConfig') : t('taskDetail.editConfig') }}</span>
+            </button>
+
+            <template v-if="!isRunning && node.kind !== 'extract_audio' && node.kind !== 'asr'">
+              <button
+                type="button"
+                :data-testid="`move-up-${node.id}`"
+                :disabled="!canMoveWorkflowNode(draftNodes, idx, -1)"
+                :aria-label="t('taskDetail.moveUp')"
+                class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-surface-muted disabled:opacity-35"
+                @click="moveNode(idx, -1)"
+              >
+                <ArrowUp class="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                :data-testid="`move-down-${node.id}`"
+                :disabled="!canMoveWorkflowNode(draftNodes, idx, 1)"
+                :aria-label="t('taskDetail.moveDown')"
+                class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-surface-muted disabled:opacity-35"
+                @click="moveNode(idx, 1)"
+              >
+                <ArrowDown class="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                :data-testid="`delete-node-${node.id}`"
+                :aria-label="t('taskDetail.deleteNode')"
+                class="p-1.5 rounded-[8px] border border-hairline text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+                @click="removeNode(idx)"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+              </button>
+            </template>
+
+            <button
+              type="button"
+              :data-testid="`rerun-step-${idx}`"
+              :disabled="isRunning || rerunning || Boolean(snapshotValidationError)"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-40"
+              @click="handleRerunFromStep(idx)"
+            >
+              <RotateCcw class="w-3 h-3" />
+              <span>{{ t('taskDetail.rerunFromHere') }}</span>
+            </button>
+
+            <ChevronUp
+              v-if="taskStore.selectedNodeId === node.id"
+              class="w-4 h-4 text-ink-muted"
+            />
+            <ChevronDown v-else class="w-4 h-4 text-ink-muted" />
+          </div>
+        </div>
+
+        <!-- Inline Editable LLM Node Config -->
+        <div
+          v-if="node.llm_config && editingNodeId === node.id && !isRunning"
+          class="pt-3 border-t border-hairline space-y-3"
+          @click.stop
+        >
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <label class="block space-y-1">
+              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.nodeName') }}</span>
+              <input
+                v-model="node.name"
+                type="text"
+                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink"
+              />
+            </label>
+
+            <label class="block space-y-1">
+              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.ioMode') }}</span>
+              <select
+                v-model="node.llm_config.io_mode"
+                :disabled="node.kind === 'smart_split'"
+                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink disabled:opacity-60"
+              >
+                <option value="source_to_source">{{ t('presets.ioModes.source_to_source') }}</option>
+                <option value="source_to_target">{{ t('presets.ioModes.source_to_target') }}</option>
+                <option value="bilingual_to_target">{{ t('presets.ioModes.bilingual_to_target') }}</option>
+              </select>
+            </label>
+
+            <label class="block space-y-1">
+              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.strategy') }}</span>
+              <select
+                v-model="node.llm_config.strategy"
+                :disabled="node.kind === 'smart_split'"
+                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink disabled:opacity-60"
+              >
+                <option value="single_pass">{{ t('presets.strategies.single_pass') }}</option>
+                <option value="two_pass_reflection">
+                  {{ t('presets.strategies.two_pass_reflection') }}
+                </option>
+              </select>
+            </label>
+          </div>
+
+          <label class="block space-y-1">
+            <span class="text-xs font-medium text-ink-secondary">{{ t('presets.promptTemplate') }}</span>
+            <textarea
+              v-model="node.llm_config.prompt_template"
+              :data-testid="`node-prompt-${node.id}`"
+              rows="2"
+              class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-xs text-ink"
+            />
+          </label>
+
+          <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <label class="block space-y-1 sm:col-span-2">
+              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.modelOverride') }}</span>
+              <select
+                :value="node.llm_config.model_override_id ?? ''"
+                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink"
+                @change="
+                  node.llm_config.model_override_id =
+                    ($event.target as HTMLSelectElement).value || null
+                "
+              >
+                <option value="">{{ t('presets.followDefaultModel') }}</option>
+                <option v-for="m in allModels" :key="m.id" :value="m.id">
+                  {{ m.label }}
+                </option>
+              </select>
+            </label>
+
+            <label class="block space-y-1">
+              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.temperature') }}</span>
+              <input
+                v-model.number="node.llm_config.temperature"
+                type="number"
+                step="0.1"
+                min="0"
+                max="2"
+                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs tabular-nums text-ink"
+              />
+            </label>
+
+            <label class="block space-y-1">
+              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.batchSize') }}</span>
+              <input
+                v-model.number="node.llm_config.batch_size"
+                type="number"
+                min="1"
+                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs tabular-nums text-ink"
+              />
+            </label>
+
+            <label class="block space-y-1">
+              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.concurrency') }}</span>
+              <input
+                v-model.number="node.llm_config.concurrency"
+                type="number"
+                min="1"
+                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs tabular-nums text-ink"
+              />
+            </label>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <label class="flex items-center gap-2 text-xs text-ink-secondary">
+              <span>{{ t('presets.maxLineChars') }}</span>
+              <input
+                type="number"
+                min="1"
+                :value="node.llm_config.max_line_chars ?? ''"
+                class="w-24 rounded-[10px] border border-hairline bg-surface px-2.5 py-1 text-xs tabular-nums text-ink"
+                @input="setMaxLineChars(node, ($event.target as HTMLInputElement).value)"
+              />
+            </label>
+
+            <label class="inline-flex items-center gap-2 text-xs text-ink cursor-pointer">
+              <input
+                v-model="node.llm_config.thinking_enabled"
+                type="checkbox"
+                class="rounded accent-[var(--accent)]"
+              />
+              <span>{{ t('presets.thinkingEnabled') }}</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Read-Only Step Inspection Panel -->
+        <div
+          v-if="taskStore.selectedNodeId === node.id"
+          data-testid="step-detail-panel"
+          class="pt-3 border-t border-hairline space-y-3"
+          @click.stop
+        >
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold text-ink">
+              {{ t('taskDetail.stepDetail.title') }}
+            </span>
+          </div>
+
+          <div v-if="taskStore.loadingStep" class="text-xs text-ink-muted py-2">
+            {{ t('common.loading') }}
+          </div>
+
+          <div
+            v-else-if="
+              !activeStepDetail ||
+              (!activeStepRecord && !activeStepDetail.input_doc && !activeStepDetail.output_doc)
+            "
+            class="text-xs text-ink-muted py-2"
+          >
+            {{ t('taskDetail.stepDetail.empty') }}
+          </div>
+
+          <template v-else>
+            <!-- Telemetry Metadata -->
+            <div v-if="activeStepRecord" class="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              <div
+                v-if="activeStepRecord.model_used"
+                class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5"
+              >
+                <div class="text-[11px] text-ink-muted">{{ t('taskDetail.stepDetail.modelUsed') }}</div>
+                <div class="text-xs font-medium text-ink truncate">{{ activeStepRecord.model_used }}</div>
+              </div>
+
+              <div
+                v-if="activeStepRecord.backend_used"
+                class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5"
+              >
+                <div class="text-[11px] text-ink-muted">{{ t('taskDetail.stepDetail.backendUsed') }}</div>
+                <div class="text-xs font-medium text-ink truncate">{{ activeStepRecord.backend_used }}</div>
+              </div>
+
+              <div class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5">
+                <div class="text-[11px] text-ink-muted">{{ t('taskDetail.stepDetail.duration') }}</div>
+                <div class="text-xs font-medium tabular-nums text-ink">
+                  {{ formatStepDuration(activeStepRecord.duration_ms) }}
+                </div>
+              </div>
+
+              <div class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5">
+                <div class="text-[11px] text-ink-muted">{{ t('taskDetail.stepDetail.batches') }}</div>
+                <div class="text-xs font-medium tabular-nums text-ink">{{ activeStepRecord.batches }}</div>
+              </div>
+
+              <div class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5">
+                <div class="text-[11px] text-ink-muted">{{ t('taskDetail.stepDetail.retries') }}</div>
+                <div class="text-xs font-medium tabular-nums text-ink">{{ activeStepRecord.retries }}</div>
+              </div>
+            </div>
+
+            <!-- Token & Prompt Cache Telemetry -->
+            <div
+              v-if="activeStepUsage"
+              class="flex flex-wrap items-center gap-3 px-3 py-2 rounded-[10px] bg-surface-muted/50 text-xs tabular-nums"
+            >
+              <span class="font-medium text-ink-secondary">
+                {{ t('taskDetail.stepDetail.tokens') }}:
+              </span>
+              <span class="text-ink">
+                {{ t('cost.promptTokens', { count: formatTokenCount(activeStepUsage.prompt_tokens) }) }}
+              </span>
+              <span class="text-ink">
+                {{ t('cost.completionTokens', { count: formatTokenCount(activeStepUsage.completion_tokens) }) }}
+              </span>
+              <span
+                v-if="activeStepUsage.cached_tokens !== null"
+                class="text-emerald-600 dark:text-emerald-400 font-medium"
+              >
+                {{ t('taskDetail.stepDetail.cacheHits') }}: {{ formatTokenCount(activeStepUsage.cached_tokens) }}
+                <template v-if="activeStepCacheRate !== null">
+                  ({{ formatPercent(activeStepCacheRate) }}%)
+                </template>
+              </span>
+              <span
+                v-if="activeStepUsage.reasoning_tokens !== null && activeStepUsage.reasoning_tokens > 0"
+                class="text-ink-secondary"
+              >
+                {{ t('taskDetail.stepDetail.reasoningTokens') }}: {{ formatTokenCount(activeStepUsage.reasoning_tokens) }}
+              </span>
+            </div>
+
+            <!-- ASR timestamp granularity & log summary -->
+            <div
+              v-if="node.kind === 'asr' && activeStepDetail?.output_doc"
+              class="flex flex-wrap items-center gap-2 text-xs text-ink-secondary"
+            >
+              <span class="px-2 py-0.5 rounded-full bg-surface-muted border border-hairline">
+                {{
+                  activeStepDetail.output_doc.has_word_timestamps
+                    ? t('taskDetail.stepDetail.wordTimestamps')
+                    : t('taskDetail.stepDetail.segmentTimestamps')
+                }}
+              </span>
+              <span
+                v-if="activeStepDetail.output_doc.language"
+                class="px-2 py-0.5 rounded-full bg-surface-muted border border-hairline"
+              >
+                {{ activeStepDetail.output_doc.language }}
+              </span>
+            </div>
+
+            <!-- Sanitized error & log summary -->
+            <div
+              v-if="activeStepRecord?.sanitized_error"
+              data-testid="step-error-log"
+              class="px-3 py-2 rounded-[10px] bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300 whitespace-pre-wrap"
+            >
+              <div class="font-semibold mb-0.5">{{ t('taskDetail.stepDetail.errorLog') }}</div>
+              {{ activeStepRecord.sanitized_error }}
+            </div>
+
+            <div
+              v-if="activeStepRecord?.log_summary"
+              class="text-xs text-ink-secondary"
+            >
+              <span class="font-medium">{{ t('taskDetail.stepDetail.logSummary') }}:</span>
+              {{ activeStepRecord.log_summary }}
+            </div>
+
+            <!-- Cache path -->
+            <div
+              v-if="activeStepDetail?.cache_path || activeStepRecord?.output_cache_path"
+              class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[10px] border border-hairline bg-surface text-xs"
+            >
+              <div class="min-w-0 flex-1 truncate text-ink-secondary">
+                <span class="font-medium text-ink mr-1.5">{{ t('taskDetail.stepDetail.cachePath') }}:</span>
+                <span class="font-mono">
+                  {{ activeStepDetail?.cache_path || activeStepRecord?.output_cache_path }}
+                </span>
+              </div>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline text-[11px] font-medium text-ink-secondary hover:bg-surface-muted shrink-0"
+                @click="copyCachePath(activeStepDetail?.cache_path || activeStepRecord?.output_cache_path || '')"
+              >
+                <Check
+                  v-if="copiedPath === (activeStepDetail?.cache_path || activeStepRecord?.output_cache_path)"
+                  class="w-3 h-3 text-emerald-600"
+                />
+                <Copy v-else class="w-3 h-3" />
+                <span>
+                  {{
+                    copiedPath === (activeStepDetail?.cache_path || activeStepRecord?.output_cache_path)
+                      ? t('taskDetail.copied')
+                      : t('taskDetail.copyPath')
+                  }}
+                </span>
+              </button>
+            </div>
+
+            <!-- Side-by-Side Subtitle Diff Preview -->
+            <div data-testid="step-diff-comparison" class="space-y-2">
+              <div
+                v-if="diffStats.total > diffStats.shown"
+                class="text-[11px] text-ink-muted"
+              >
+                {{ t('taskDetail.stepDetail.diffTruncated', { shown: diffStats.shown, total: diffStats.total }) }}
+              </div>
+
+              <div
+                v-if="diffStats.rows.length === 0"
+                class="text-xs text-ink-muted py-2"
+              >
+                {{ t('taskDetail.stepDetail.noDiffChanges') }}
+              </div>
+
+              <div v-else class="max-h-72 overflow-y-auto rounded-[10px] border border-hairline divide-y divide-hairline">
+                <div
+                  class="grid text-[11px] font-medium text-ink-muted bg-surface-muted/70 px-3 py-1.5 sticky top-0"
+                  :class="diffStats.hasInput && diffStats.hasOutput ? 'grid-cols-2 gap-3' : 'grid-cols-1'"
+                >
+                  <div v-if="diffStats.hasInput">{{ t('taskDetail.stepDetail.inputPreview') }}</div>
+                  <div v-if="diffStats.hasOutput">{{ t('taskDetail.stepDetail.outputPreview') }}</div>
+                </div>
+
+                <div
+                  v-for="row in diffStats.rows"
+                  :key="row.id"
+                  class="grid px-3 py-2 text-xs bg-surface"
+                  :class="diffStats.hasInput && diffStats.hasOutput ? 'grid-cols-2 gap-3' : 'grid-cols-1'"
+                >
+                  <div v-if="diffStats.hasInput" class="space-y-0.5 min-w-0">
+                    <div class="text-[11px] text-ink-muted tabular-nums">
+                      #{{ row.id }}
+                      <template v-if="row.inputCue">
+                        · {{ formatCueTimestamp(row.inputCue.start_ms) }} → {{ formatCueTimestamp(row.inputCue.end_ms) }}
+                      </template>
+                    </div>
+                    <div v-if="row.inputCue" class="text-ink break-words">
+                      {{ row.inputCue.source_text }}
+                    </div>
+                    <div v-if="row.inputCue?.target_text" class="text-ink-secondary break-words">
+                      {{ row.inputCue.target_text }}
+                    </div>
+                  </div>
+
+                  <div v-if="diffStats.hasOutput" class="space-y-0.5 min-w-0">
+                    <div class="text-[11px] text-ink-muted tabular-nums">
+                      #{{ row.id }}
+                      <template v-if="row.outputCue">
+                        · {{ formatCueTimestamp(row.outputCue.start_ms) }} → {{ formatCueTimestamp(row.outputCue.end_ms) }}
+                      </template>
+                    </div>
+                    <div v-if="row.outputCue" class="text-ink break-words">
+                      {{ row.outputCue.source_text }}
+                    </div>
+                    <div v-if="row.outputCue?.target_text" class="text-ink font-medium break-words">
+                      {{ row.outputCue.target_text }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+    </div>
+
+    <!-- Proofread Overwrite Confirmation Modal -->
+    <div
+      v-if="pendingRerunStepIndex !== null"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      @click.self="cancelOverwriteRerun"
+    >
+      <div
+        data-testid="proofread-overwrite-modal"
+        role="dialog"
+        aria-modal="true"
+        class="clarity-panel w-full max-w-md p-5 space-y-4"
+      >
+        <div class="flex items-start gap-3">
+          <div class="w-9 h-9 rounded-[10px] bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+            <AlertTriangle class="w-5 h-5" />
+          </div>
+          <div class="space-y-1">
+            <h3 class="text-base font-semibold text-ink">
+              {{ t('taskDetail.rerunConfirmTitle') }}
+            </h3>
+            <p class="text-xs text-ink-secondary leading-relaxed">
+              {{ t('taskDetail.rerunConfirmMessage') }}
+            </p>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            data-testid="rerun-confirm-cancel"
+            class="px-3.5 py-2 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-surface-muted"
+            @click="cancelOverwriteRerun"
+          >
+            {{ t('taskDetail.rerunConfirmCancel') }}
+          </button>
+          <button
+            type="button"
+            data-testid="rerun-confirm-proceed"
+            class="btn-accent px-4 py-2 text-xs font-semibold"
+            @click="confirmOverwriteRerun"
+          >
+            {{ t('taskDetail.rerunConfirmContinue') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Save Current Flow as Preset Modal -->
+    <div
+      v-if="presetModalOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      @click.self="presetModalOpen = false"
+    >
+      <div
+        data-testid="save-as-preset-modal"
+        role="dialog"
+        aria-modal="true"
+        class="clarity-panel w-full max-w-sm p-5 space-y-4"
+      >
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-ink">{{ t('taskDetail.saveAsPreset') }}</h3>
+          <button
+            type="button"
+            class="p-1 rounded-[8px] text-ink-muted hover:text-ink hover:bg-surface-muted"
+            @click="presetModalOpen = false"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+
+        <label class="block space-y-1.5">
+          <span class="text-xs font-medium text-ink-secondary">{{ t('taskDetail.presetNamePrompt') }}</span>
+          <input
+            v-model="newPresetName"
+            data-testid="new-preset-name-input"
+            type="text"
+            class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
+          />
+        </label>
+
+        <div class="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-surface-muted"
+            @click="presetModalOpen = false"
+          >
+            {{ t('common.cancel') }}
+          </button>
+          <button
+            type="button"
+            data-testid="confirm-save-preset-btn"
+            :disabled="!newPresetName.trim() || savingPreset"
+            class="btn-accent px-4 py-1.5 text-xs font-semibold"
+            @click="confirmSaveAsPreset"
+          >
+            {{ t('common.confirm') }}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

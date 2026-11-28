@@ -138,6 +138,16 @@
     "deleteNode": "Remove",
     "nodeEnabled": "Enabled",
     "nodeDisabled": "Disabled",
+    "unsavedSnapshotHint": "Unsaved workflow changes",
+    "presetNamePrompt": "New preset name",
+    "presetSaved": "Saved as new workflow preset",
+    "snapshotSaved": "Workflow changes saved",
+    "globalContext": "Context & Glossary",
+    "editConfig": "Edit Config",
+    "hideConfig": "Hide Config",
+    "copied": "Copied",
+    "copyPath": "Copy Path",
+    "taskParameters": "Task Parameters",
     "stepDetail": {
       "title": "Step Inspection",
       "modelUsed": "Model",
@@ -153,7 +163,12 @@
       "cachePath": "Cache Path",
       "openFolder": "Open Folder",
       "errorLog": "Sanitized Error Log",
-      "empty": "No execution record for this step yet"
+      "empty": "No execution record for this step yet",
+      "diffTruncated": "Showing first {shown} of {total} cues",
+      "wordTimestamps": "Word timestamps",
+      "segmentTimestamps": "Segment timestamps",
+      "noDiffChanges": "No subtitle cues for this step",
+      "logSummary": "Execution Summary"
     },
     "noTaskSelected": "Select a task from history or create a new one",
     "placeholderNote": "Detailed Pipeline, Proofread, and Style Preview workspace for this task"
@@ -173,7 +188,12 @@
     "manualDirtyBadge": "Manual edits",
     "unsavedChanges": "Unsaved changes",
     "empty": "Subtitles will load here after ASR or LLM steps finish",
-    "filterMatches": "{count} matches"
+    "filterMatches": "{count} matches",
+    "startTime": "Start",
+    "endTime": "End",
+    "invalidTimeRange": "Invalid timestamp or start >= end",
+    "sourcePlaceholder": "Source subtitle text...",
+    "targetPlaceholder": "Target translation..."
   },
   "styleExport": {
     "title": "Subtitle Style Preview & Export",
@@ -214,7 +234,21 @@
     "synthesizeSoftMp4": "Soft-Sub MP4",
     "synthesizeHardMp4": "Burn Hard-Sub MP4",
     "exportSuccess": "Exported to: {path}",
-    "exportProgress": "Synthesis progress {percent}%"
+    "exportProgress": "Synthesis progress {percent}%",
+    "templateSaved": "Style template saved",
+    "precisePreviewActive": "libass exact frame preview",
+    "liveOverlayActive": "Live CSS overlay preview",
+    "noPreviewCue": "No cue available for preview",
+    "alignmentOptions": {
+      "1": "Bottom Left",
+      "2": "Bottom Center",
+      "3": "Bottom Right",
+      "5": "Middle Center",
+      "8": "Top Center"
+    },
+    "saveTemplateAction": "Save",
+    "exportJobStatus": "Export Jobs",
+    "exportQueued": "Export job queued"
   },
   "cost": {
     "stage": {

@@ -57,6 +57,55 @@ export function formatStepDuration(ms: number): string {
   return `${(ms / 1000).toFixed(2)} s`;
 }
 
+/**
+ * Formats a subtitle cue timestamp in `MM:SS.mmm` (or `HH:MM:SS.mmm` for >= 1h).
+ */
+export function formatCueTimestamp(ms: number): string {
+  const safeMs = Math.max(0, Math.round(ms));
+  const millis = safeMs % 1000;
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const seconds = totalSeconds % 60;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const minutes = totalMinutes % 60;
+  const hours = Math.floor(totalMinutes / 60);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const pad3 = (n: number) => String(n).padStart(3, '0');
+  if (hours > 0) {
+    return `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}.${pad3(millis)}`;
+  }
+  return `${pad2(totalMinutes)}:${pad2(seconds)}.${pad3(millis)}`;
+}
+
+/**
+ * Parses `MM:SS.mmm` or `HH:MM:SS.mmm` (`.` or `,` decimal separator) into milliseconds.
+ */
+export function parseCueTimestamp(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const match = trimmed.match(/^(?:(\d+):)?(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$/);
+  if (!match) {
+    return null;
+  }
+  const hours = match[1] !== undefined ? Number.parseInt(match[1], 10) : 0;
+  const minutes = Number.parseInt(match[2], 10);
+  const seconds = Number.parseInt(match[3], 10);
+  const fracRaw = match[4] ?? '0';
+  const millis = Number.parseInt(fracRaw.padEnd(3, '0'), 10);
+  if (
+    !Number.isFinite(hours) ||
+    !Number.isFinite(minutes) ||
+    !Number.isFinite(seconds) ||
+    !Number.isFinite(millis) ||
+    seconds >= 60 ||
+    (match[1] !== undefined && minutes >= 60)
+  ) {
+    return null;
+  }
+  return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes <= 0) {
     return '0 B';

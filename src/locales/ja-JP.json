@@ -138,6 +138,16 @@
     "deleteNode": "削除",
     "nodeEnabled": "有効",
     "nodeDisabled": "無効",
+    "unsavedSnapshotHint": "ワークフローに未保存の変更があります",
+    "presetNamePrompt": "新しいテンプレート名",
+    "presetSaved": "新しいワークフローテンプレートとして保存しました",
+    "snapshotSaved": "ワークフロー変更を保存しました",
+    "globalContext": "背景情報・用語集",
+    "editConfig": "設定を編集",
+    "hideConfig": "設定を閉じる",
+    "copied": "コピー済み",
+    "copyPath": "パスをコピー",
+    "taskParameters": "タスクパラメータ",
     "stepDetail": {
       "title": "ステップ詳細（読み取り専用）",
       "modelUsed": "使用モデル",
@@ -153,7 +163,12 @@
       "cachePath": "キャッシュパス",
       "openFolder": "フォルダを開く",
       "errorLog": "エラーログ（マスク済み）",
-      "empty": "このステップの実行記録はまだありません"
+      "empty": "このステップの実行記録はまだありません",
+      "diffTruncated": "先頭 {shown} / 全 {total} 件の字幕を表示中",
+      "wordTimestamps": "単語タイムスタンプ",
+      "segmentTimestamps": "文タイムスタンプ",
+      "noDiffChanges": "このステップには比較対象の字幕がありません",
+      "logSummary": "実行サマリー"
     },
     "noTaskSelected": "左の履歴からタスクを選択するか、新規作成してください",
     "placeholderNote": "このタスクの処理フロー・字幕校正・スタイル出力ワークスペース"
@@ -173,7 +188,12 @@
     "manualDirtyBadge": "手動編集あり",
     "unsavedChanges": "未保存の変更あり",
     "empty": "音声認識や翻訳が完了すると字幕が表示されます",
-    "filterMatches": "{count} 件一致"
+    "filterMatches": "{count} 件一致",
+    "startTime": "開始",
+    "endTime": "終了",
+    "invalidTimeRange": "タイムスタンプが無効、または開始 >= 終了です",
+    "sourcePlaceholder": "原文字幕を入力...",
+    "targetPlaceholder": "訳文を入力..."
   },
   "styleExport": {
     "title": "字幕スタイルプレビュー・出力",
@@ -214,7 +234,21 @@
     "synthesizeSoftMp4": "ソフト字幕 MP4",
     "synthesizeHardMp4": "ハード字幕焼付 MP4",
     "exportSuccess": "出力完了: {path}",
-    "exportProgress": "合成進捗 {percent}%"
+    "exportProgress": "合成進捗 {percent}%",
+    "templateSaved": "スタイルテンプレートを保存しました",
+    "precisePreviewActive": "libass 精密フレームプレビュー",
+    "liveOverlayActive": "リアルタイムオーバーレイプレビュー",
+    "noPreviewCue": "プレビュー可能な字幕がありません",
+    "alignmentOptions": {
+      "1": "左下",
+      "2": "下中央",
+      "3": "右下",
+      "5": "中央",
+      "8": "上中央"
+    },
+    "saveTemplateAction": "保存",
+    "exportJobStatus": "出力・合成ジョブ",
+    "exportQueued": "出力キューに追加しました"
   },
   "cost": {
     "stage": {

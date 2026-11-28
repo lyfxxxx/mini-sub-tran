@@ -138,6 +138,16 @@
     "deleteNode": "删除",
     "nodeEnabled": "已启用",
     "nodeDisabled": "已关闭",
+    "unsavedSnapshotHint": "流程有未保存的变更",
+    "presetNamePrompt": "新模板名称",
+    "presetSaved": "已另存为新工作流模板",
+    "snapshotSaved": "流程变更已保存",
+    "globalContext": "视频背景与术语表",
+    "editConfig": "编辑参数",
+    "hideConfig": "收起参数",
+    "copied": "已复制",
+    "copyPath": "复制路径",
+    "taskParameters": "任务参数",
     "stepDetail": {
       "title": "节点只读详情",
       "modelUsed": "使用模型",
@@ -153,7 +163,12 @@
       "cachePath": "缓存位置",
       "openFolder": "打开目录",
       "errorLog": "错误诊断（已脱敏）",
-      "empty": "该节点尚未产生运行记录"
+      "empty": "该节点尚未产生运行记录",
+      "diffTruncated": "当前仅展示前 {shown} / 共 {total} 条字幕",
+      "wordTimestamps": "词级时间戳",
+      "segmentTimestamps": "句级时间戳",
+      "noDiffChanges": "该步骤无字幕条目对比",
+      "logSummary": "执行摘要"
     },
     "noTaskSelected": "请从左侧选择一个任务，或新建任务",
     "placeholderNote": "此任务的处理流程、字幕校对与样式导出工作区"
@@ -173,7 +188,12 @@
     "manualDirtyBadge": "含手工校对改动",
     "unsavedChanges": "有未保存更改",
     "empty": "流水线完成识别或翻译后将在此加载字幕文档",
-    "filterMatches": "匹配 {count} 条"
+    "filterMatches": "匹配 {count} 条",
+    "startTime": "开始",
+    "endTime": "结束",
+    "invalidTimeRange": "时间戳格式无效或开始时间大于等于结束时间",
+    "sourcePlaceholder": "输入原文字幕...",
+    "targetPlaceholder": "输入译文..."
   },
   "styleExport": {
     "title": "字幕样式预览与导出",
@@ -214,7 +234,21 @@
     "synthesizeSoftMp4": "合成软字幕 MP4",
     "synthesizeHardMp4": "烧录硬字幕 MP4",
     "exportSuccess": "已导出至：{path}",
-    "exportProgress": "合成进度 {percent}%"
+    "exportProgress": "合成进度 {percent}%",
+    "templateSaved": "样式模板已保存",
+    "precisePreviewActive": "libass 引擎精准帧预览",
+    "liveOverlayActive": "实时样式叠加预览",
+    "noPreviewCue": "暂无可预览字幕行",
+    "alignmentOptions": {
+      "1": "左下",
+      "2": "底部居中",
+      "3": "右下",
+      "5": "正中",
+      "8": "顶部居中"
+    },
+    "saveTemplateAction": "保存",
+    "exportJobStatus": "导出与合成任务",
+    "exportQueued": "已加入导出队列"
   },
   "cost": {
     "stage": {
