@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 
 /// Lightweight task summary row used for history sidebar rendering without loading subtitle documents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct TaskHistoryItem {
     pub id: String,
     pub batch_id: Option<String>,

@@ -87,6 +87,7 @@ pub fn noop_event_sink() -> EventSink {
 
 /// Read-only inspection payload for a single pipeline step, including LLM input-vs-output docs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct StepDetailView {
     pub node_id: String,
     pub status: NodeStatus,
@@ -1554,7 +1555,8 @@ impl PipelineRunner {
     }
 }
 
-pub(crate) fn resolve_ffmpeg_bin(settings: &AppSettings) -> CoreResult<PathBuf> {
+/// Resolves the active `ffmpeg` binary path from settings or system `PATH`.
+pub fn resolve_ffmpeg_bin(settings: &AppSettings) -> CoreResult<PathBuf> {
     if let Some(configured) = settings
         .ffmpeg_path
         .as_deref()
@@ -1570,7 +1572,8 @@ pub(crate) fn resolve_ffmpeg_bin(settings: &AppSettings) -> CoreResult<PathBuf> 
     resolve_system_ffmpeg()
 }
 
-pub(crate) fn resolve_ffprobe_bin_opt(settings: &AppSettings) -> Option<PathBuf> {
+/// Resolves an optional `ffprobe` binary path from settings, sibling to `ffmpeg`, or system `PATH`.
+pub fn resolve_ffprobe_bin_opt(settings: &AppSettings) -> Option<PathBuf> {
     if let Some(configured) = settings
         .ffprobe_path
         .as_deref()

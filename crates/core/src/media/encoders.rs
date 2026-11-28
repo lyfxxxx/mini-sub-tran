@@ -5,6 +5,7 @@ use std::path::Path;
 
 /// Supported H.264 video encoders ordered by hardware preference, plus test injection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareEncoder {
     VideoToolbox,
@@ -12,6 +13,7 @@ pub enum HardwareEncoder {
     Qsv,
     Amf,
     Vaapi,
+    #[serde(rename = "software_libx264")]
     SoftwareLibx264,
     Custom(String),
 }

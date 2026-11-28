@@ -126,11 +126,7 @@ pub(crate) fn write_json_atomic<T: Serialize>(
     atomic_write_bytes(path, &bytes, restrict_permissions)
 }
 
-pub(crate) fn atomic_write_bytes(
-    dest: &Path,
-    bytes: &[u8],
-    restrict_permissions: bool,
-) -> CoreResult<()> {
+pub fn atomic_write_bytes(dest: &Path, bytes: &[u8], restrict_permissions: bool) -> CoreResult<()> {
     let parent = dest.parent().ok_or_else(|| {
         CoreError::Storage(format!(
             "destination path has no parent: {}",

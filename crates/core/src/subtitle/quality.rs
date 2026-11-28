@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// Expected primary writing script for deterministic target-language checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum TargetScript {
     Han,
@@ -14,6 +15,7 @@ pub enum TargetScript {
 
 /// Language-adaptive readability and script thresholds for subtitle quality checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct LanguageQualityProfile {
     pub lang_code: String,
     pub max_chars_per_line: usize,
@@ -100,6 +102,7 @@ impl LanguageQualityProfile {
 
 /// Overlapping interval detected between two subtitle cues.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct TimelineOverlap {
     pub first_cue_id: u32,
     pub second_cue_id: u32,
@@ -108,6 +111,7 @@ pub struct TimelineOverlap {
 
 /// Duration outside the configured readable bounds (`< min_ms` or `> max_ms`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct DurationViolation {
     pub cue_id: u32,
     pub duration_ms: u64,
@@ -117,6 +121,7 @@ pub struct DurationViolation {
 
 /// Single line exceeding `max_chars` characters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct LineLengthViolation {
     pub cue_id: u32,
     pub line_number: usize,
@@ -126,6 +131,7 @@ pub struct LineLengthViolation {
 
 /// Cue exceeding `max_cps` characters per second.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct CpsViolation {
     pub cue_id: u32,
     pub cps: f64,
@@ -134,6 +140,7 @@ pub struct CpsViolation {
 
 /// Suspected LLM conversational preamble, markdown fence, JSON wrapper, or template token leak.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct LlmArtifactLeak {
     pub cue_id: u32,
     pub reason: String,
@@ -142,6 +149,7 @@ pub struct LlmArtifactLeak {
 
 /// Deterministic multi-language quality evaluation summary for a `SubtitleDocument`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct SubtitleQualityReport {
     pub timeline_overlaps: Vec<TimelineOverlap>,
     pub inverted_cues: Vec<u32>,

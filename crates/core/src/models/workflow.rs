@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 /// Discriminator for linear pipeline steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     ExtractAudio,
@@ -14,6 +15,7 @@ pub enum NodeKind {
 
 /// Read/write column semantics for an LLM subtitle step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum TransformIoMode {
     SourceToSource,
@@ -23,6 +25,7 @@ pub enum TransformIoMode {
 
 /// Execution strategy for LLM transform nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionStrategy {
     #[default]
@@ -32,6 +35,7 @@ pub enum ExecutionStrategy {
 
 /// Configuration for `SmartSplit` and `LlmTransform` pipeline nodes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct LlmNodeConfig {
     pub io_mode: TransformIoMode,
     pub strategy: ExecutionStrategy,
@@ -62,6 +66,7 @@ impl Default for LlmNodeConfig {
 
 /// A single linear step in a workflow preset or task snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct PipelineNode {
     pub id: String,
     pub name: String,
@@ -227,6 +232,7 @@ impl PipelineNode {
 
 /// Task-local immutable/isolated snapshot of the linear workflow pipeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct WorkflowSnapshot {
     pub preset_id: Option<String>,
     pub preset_name: Option<String>,
@@ -364,6 +370,7 @@ fn validate_llm_node_config(node_id: &str, cfg: &LlmNodeConfig) -> CoreResult<()
 
 /// Reusable global workflow template managed in the sidebar.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct WorkflowPreset {
     pub id: String,
     pub name: String,

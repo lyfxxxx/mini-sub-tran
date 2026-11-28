@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// Token telemetry reported by or estimated for an LLM step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -12,6 +13,7 @@ pub struct TokenUsage {
 
 /// Pricing precision/availability state for a pipeline step.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum PriceState {
     EstimatedRange {
@@ -26,6 +28,7 @@ pub enum PriceState {
 
 /// Cost estimation progression stage for a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum CostEstimateStage {
     #[default]
@@ -36,6 +39,7 @@ pub enum CostEstimateStage {
 
 /// Per-node token, prompt-cache, and cost summary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct StepCostSummary {
     pub node_id: String,
     pub node_name: String,
@@ -51,6 +55,7 @@ pub struct StepCostSummary {
 
 /// Aggregated cost figures in a single currency.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct CurrencyAmount {
     pub currency: Currency,
     pub estimated_min: f64,
@@ -61,6 +66,7 @@ pub struct CurrencyAmount {
 
 /// Full cost and token summary across all steps of one task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct TaskCostSummary {
     pub stage: CostEstimateStage,
     pub steps: Vec<StepCostSummary>,
@@ -72,6 +78,7 @@ pub struct TaskCostSummary {
 
 /// Aggregated cost summary across a batch of tasks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct BatchCostSummary {
     pub task_count: usize,
     pub total_usage: TokenUsage,

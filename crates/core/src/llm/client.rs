@@ -32,6 +32,7 @@ const PREV_CONTEXT_TAIL_CUES: usize = 3;
 
 /// Execution telemetry produced by an LLM pipeline node run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct NodeExecutionTelemetry {
     pub model_used: String,
     pub usage: TokenUsage,

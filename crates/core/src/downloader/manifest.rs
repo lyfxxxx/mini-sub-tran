@@ -7,6 +7,7 @@ const HUGGINGFACE_PREFIX: &str = "https://huggingface.co/";
 
 /// Category of downloadable external binary or model asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum AssetKind {
     Ffmpeg,
@@ -16,6 +17,7 @@ pub enum AssetKind {
 
 /// Metadata entry for a single downloadable asset in `manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct AssetEntry {
     pub id: String,
     pub kind: AssetKind,
@@ -29,6 +31,7 @@ pub struct AssetEntry {
 
 /// Versioned manifest describing downloadable external binaries and models.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct AssetManifest {
     pub version: String,
     pub assets: Vec<AssetEntry>,
@@ -54,6 +57,7 @@ impl AssetManifest {
 
 /// Mirror prefix and proxy settings used to accelerate asset downloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct MirrorConfig {
     pub github_mirror_prefix: Option<String>,
     pub hf_mirror_base: Option<String>,

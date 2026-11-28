@@ -1,0 +1,388 @@
+use super::{
+    clean_opt_str, load_task_or_err, load_task_subtitle_doc, resolve_fonts_dir_for_style,
+    resolve_play_res, resolve_style_template, to_payload,
+};
+use crate::events::TaskProgressEvent;
+use crate::state::AppState;
+use mini_sub_core::{
+    atomic_write_bytes, extract_frame, render_ass_frame_preview, resolve_ffmpeg_bin, serialize_ass,
+    serialize_srt, CoreError, CoreErrorPayload, ExportFormat, ExportJob, ExportJobKind,
+    SubtitleDocument, SubtitleStyleTemplate, SynthesisMode, TaskRecord, TaskStatus,
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, State};
+use tauri_specta::Event as _;
+
+/// Proofreading document DTO with manual-edit dirty flag.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct ProofreadDocDto {
+    pub task_id: String,
+    pub doc: SubtitleDocument,
+    pub is_manual: bool,
+}
+
+/// Target format/mode for a background export or video synthesis job.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+#[allow(clippy::large_enum_variant)]
+pub enum ExportTargetKind {
+    SubtitleFile {
+        format: ExportFormat,
+    },
+    VideoSynthesis {
+        mode: SynthesisMode,
+        style_template_id: Option<String>,
+        style_override: Option<SubtitleStyleTemplate>,
+    },
+}
+
+/// Request entry for queueing one background subtitle export or video synthesis job.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct QueueExportJobRequest {
+    pub task_id: String,
+    pub output_path: Option<String>,
+    pub target: ExportTargetKind,
+}
+
+struct TempFileCleanupGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Loads the task's independent proofreading subtitle document (or latest automatic step output).
+#[tauri::command]
+#[specta::specta]
+pub async fn get_proofread(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<ProofreadDocDto, CoreErrorPayload> {
+    let task = load_task_or_err(&state.db, &task_id).map_err(to_payload)?;
+    let is_manual = state
+        .cache
+        .has_manual_proofread_edits(&task_id)
+        .map_err(to_payload)?;
+    let doc = load_task_subtitle_doc(&state.cache, &task)
+        .map_err(to_payload)?
+        .unwrap_or_default();
+    Ok(ProofreadDocDto {
+        task_id,
+        doc,
+        is_manual,
+    })
+}
+
+/// Saves proofreading edits to `<task_dir>/proofread.json` without mutating pipeline step caches.
+#[tauri::command]
+#[specta::specta]
+pub async fn save_proofread(
+    state: State<'_, AppState>,
+    task_id: String,
+    doc: SubtitleDocument,
+    is_manual: bool,
+) -> Result<(), CoreErrorPayload> {
+    let _task = load_task_or_err(&state.db, &task_id).map_err(to_payload)?;
+    state
+        .cache
+        .write_proofread(&task_id, &doc, is_manual)
+        .map_err(to_payload)?;
+    Ok(())
+}
+
+/// Extracts a raw JPEG video frame at `timestamp_ms` under the task preview cache for Asset protocol display.
+#[tauri::command]
+#[specta::specta]
+pub async fn extract_preview_frame(
+    state: State<'_, AppState>,
+    task_id: String,
+    timestamp_ms: u64,
+) -> Result<String, CoreErrorPayload> {
+    let task = load_task_or_err(&state.db, &task_id).map_err(to_payload)?;
+    let settings = state.db.load_settings().map_err(to_payload)?;
+    let ffmpeg_bin = resolve_ffmpeg_bin(&settings).map_err(to_payload)?;
+
+    let preview_dir = state.cache.task_dir(&task_id).join("previews");
+    tokio::fs::create_dir_all(&preview_dir)
+        .await
+        .map_err(|e| to_payload(e.into()))?;
+    let out_jpg = preview_dir.join(format!("frame_{timestamp_ms}.jpg"));
+
+    extract_frame(
+        &ffmpeg_bin,
+        Path::new(&task.source_media_path),
+        timestamp_ms,
+        &out_jpg,
+        1280,
+    )
+    .await
+    .map_err(to_payload)?;
+
+    Ok(out_jpg.to_string_lossy().into_owned())
+}
+
+/// Renders a single video frame with real `libass` subtitle burn-in for exact WYSIWYG verification.
+#[tauri::command]
+#[specta::specta]
+pub async fn render_precise_preview(
+    state: State<'_, AppState>,
+    task_id: String,
+    cue_id: Option<u32>,
+    timestamp_ms: u64,
+    style: SubtitleStyleTemplate,
+) -> Result<String, CoreErrorPayload> {
+    let task = load_task_or_err(&state.db, &task_id).map_err(to_payload)?;
+    let settings = state.db.load_settings().map_err(to_payload)?;
+    let ffmpeg_bin = resolve_ffmpeg_bin(&settings).map_err(to_payload)?;
+    let doc = load_task_subtitle_doc(&state.cache, &task)
+        .map_err(to_payload)?
+        .ok_or_else(|| {
+            to_payload(CoreError::Storage(format!(
+                "no subtitle document available for task '{task_id}'"
+            )))
+        })?;
+
+    let effective_ts = if timestamp_ms > 0 {
+        timestamp_ms
+    } else if let Some(cid) = cue_id {
+        doc.cues
+            .iter()
+            .find(|c| c.id == cid)
+            .map(|c| c.start_ms + (c.end_ms.saturating_sub(c.start_ms)) / 2)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let (res_x, res_y) = resolve_play_res(&task, &settings).await;
+    let ass_content = serialize_ass(&doc, &style, res_x, res_y);
+
+    let preview_dir = state.cache.task_dir(&task_id).join("previews");
+    tokio::fs::create_dir_all(&preview_dir)
+        .await
+        .map_err(|e| to_payload(e.into()))?;
+
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let ass_path = preview_dir.join(format!("precise_{nonce}.ass"));
+    let ass_path_write = ass_path.clone();
+    tokio::task::spawn_blocking(move || {
+        atomic_write_bytes(&ass_path_write, ass_content.as_bytes(), false)
+    })
+    .await
+    .map_err(|e| to_payload(CoreError::Storage(format!("write preview ASS failed: {e}"))))?
+    .map_err(to_payload)?;
+    let _ass_guard = TempFileCleanupGuard {
+        path: ass_path.clone(),
+    };
+
+    let fonts_dir = resolve_fonts_dir_for_style(&style).await;
+    let out_jpg = preview_dir.join(format!("precise_{effective_ts}_{}.jpg", &nonce[..8]));
+
+    render_ass_frame_preview(
+        &ffmpeg_bin,
+        Path::new(&task.source_media_path),
+        effective_ts,
+        &ass_path,
+        fonts_dir.as_deref(),
+        &out_jpg,
+        1280,
+    )
+    .await
+    .map_err(to_payload)?;
+
+    Ok(out_jpg.to_string_lossy().into_owned())
+}
+
+/// Synchronously exports `.srt` or `.ass` subtitles for a single task and returns the written path.
+#[tauri::command]
+#[specta::specta]
+pub async fn export_subtitles(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    format: ExportFormat,
+    output_path: Option<String>,
+    style: Option<SubtitleStyleTemplate>,
+) -> Result<String, CoreErrorPayload> {
+    let task = load_task_or_err(&state.db, &task_id).map_err(to_payload)?;
+    let settings = state.db.load_settings().map_err(to_payload)?;
+    let doc = load_task_subtitle_doc(&state.cache, &task)
+        .map_err(to_payload)?
+        .ok_or_else(|| {
+            to_payload(CoreError::Storage(format!(
+                "no subtitle document available to export for task '{task_id}'"
+            )))
+        })?;
+    let resolved_style =
+        resolve_style_template(&state.db, style, None, task.style_template_id.as_deref())
+            .map_err(to_payload)?;
+
+    let ext = match format {
+        ExportFormat::Srt => "srt",
+        ExportFormat::Ass => "ass",
+    };
+    let dest_path = resolve_export_output_path(
+        &task,
+        clean_opt_str(output_path),
+        settings.default_export_dir.as_deref(),
+        &state.app_data_dir,
+        ext,
+    );
+
+    let content = match format {
+        ExportFormat::Srt => serialize_srt(&doc, resolved_style.bilingual_order),
+        ExportFormat::Ass => {
+            let (res_x, res_y) = resolve_play_res(&task, &settings).await;
+            serialize_ass(&doc, &resolved_style, res_x, res_y)
+        }
+    };
+
+    let write_dest = dest_path.clone();
+    tokio::task::spawn_blocking(move || atomic_write_bytes(&write_dest, content.as_bytes(), false))
+        .await
+        .map_err(|e| to_payload(CoreError::Storage(format!("export write join failed: {e}"))))?
+        .map_err(to_payload)?;
+
+    if state
+        .db
+        .transition_task_status_if(&task.id, TaskStatus::AwaitingReview, TaskStatus::Completed)
+        .map_err(to_payload)?
+    {
+        let _ = TaskProgressEvent {
+            task_id: task.id,
+            status: TaskStatus::Completed,
+            awaiting_review: false,
+        }
+        .emit(&app);
+    }
+
+    Ok(dest_path.to_string_lossy().into_owned())
+}
+
+/// Queues background subtitle file exports and/or soft/hard subtitle video synthesis jobs.
+#[tauri::command]
+#[specta::specta]
+pub async fn queue_export_jobs(
+    state: State<'_, AppState>,
+    requests: Vec<QueueExportJobRequest>,
+) -> Result<Vec<String>, CoreErrorPayload> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let settings = state.db.load_settings().map_err(to_payload)?;
+    let mut jobs = Vec::with_capacity(requests.len());
+    let mut job_ids = Vec::with_capacity(requests.len());
+
+    for req in requests {
+        let task = load_task_or_err(&state.db, &req.task_id).map_err(to_payload)?;
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let explicit_out = clean_opt_str(req.output_path);
+
+        let (output_path, kind) = match req.target {
+            ExportTargetKind::SubtitleFile { format } => {
+                let ext = match format {
+                    ExportFormat::Srt => "srt",
+                    ExportFormat::Ass => "ass",
+                };
+                let out = resolve_export_output_path(
+                    &task,
+                    explicit_out,
+                    settings.default_export_dir.as_deref(),
+                    &state.app_data_dir,
+                    ext,
+                );
+                (out, ExportJobKind::SubtitleFile(format))
+            }
+            ExportTargetKind::VideoSynthesis {
+                mode,
+                style_template_id,
+                style_override,
+            } => {
+                let style = resolve_style_template(
+                    &state.db,
+                    style_override,
+                    style_template_id.as_deref(),
+                    task.style_template_id.as_deref(),
+                )
+                .map_err(to_payload)?;
+                let fonts_dir = resolve_fonts_dir_for_style(&style).await;
+                let suffix = match mode {
+                    SynthesisMode::SoftSubMkv => "softsub.mkv",
+                    SynthesisMode::SoftSubMp4 => "softsub.mp4",
+                    SynthesisMode::HardSubMp4 => "hardsub.mp4",
+                };
+                let out = resolve_export_output_path(
+                    &task,
+                    explicit_out,
+                    settings.default_export_dir.as_deref(),
+                    &state.app_data_dir,
+                    suffix,
+                );
+                (
+                    out,
+                    ExportJobKind::VideoSynthesis {
+                        mode,
+                        style,
+                        fonts_dir,
+                    },
+                )
+            }
+        };
+
+        job_ids.push(job_id.clone());
+        jobs.push(ExportJob {
+            job_id,
+            task_id: req.task_id,
+            output_path,
+            kind,
+        });
+    }
+
+    let _handles = state
+        .scheduler
+        .submit_export_jobs(jobs)
+        .map_err(to_payload)?;
+    Ok(job_ids)
+}
+
+fn resolve_export_output_path(
+    task: &TaskRecord,
+    explicit_output_path: Option<String>,
+    default_export_dir: Option<&str>,
+    app_data_dir: &Path,
+    suffix_ext: &str,
+) -> PathBuf {
+    if let Some(path) = explicit_output_path {
+        return PathBuf::from(path);
+    }
+
+    let source_path = Path::new(&task.source_media_path);
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("subtitles");
+
+    let target_dir = default_export_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            source_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| app_data_dir.join("exports"));
+
+    let candidate = target_dir.join(format!("{stem}.{suffix_ext}"));
+    if candidate == source_path {
+        target_dir.join(format!("{stem}.output.{suffix_ext}"))
+    } else {
+        candidate
+    }
+}

@@ -29,6 +29,7 @@ pub const DEFAULT_CLOUD_CONCURRENCY: u32 = 3;
 
 /// Output target specification for a queued export or video synthesis job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case", tag = "kind")]
 #[allow(clippy::large_enum_variant)]
 pub enum ExportJobKind {
@@ -42,6 +43,7 @@ pub enum ExportJobKind {
 
 /// Queued subtitle export or video synthesis request executed by [`JobScheduler`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ExportJob {
     pub job_id: String,
     pub task_id: String,

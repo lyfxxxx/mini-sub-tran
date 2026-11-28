@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// Word-level timing metadata returned by ASR engines that support word timestamps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct WordTimestamp {
     pub word: String,
     pub start_ms: u64,
@@ -10,6 +11,7 @@ pub struct WordTimestamp {
 
 /// A single bilingual subtitle cue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct SubtitleCue {
     pub id: u32,
     pub start_ms: u64,
@@ -21,6 +23,7 @@ pub struct SubtitleCue {
 
 /// Normalized subtitle document shared across ASR, LLM pipeline, proofread, and export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct SubtitleDocument {
     pub cues: Vec<SubtitleCue>,
     pub language: Option<String>,

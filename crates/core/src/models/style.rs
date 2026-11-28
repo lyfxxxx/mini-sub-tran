@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// Ordering and visibility of bilingual tracks in exported/rendered subtitles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum BilingualOrder {
     #[default]
@@ -13,6 +14,7 @@ pub enum BilingualOrder {
 
 /// Text subtitle file export format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
     Srt,
@@ -22,16 +24,20 @@ pub enum ExportFormat {
 
 /// Video synthesis output mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum SynthesisMode {
     #[default]
     SoftSubMkv,
+    #[serde(rename = "soft_sub_mp4")]
     SoftSubMp4,
+    #[serde(rename = "hard_sub_mp4")]
     HardSubMp4,
 }
 
 /// Visual styling for either the primary or secondary subtitle track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct TrackStyle {
     pub font_name: String,
     pub font_size: u32,
@@ -47,6 +53,7 @@ pub struct TrackStyle {
 
 /// Complete bilingual subtitle style template for ASS export, frame preview, and burn-in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct SubtitleStyleTemplate {
     pub id: String,
     pub name: String,

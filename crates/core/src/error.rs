@@ -7,6 +7,7 @@ pub type CoreResult<T> = Result<T, CoreError>;
 
 /// Structured wire representation of `CoreError` for frontend i18n rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct CoreErrorPayload {
     pub error_code: String,
     pub params: BTreeMap<String, String>,

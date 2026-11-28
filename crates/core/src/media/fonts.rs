@@ -6,6 +6,7 @@ const MAX_FONT_SCAN_DEPTH: usize = 4;
 
 /// Metadata describing a discovered system font file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct SystemFont {
     pub family: String,
     pub path: PathBuf,

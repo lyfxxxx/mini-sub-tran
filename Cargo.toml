@@ -1,3 +1,3 @@
 [workspace]
-members = ["crates/core", "crates/fake-whisper"]
+members = ["crates/core", "crates/fake-whisper", "src-tauri"]
 resolver = "2"

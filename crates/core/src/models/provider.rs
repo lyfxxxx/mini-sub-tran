@@ -7,6 +7,7 @@ pub const SUPPORTED_MAJOR_LANGUAGES: [&str; 8] =
 
 /// Billing currency for model and ASR unit prices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum Currency {
     #[default]
@@ -16,6 +17,7 @@ pub enum Currency {
 
 /// Optional unit prices per 1M tokens for an LLM model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ModelPricing {
     pub input_per_million: f64,
     pub cached_input_per_million: Option<f64>,
@@ -25,6 +27,7 @@ pub struct ModelPricing {
 
 /// Configuration for a single LLM model entry under a provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct LlmModelConfig {
     pub id: String,
     pub display_name: String,
@@ -36,6 +39,7 @@ pub struct LlmModelConfig {
 /// OpenAI Chat Completions compatible provider configuration.
 /// Note: API keys are stored separately via `SecretStore` referenced by `api_key_secret_ref`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct LlmProviderConfig {
     pub id: String,
     pub name: String,
@@ -48,6 +52,7 @@ pub struct LlmProviderConfig {
 
 /// OpenAI Audio Transcriptions compatible cloud ASR provider configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct AsrProviderConfig {
     pub id: String,
     pub name: String,
@@ -62,6 +67,7 @@ pub struct AsrProviderConfig {
 
 /// Backend selection for local `whisper-cli` execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum LocalAsrBackend {
     #[default]
@@ -71,6 +77,7 @@ pub enum LocalAsrBackend {
 
 /// Active ASR mode for new tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum AsrMode {
     #[default]
@@ -80,6 +87,7 @@ pub enum AsrMode {
 
 /// Local `whisper.cpp` binary and model configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct LocalAsrConfig {
     pub whisper_bin_path: Option<String>,
     pub cpu_whisper_bin_path: Option<String>,
@@ -104,6 +112,7 @@ impl Default for LocalAsrConfig {
 
 /// Application appearance mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     #[default]
@@ -114,6 +123,7 @@ pub enum ThemeMode {
 
 /// Persisted non-sensitive application preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct AppSettings {
     pub ui_language: String,
     pub default_target_language: String,

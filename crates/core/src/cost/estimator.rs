@@ -20,6 +20,7 @@ const CUE_JSON_OVERHEAD_TOKENS: u64 = 6;
 
 /// Pricing mode for the ASR transcription step.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum AsrPricingMode {
     #[default]
@@ -53,6 +54,7 @@ impl AsrPricingMode {
 
 /// Pricing entry for a single LLM model ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct LlmModelPricing {
     pub pricing: Option<ModelPricing>,
     pub is_local_free: bool,
@@ -60,6 +62,7 @@ pub struct LlmModelPricing {
 
 /// Pricing lookup context for ASR and per-node/default LLM models.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct PricingContext {
     pub default_model_id: Option<String>,
     pub default_pricing: Option<ModelPricing>,

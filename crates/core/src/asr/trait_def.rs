@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Timestamp precision supported by an ASR engine or endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum TimestampGranularity {
     Word,
@@ -17,6 +18,7 @@ pub enum TimestampGranularity {
 
 /// Normalized output returned by Cloud or Local ASR engines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct AsrOutput {
     pub document: SubtitleDocument,
     pub detected_language: Option<String>,
