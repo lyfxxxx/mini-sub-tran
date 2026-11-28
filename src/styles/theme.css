@@ -1,0 +1,90 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg-app: #f5f5f7;
+  --bg-sidebar: rgba(246, 246, 248, 0.88);
+  --bg-surface: #ffffff;
+  --bg-surface-muted: #f2f2f7;
+  --bg-elevated: rgba(255, 255, 255, 0.94);
+  --border-hairline: rgba(17, 24, 39, 0.09);
+  --border-strong: rgba(17, 24, 39, 0.16);
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 6px 20px rgba(15, 23, 42, 0.04);
+
+  --accent: #007AFF;
+  --accent-soft: rgba(0, 122, 255, 0.14);
+  --accent-fg: #ffffff;
+
+  --radius-control: 10px;
+  --radius-card: 12px;
+  --radius-panel: 14px;
+}
+
+:root[data-theme='dark'],
+.dark {
+  color-scheme: dark;
+  --bg-app: #141518;
+  --bg-sidebar: rgba(28, 29, 34, 0.9);
+  --bg-surface: #1d1f24;
+  --bg-surface-muted: #262930;
+  --bg-elevated: rgba(34, 36, 42, 0.94);
+  --border-hairline: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --text-primary: #f3f4f6;
+  --text-secondary: #d1d5db;
+  --text-muted: #9ca3af;
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35), 0 10px 24px rgba(0, 0, 0, 0.25);
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI',
+    'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans', sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.clarity-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+}
+
+.clarity-panel {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-card);
+  backdrop-filter: blur(18px);
+}
+
+.btn-accent {
+  background-color: var(--accent);
+  color: var(--accent-fg);
+  border-radius: var(--radius-control);
+  transition: filter 150ms ease, opacity 150ms ease, transform 120ms ease;
+}
+
+.btn-accent:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.btn-accent:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
