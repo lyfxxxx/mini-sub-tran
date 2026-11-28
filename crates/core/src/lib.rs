@@ -1,9 +1,11 @@
 pub mod error;
+pub mod media;
 pub mod models;
 pub mod storage;
 pub mod subtitle;
 
 pub use error::{sanitize_secret_text, CoreError, CoreErrorPayload, CoreResult};
+pub use media::*;
 pub use models::*;
 pub use storage::*;
 pub use subtitle::*;
