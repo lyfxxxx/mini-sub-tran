@@ -1,0 +1,952 @@
+use super::align::parse_and_validate_alignment;
+use super::prompt::{build_dual_layer_messages, build_reflection_refine_messages, ChatMessage};
+use crate::error::{sanitize_secret_text, CoreError, CoreResult};
+use crate::models::{
+    ExecutionStrategy, LlmNodeConfig, SubtitleCue, SubtitleDocument, TokenUsage, TransformIoMode,
+};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use reqwest::header::RETRY_AFTER;
+use reqwest::{Client, Proxy, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+type BatchExecResult = (HashMap<u32, String>, TokenUsage, u32, u32);
+type BatchExecFuture<'a> = Pin<Box<dyn Future<Output = CoreResult<BatchExecResult>> + Send + 'a>>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(180);
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
+const MAX_TRANSIENT_RETRIES: u32 = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 10;
+const SINGLE_CUE_MAX_RETRIES: u32 = 2;
+const PREV_CONTEXT_TAIL_CUES: usize = 3;
+
+/// Execution telemetry produced by an LLM pipeline node run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeExecutionTelemetry {
+    pub model_used: String,
+    pub usage: TokenUsage,
+    pub batches: u32,
+    pub retries: u32,
+    pub duration_ms: u64,
+}
+
+/// OpenAI Chat Completions compatible LLM client with prompt-cache usage parsing,
+/// thinking-mode control, transient retry backoff, and alignment split recovery.
+#[derive(Debug, Clone)]
+pub struct LlmClient {
+    base_url: String,
+    api_key: String,
+    model_id: String,
+    supports_thinking_param: bool,
+    proxy_url: Option<String>,
+    retry_base_delay: Duration,
+    http: Client,
+}
+
+impl LlmClient {
+    /// Creates a configured OpenAI Chat Completions compatible LLM client.
+    pub fn new(
+        base_url: String,
+        api_key: String,
+        model_id: String,
+        supports_thinking_param: bool,
+        proxy_url: Option<String>,
+    ) -> CoreResult<Self> {
+        let clean_base = base_url.trim().to_string();
+        if clean_base.is_empty() {
+            return Err(CoreError::InvalidWorkflow(
+                "LLM base_url cannot be empty".to_string(),
+            ));
+        }
+        let clean_model = model_id.trim().to_string();
+        if clean_model.is_empty() {
+            return Err(CoreError::InvalidWorkflow(
+                "LLM model_id cannot be empty".to_string(),
+            ));
+        }
+        let clean_proxy = proxy_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let http = build_llm_http_client(&clean_base, clean_proxy.as_deref(), &api_key)?;
+
+        Ok(Self {
+            base_url: clean_base,
+            api_key,
+            model_id: clean_model,
+            supports_thinking_param,
+            proxy_url: clean_proxy,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            http,
+        })
+    }
+
+    /// Overrides the base exponential backoff delay used for HTTP 429/5xx retries.
+    pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
+    }
+
+    /// Returns the configured model identifier.
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn endpoint_url(&self) -> String {
+        let trimmed = self.base_url.trim().trim_end_matches('/');
+        if trimmed.to_ascii_lowercase().ends_with("/chat/completions") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/chat/completions")
+        }
+    }
+
+    fn sanitize_error(&self, raw: &str) -> String {
+        redact_llm_secrets(raw, self.proxy_url.as_deref(), &self.api_key)
+    }
+
+    /// Sends a minimal non-thinking JSON ping to verify API reachability and credentials.
+    pub async fn test_connectivity(&self, cancel: CancellationToken) -> CoreResult<()> {
+        let messages = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "Reply ONLY with valid JSON: {\"ok\":true}".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "ping".to_string(),
+            },
+        ];
+        let (_content, _usage) = self.chat_json(messages, 0.0, false, cancel).await?;
+        Ok(())
+    }
+
+    /// Sends one OpenAI Chat Completions request expecting JSON text output and returns
+    /// `(assistant_content, parsed_token_usage)` with transient 429/5xx backoff and cancellation.
+    pub async fn chat_json(
+        &self,
+        messages: Vec<ChatMessage>,
+        temperature: f32,
+        thinking_enabled: bool,
+        cancel: CancellationToken,
+    ) -> CoreResult<(String, TokenUsage)> {
+        let (content, usage, _retries) = self
+            .chat_json_tracked(messages, temperature, thinking_enabled, cancel)
+            .await?;
+        Ok((content, usage))
+    }
+
+    pub(crate) async fn chat_json_tracked(
+        &self,
+        messages: Vec<ChatMessage>,
+        temperature: f32,
+        thinking_enabled: bool,
+        cancel: CancellationToken,
+    ) -> CoreResult<(String, TokenUsage, u32)> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let url = self.endpoint_url();
+        let mut include_response_format = true;
+        let mut transient_attempts = 0u32;
+        let mut total_retries = 0u32;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+
+            let body_json = build_chat_request_body(
+                &self.model_id,
+                &messages,
+                temperature,
+                self.supports_thinking_param,
+                thinking_enabled,
+                include_response_format,
+            );
+
+            let mut request = self.http.post(&url).json(&body_json);
+            if !self.api_key.trim().is_empty() {
+                request = request.bearer_auth(self.api_key.trim());
+            }
+
+            let response = match tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = request.send() => res,
+            } {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if err.is_timeout() && transient_attempts < MAX_TRANSIENT_RETRIES {
+                        transient_attempts += 1;
+                        total_retries += 1;
+                        let delay = self.compute_backoff_delay(transient_attempts - 1, None);
+                        sleep_cancellable(delay, &cancel).await?;
+                        continue;
+                    }
+                    return Err(CoreError::Other(self.sanitize_error(&format!(
+                        "LLM request failed: {}",
+                        format_error_chain(&err)
+                    ))));
+                }
+            };
+
+            let status = response.status();
+            let retry_after_secs = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+
+            let resp_body = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = response.text() => res.map_err(|err| {
+                    CoreError::Other(self.sanitize_error(&format!(
+                        "failed to read LLM response body: {}",
+                        format_error_chain(&err)
+                    )))
+                })?,
+            };
+
+            if status.is_success() {
+                let (content, usage) =
+                    parse_chat_completion_response(&resp_body).map_err(|msg| {
+                        CoreError::Other(
+                            self.sanitize_error(&format!("invalid LLM response payload: {msg}")),
+                        )
+                    })?;
+                return Ok((content, usage, total_retries));
+            }
+
+            if include_response_format
+                && (status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY)
+                && resp_body.to_ascii_lowercase().contains("response_format")
+            {
+                include_response_format = false;
+                total_retries += 1;
+                continue;
+            }
+
+            if is_transient_http_status(status) && transient_attempts < MAX_TRANSIENT_RETRIES {
+                transient_attempts += 1;
+                total_retries += 1;
+                let delay = self.compute_backoff_delay(transient_attempts - 1, retry_after_secs);
+                sleep_cancellable(delay, &cancel).await?;
+                continue;
+            }
+
+            let snippet = resp_body.trim();
+            let detail = if snippet.is_empty() {
+                format!("LLM request failed with HTTP status {status}")
+            } else {
+                format!("LLM request failed with HTTP status {status}: {snippet}")
+            };
+            return Err(CoreError::Other(self.sanitize_error(&detail)));
+        }
+    }
+
+    fn compute_backoff_delay(&self, attempt_idx: u32, retry_after_secs: Option<u64>) -> Duration {
+        if let Some(secs) = retry_after_secs {
+            return Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
+        }
+        let mult = 2f64.powi(attempt_idx.min(6) as i32);
+        self.retry_base_delay.mul_f64(mult)
+    }
+
+    /// Executes an `LlmTransform` node (`SinglePass` or `TwoPassReflection`) over `doc`,
+    /// honoring `batch_size`, `concurrency`, `io_mode`, and strict 1-to-1 cue/timestamp preservation.
+    pub async fn execute_transform_node(
+        &self,
+        doc: &SubtitleDocument,
+        node: &LlmNodeConfig,
+        global_context: Option<&str>,
+        target_lang: &str,
+        cancel: CancellationToken,
+        on_progress: impl Fn(f32) + Send + Sync,
+    ) -> CoreResult<(SubtitleDocument, NodeExecutionTelemetry)> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let started = Instant::now();
+        if doc.cues.is_empty() {
+            on_progress(1.0);
+            return Ok((
+                doc.clone(),
+                NodeExecutionTelemetry {
+                    model_used: self.model_id.clone(),
+                    usage: TokenUsage::default(),
+                    batches: 0,
+                    retries: 0,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                },
+            ));
+        }
+
+        let batch_size = node.batch_size.max(1) as usize;
+        let concurrency = node.concurrency.max(1) as usize;
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+
+        let pass_weight = match node.strategy {
+            ExecutionStrategy::SinglePass => 1.0_f32,
+            ExecutionStrategy::TwoPassReflection => 0.5_f32,
+        };
+
+        let mut total_usage = TokenUsage::default();
+        let mut total_batches = 0u32;
+        let mut total_retries = 0u32;
+
+        // Pass 1 (SinglePass output or Reflection Draft)
+        let (draft_map, pass1_usage, pass1_batches, pass1_retries) = self
+            .run_transform_pass(
+                &doc.cues,
+                node,
+                global_context,
+                target_lang,
+                batch_size,
+                &semaphore,
+                None,
+                &cancel,
+                |p| on_progress((p * pass_weight).min(0.99)),
+            )
+            .await?;
+
+        accumulate_usage(&mut total_usage, &pass1_usage);
+        total_batches += pass1_batches;
+        total_retries += pass1_retries;
+
+        let final_map = match node.strategy {
+            ExecutionStrategy::SinglePass => draft_map,
+            ExecutionStrategy::TwoPassReflection => {
+                // Build intermediate cues carrying Pass 1 drafts in target/context hints for Pass 2 continuity.
+                let (refined_map, pass2_usage, pass2_batches, pass2_retries) = self
+                    .run_transform_pass(
+                        &doc.cues,
+                        node,
+                        global_context,
+                        target_lang,
+                        batch_size,
+                        &semaphore,
+                        Some(&draft_map),
+                        &cancel,
+                        |p| on_progress((0.5 + p * 0.5).min(0.99)),
+                    )
+                    .await?;
+
+                accumulate_usage(&mut total_usage, &pass2_usage);
+                total_batches += pass2_batches;
+                total_retries += pass2_retries;
+                refined_map
+            }
+        };
+
+        let mut updated_doc = doc.clone();
+        for cue in &mut updated_doc.cues {
+            let new_text = final_map.get(&cue.id).cloned().ok_or_else(|| {
+                CoreError::LlmAlignmentFailed(format!(
+                    "missing aligned text for cue id {} after transform",
+                    cue.id
+                ))
+            })?;
+            match node.io_mode {
+                TransformIoMode::SourceToSource => {
+                    cue.source_text = new_text;
+                }
+                TransformIoMode::SourceToTarget | TransformIoMode::BilingualToTarget => {
+                    cue.target_text = Some(new_text);
+                }
+            }
+        }
+
+        on_progress(1.0);
+
+        Ok((
+            updated_doc,
+            NodeExecutionTelemetry {
+                model_used: self.model_id.clone(),
+                usage: total_usage,
+                batches: total_batches,
+                retries: total_retries,
+                duration_ms: started.elapsed().as_millis() as u64,
+            },
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_transform_pass(
+        &self,
+        cues: &[SubtitleCue],
+        node: &LlmNodeConfig,
+        global_context: Option<&str>,
+        target_lang: &str,
+        batch_size: usize,
+        semaphore: &Arc<Semaphore>,
+        draft_texts: Option<&HashMap<u32, String>>,
+        cancel: &CancellationToken,
+        on_pass_progress: impl Fn(f32) + Send + Sync,
+    ) -> CoreResult<(HashMap<u32, String>, TokenUsage, u32, u32)> {
+        let windows: Vec<(usize, usize)> = (0..cues.len())
+            .step_by(batch_size)
+            .map(|start| (start, (start + batch_size).min(cues.len())))
+            .collect();
+        let logical_count = windows.len().max(1);
+        let completed = AtomicUsize::new(0);
+
+        let mut futures = FuturesUnordered::new();
+        for (start, end) in windows {
+            let batch_cues = &cues[start..end];
+            let prev_start = start.saturating_sub(PREV_CONTEXT_TAIL_CUES);
+            let prev_context = cues[prev_start..start].to_vec();
+            let sem = Arc::clone(semaphore);
+            let cancel_ref = cancel;
+            let on_prog_ref = &on_pass_progress;
+            let completed_ref = &completed;
+
+            futures.push(async move {
+                let res = self
+                    .execute_batch_recursive(
+                        batch_cues,
+                        &prev_context,
+                        node,
+                        global_context,
+                        target_lang,
+                        draft_texts,
+                        &sem,
+                        cancel_ref,
+                    )
+                    .await;
+                if res.is_ok() {
+                    let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                    on_prog_ref((done as f32) / (logical_count as f32));
+                }
+                res
+            });
+        }
+
+        let mut combined_map = HashMap::with_capacity(cues.len());
+        let mut total_usage = TokenUsage::default();
+        let mut total_batches = 0u32;
+        let mut total_retries = 0u32;
+
+        while let Some(res) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            item = futures.next() => item,
+        } {
+            let (batch_map, usage, batches, retries) = res?;
+            combined_map.extend(batch_map);
+            accumulate_usage(&mut total_usage, &usage);
+            total_batches += batches;
+            total_retries += retries;
+        }
+
+        Ok((combined_map, total_usage, total_batches, total_retries))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_batch_recursive<'a>(
+        &'a self,
+        batch_cues: &'a [SubtitleCue],
+        prev_context: &'a [SubtitleCue],
+        node: &'a LlmNodeConfig,
+        global_context: Option<&'a str>,
+        target_lang: &'a str,
+        draft_texts: Option<&'a HashMap<u32, String>>,
+        semaphore: &'a Arc<Semaphore>,
+        cancel: &'a CancellationToken,
+    ) -> BatchExecFuture<'a> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+
+            let expected_ids: Vec<u32> = batch_cues.iter().map(|c| c.id).collect();
+            let messages = match draft_texts {
+                Some(drafts) => build_reflection_refine_messages(
+                    node,
+                    global_context,
+                    target_lang,
+                    batch_cues,
+                    prev_context,
+                    drafts,
+                ),
+                None => build_dual_layer_messages(
+                    node,
+                    global_context,
+                    target_lang,
+                    batch_cues,
+                    prev_context,
+                ),
+            };
+
+            let max_attempts = if batch_cues.len() == 1 {
+                1 + SINGLE_CUE_MAX_RETRIES
+            } else {
+                1
+            };
+
+            let mut acc_usage = TokenUsage::default();
+            let mut acc_retries = 0u32;
+            let mut last_align_err: Option<CoreError> = None;
+
+            for attempt in 0..max_attempts {
+                if attempt > 0 {
+                    acc_retries += 1;
+                }
+
+                let (raw_content, call_usage, http_retries) = {
+                    let _permit = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                        permit = semaphore.acquire() => permit.map_err(|_| CoreError::Other("LLM semaphore closed".to_string()))?,
+                    };
+                    self.chat_json_tracked(
+                        messages.clone(),
+                        node.temperature,
+                        node.thinking_enabled,
+                        cancel.clone(),
+                    )
+                    .await?
+                };
+                accumulate_usage(&mut acc_usage, &call_usage);
+                acc_retries += http_retries;
+
+                match parse_and_validate_alignment(&raw_content, &expected_ids) {
+                    Ok(map) => return Ok((map, acc_usage, 1, acc_retries)),
+                    Err(err @ CoreError::LlmAlignmentFailed(_)) => {
+                        last_align_err = Some(err);
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+
+            if batch_cues.len() > 1 {
+                acc_retries += 1;
+                let mid = batch_cues.len() / 2;
+                let (left_cues, right_cues) = batch_cues.split_at(mid);
+
+                let (left_map, left_usage, left_batches, left_retries) = self
+                    .execute_batch_recursive(
+                        left_cues,
+                        prev_context,
+                        node,
+                        global_context,
+                        target_lang,
+                        draft_texts,
+                        semaphore,
+                        cancel,
+                    )
+                    .await?;
+
+                let mut right_prev: Vec<SubtitleCue> = prev_context.to_vec();
+                right_prev.extend(left_cues.iter().cloned());
+                if right_prev.len() > PREV_CONTEXT_TAIL_CUES {
+                    let drain_len = right_prev.len() - PREV_CONTEXT_TAIL_CUES;
+                    right_prev.drain(..drain_len);
+                }
+
+                let (right_map, right_usage, right_batches, right_retries) = self
+                    .execute_batch_recursive(
+                        right_cues,
+                        &right_prev,
+                        node,
+                        global_context,
+                        target_lang,
+                        draft_texts,
+                        semaphore,
+                        cancel,
+                    )
+                    .await?;
+
+                let mut merged = left_map;
+                merged.extend(right_map);
+                accumulate_usage(&mut acc_usage, &left_usage);
+                accumulate_usage(&mut acc_usage, &right_usage);
+                return Ok((
+                    merged,
+                    acc_usage,
+                    left_batches + right_batches,
+                    acc_retries + left_retries + right_retries,
+                ));
+            }
+
+            Err(last_align_err.unwrap_or_else(|| {
+                CoreError::LlmAlignmentFailed("single-cue alignment failed".to_string())
+            }))
+        })
+    }
+}
+
+pub(crate) fn build_chat_request_body(
+    model_id: &str,
+    messages: &[ChatMessage],
+    temperature: f32,
+    supports_thinking_param: bool,
+    thinking_enabled: bool,
+    include_response_format: bool,
+) -> Value {
+    let clamped_temp = if temperature.is_finite() {
+        temperature.clamp(0.0, 2.0)
+    } else {
+        0.3
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("model".to_string(), json!(model_id));
+    body.insert("messages".to_string(), json!(messages));
+    body.insert("temperature".to_string(), json!(clamped_temp));
+    if include_response_format {
+        body.insert(
+            "response_format".to_string(),
+            json!({ "type": "json_object" }),
+        );
+    }
+    if supports_thinking_param {
+        let mode = if thinking_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        body.insert("thinking".to_string(), json!({ "type": mode }));
+    }
+    Value::Object(body)
+}
+
+pub(crate) fn parse_chat_completion_response(body: &str) -> Result<(String, TokenUsage), String> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| format!("response JSON parse failed: {e}"))?;
+
+    let message = root
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .ok_or_else(|| "missing choices[0].message".to_string())?;
+
+    let content = extract_message_content(message)
+        .ok_or_else(|| "missing or empty choices[0].message.content".to_string())?;
+
+    let usage = parse_token_usage(root.get("usage"));
+    Ok((content, usage))
+}
+
+fn extract_message_content(message: &Value) -> Option<String> {
+    if let Some(s) = message.get("content").and_then(Value::as_str) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(parts) = message.get("content").and_then(Value::as_array) {
+        let joined: String = parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("");
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn parse_token_usage(usage_val: Option<&Value>) -> TokenUsage {
+    let Some(u) = usage_val.and_then(Value::as_object) else {
+        return TokenUsage::default();
+    };
+    let prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let completion_tokens = u
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let cached_tokens = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| u.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        .or_else(|| u.get("cached_tokens").and_then(Value::as_u64));
+
+    let reasoning_tokens = u
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| u.get("reasoning_tokens").and_then(Value::as_u64));
+
+    TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        reasoning_tokens,
+    }
+}
+
+pub(crate) fn accumulate_usage(acc: &mut TokenUsage, next: &TokenUsage) {
+    acc.prompt_tokens = acc.prompt_tokens.saturating_add(next.prompt_tokens);
+    acc.completion_tokens = acc.completion_tokens.saturating_add(next.completion_tokens);
+    acc.cached_tokens = match (acc.cached_tokens, next.cached_tokens) {
+        (None, None) => None,
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+    };
+    acc.reasoning_tokens = match (acc.reasoning_tokens, next.reasoning_tokens) {
+        (None, None) => None,
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+    };
+}
+
+async fn sleep_cancellable(delay: Duration, cancel: &CancellationToken) -> CoreResult<()> {
+    if delay.is_zero() {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(CoreError::Cancelled),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+fn is_transient_http_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status.is_server_error()
+}
+
+fn build_llm_http_client(
+    base_url: &str,
+    clean_proxy: Option<&str>,
+    api_key: &str,
+) -> CoreResult<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT);
+
+    if let Some(proxy_url) = clean_proxy {
+        let parsed = Proxy::all(proxy_url).map_err(|err| {
+            CoreError::Other(redact_llm_secrets(
+                &format!("invalid proxy URL: {}", format_error_chain(&err)),
+                clean_proxy,
+                api_key,
+            ))
+        })?;
+        builder = builder.proxy(parsed);
+    } else if is_loopback_http_url(base_url) {
+        builder = builder.no_proxy();
+    }
+
+    builder.build().map_err(|err| {
+        CoreError::Other(redact_llm_secrets(
+            &format!(
+                "failed to build LLM HTTP client: {}",
+                format_error_chain(&err)
+            ),
+            clean_proxy,
+            api_key,
+        ))
+    })
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn format_error_chain(err: &dyn StdError) -> String {
+    let mut out = err.to_string();
+    let mut current = err.source();
+    while let Some(source) = current {
+        let msg = source.to_string();
+        if !out.contains(&msg) {
+            out.push_str(": ");
+            out.push_str(&msg);
+        }
+        current = source.source();
+    }
+    out
+}
+
+pub(crate) fn redact_llm_secrets(raw: &str, proxy: Option<&str>, api_key: &str) -> String {
+    let mut sanitized = sanitize_secret_text(raw);
+    let trimmed_key = api_key.trim();
+    if !trimmed_key.is_empty() {
+        sanitized = sanitized.replace(trimmed_key, "[REDACTED]");
+    }
+    if let Some(proxy_url) = proxy {
+        if let Some((user, pass)) = extract_proxy_userinfo(proxy_url) {
+            if !pass.is_empty() {
+                sanitized = sanitized.replace(pass, "[REDACTED]");
+            }
+            if !user.is_empty() && !matches!(user, "http" | "https" | "socks" | "socks5") {
+                sanitized = sanitized.replace(user, "[REDACTED]");
+            }
+        }
+    }
+    sanitized
+}
+
+fn extract_proxy_userinfo(proxy_url: &str) -> Option<(&str, &str)> {
+    let after_scheme = proxy_url.split_once("://")?.1;
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let userinfo = authority.rsplit_once('@')?.0;
+    match userinfo.split_once(':') {
+        Some((user, pass)) => Some((user, pass)),
+        None => Some((userinfo, "")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_chat_completion_extracts_openai_deepseek_and_omitted_cache_usage() {
+        let openai_body = r#"{
+            "choices": [{"message": {"role": "assistant", "content": "{\"items\":[]}"}}],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 100,
+                "prompt_tokens_details": { "cached_tokens": 320 },
+                "completion_tokens_details": { "reasoning_tokens": 45 }
+            }
+        }"#;
+        let (content, usage) = parse_chat_completion_response(openai_body).unwrap();
+        assert_eq!(content, r#"{"items":[]}"#);
+        assert_eq!(
+            usage,
+            TokenUsage {
+                prompt_tokens: 500,
+                completion_tokens: 100,
+                cached_tokens: Some(320),
+                reasoning_tokens: Some(45),
+            }
+        );
+
+        let deepseek_body = r#"{
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 400,
+                "completion_tokens": 80,
+                "prompt_cache_hit_tokens": 250,
+                "prompt_cache_miss_tokens": 150,
+                "completion_tokens_details": { "reasoning_tokens": 60 }
+            }
+        }"#;
+        let (_, ds_usage) = parse_chat_completion_response(deepseek_body).unwrap();
+        assert_eq!(ds_usage.cached_tokens, Some(250));
+        assert_eq!(ds_usage.reasoning_tokens, Some(60));
+
+        let no_cache_body = r#"{
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 30
+            }
+        }"#;
+        let (_, no_cache_usage) = parse_chat_completion_response(no_cache_body).unwrap();
+        assert_eq!(no_cache_usage.cached_tokens, None);
+        assert_eq!(no_cache_usage.reasoning_tokens, None);
+    }
+
+    #[test]
+    fn build_request_body_respects_supports_thinking_param_flag() {
+        let msgs = vec![ChatMessage {
+            role: "system".to_string(),
+            content: "hi".to_string(),
+        }];
+        let disabled = build_chat_request_body("deepseek-r1", &msgs, 0.2, true, false, true);
+        assert_eq!(disabled["thinking"]["type"], "disabled");
+
+        let enabled = build_chat_request_body("deepseek-r1", &msgs, 0.2, true, true, true);
+        assert_eq!(enabled["thinking"]["type"], "enabled");
+
+        let omitted = build_chat_request_body("gpt-4o-mini", &msgs, 0.2, false, false, true);
+        assert!(omitted.get("thinking").is_none());
+        assert!(omitted.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn accumulate_usage_preserves_none_when_no_cache_reported() {
+        let mut total = TokenUsage::default();
+        assert_eq!(total.cached_tokens, None);
+        accumulate_usage(
+            &mut total,
+            &TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                cached_tokens: None,
+                reasoning_tokens: None,
+            },
+        );
+        assert_eq!(total.prompt_tokens, 100);
+        assert_eq!(total.completion_tokens, 20);
+        assert_eq!(total.cached_tokens, None);
+        assert_eq!(total.reasoning_tokens, None);
+
+        accumulate_usage(
+            &mut total,
+            &TokenUsage {
+                prompt_tokens: 50,
+                completion_tokens: 10,
+                cached_tokens: Some(40),
+                reasoning_tokens: Some(5),
+            },
+        );
+        assert_eq!(total.cached_tokens, Some(40));
+        assert_eq!(total.reasoning_tokens, Some(5));
+    }
+
+    #[test]
+    fn llm_client_rejects_empty_base_url_or_model_and_redacts_secrets() {
+        assert!(matches!(
+            LlmClient::new("   ".into(), "key".into(), "gpt-4o".into(), false, None),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+        assert!(matches!(
+            LlmClient::new(
+                "https://api.openai.com/v1".into(),
+                "key".into(),
+                " ".into(),
+                false,
+                None
+            ),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+
+        let redacted = redact_llm_secrets(
+            "failed via http://alice:pw123@127.0.0.1:1080 with Authorization: Bearer custom-secret-key",
+            Some("http://alice:pw123@127.0.0.1:1080"),
+            "custom-secret-key",
+        );
+        assert!(!redacted.contains("custom-secret-key"));
+        assert!(!redacted.contains("pw123"));
+        assert!(!redacted.contains("alice"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
+}

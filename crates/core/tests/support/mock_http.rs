@@ -6,6 +6,7 @@ use axum::routing::MethodRouter;
 use axum::Router;
 use futures_util::stream;
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -126,6 +127,50 @@ pub struct RecordedAsrRequest {
     pub file_bytes: Vec<u8>,
 }
 
+/// Programmable usage payload for mock OpenAI Chat Completions responses.
+#[derive(Debug, Clone, Default)]
+pub struct MockLlmUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub openai_cached_tokens: Option<u64>,
+    pub deepseek_cache_hit_tokens: Option<u64>,
+    pub deepseek_cache_miss_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+}
+
+/// Programmable OpenAI Chat Completions mock response modes for `/chat/completions` endpoints.
+#[derive(Debug, Clone)]
+pub enum MockLlmResponse {
+    JsonContent {
+        content: String,
+        usage: Option<MockLlmUsage>,
+    },
+    RawJsonBody {
+        status: StatusCode,
+        body: String,
+    },
+    StatusError {
+        status: StatusCode,
+        body: String,
+        retry_after_secs: Option<u64>,
+    },
+    Delayed {
+        delay: Duration,
+        inner: Box<MockLlmResponse>,
+    },
+}
+
+/// Captured OpenAI Chat Completions request for assertions in tests.
+#[derive(Debug, Clone)]
+pub struct RecordedLlmRequest {
+    pub path: String,
+    pub authorization: Option<String>,
+    pub raw_body: String,
+    pub body_json: Value,
+}
+
+pub type MockLlmHandler = Arc<dyn Fn(&RecordedLlmRequest) -> MockLlmResponse + Send + Sync>;
+
 #[derive(Debug, Clone)]
 struct DownloadRouteEntry {
     options: DownloadRouteOptions,
@@ -150,6 +195,21 @@ struct MockAsrRegistry {
     requests: Vec<RecordedAsrRequest>,
 }
 
+#[derive(Clone)]
+enum LlmRouteMode {
+    Sequence {
+        queue: VecDeque<MockLlmResponse>,
+        fallback: MockLlmResponse,
+    },
+    Handler(MockLlmHandler),
+}
+
+#[derive(Default)]
+struct MockLlmRegistry {
+    routes: HashMap<String, LlmRouteMode>,
+    requests: Vec<RecordedLlmRequest>,
+}
+
 /// Alias matching plan terminology (`MockServer::start`).
 pub type MockServer = MockHttpServer;
 
@@ -158,6 +218,7 @@ pub struct MockHttpServerBuilder {
     router: Router,
     registry: Arc<Mutex<MockDownloadRegistry>>,
     asr_registry: Arc<Mutex<MockAsrRegistry>>,
+    llm_registry: Arc<Mutex<MockLlmRegistry>>,
 }
 
 impl Default for MockHttpServerBuilder {
@@ -172,6 +233,7 @@ impl MockHttpServerBuilder {
             router: Router::new(),
             registry: Arc::new(Mutex::new(MockDownloadRegistry::default())),
             asr_registry: Arc::new(Mutex::new(MockAsrRegistry::default())),
+            llm_registry: Arc::new(Mutex::new(MockLlmRegistry::default())),
         }
     }
 
@@ -205,16 +267,45 @@ impl MockHttpServerBuilder {
         self
     }
 
+    /// Registers a mock OpenAI Chat Completions endpoint before starting the server.
+    pub fn with_llm(self, path: impl Into<String>, response: MockLlmResponse) -> Self {
+        insert_llm_sequence_route(&self.llm_registry, path.into(), vec![response]);
+        self
+    }
+
+    /// Registers a mock OpenAI Chat Completions response sequence before starting the server.
+    pub fn with_llm_sequence(
+        self,
+        path: impl Into<String>,
+        responses: Vec<MockLlmResponse>,
+    ) -> Self {
+        insert_llm_sequence_route(&self.llm_registry, path.into(), responses);
+        self
+    }
+
+    /// Registers a dynamic handler for an OpenAI Chat Completions route before starting the server.
+    pub fn with_llm_handler(
+        self,
+        path: impl Into<String>,
+        handler: impl Fn(&RecordedLlmRequest) -> MockLlmResponse + Send + Sync + 'static,
+    ) -> Self {
+        insert_llm_handler_route(&self.llm_registry, path.into(), Arc::new(handler));
+        self
+    }
+
     /// Binds `127.0.0.1:0` and launches the local mock HTTP server in the background.
     pub async fn start(self) -> MockHttpServer {
         let registry = self.registry;
         let asr_registry = self.asr_registry;
+        let llm_registry = self.llm_registry;
         let dl_for_fallback = Arc::clone(&registry);
         let asr_for_fallback = Arc::clone(&asr_registry);
+        let llm_for_fallback = Arc::clone(&llm_registry);
         let app = self.router.fallback(move |request: Request| {
             let dl_reg = Arc::clone(&dl_for_fallback);
             let asr_reg = Arc::clone(&asr_for_fallback);
-            async move { handle_fallback(dl_reg, asr_reg, request).await }
+            let llm_reg = Arc::clone(&llm_for_fallback);
+            async move { handle_fallback(dl_reg, asr_reg, llm_reg, request).await }
         });
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -236,6 +327,7 @@ impl MockHttpServerBuilder {
             addr,
             registry,
             asr_registry,
+            llm_registry,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         }
@@ -247,6 +339,7 @@ pub struct MockHttpServer {
     addr: SocketAddr,
     registry: Arc<Mutex<MockDownloadRegistry>>,
     asr_registry: Arc<Mutex<MockAsrRegistry>>,
+    llm_registry: Arc<Mutex<MockLlmRegistry>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -357,6 +450,66 @@ impl MockHttpServer {
             .requests
             .clone()
     }
+
+    /// Registers or replaces an OpenAI Chat Completions endpoint returning `response` for every POST to `path`.
+    pub fn register_llm(&self, path: impl Into<String>, response: MockLlmResponse) {
+        insert_llm_sequence_route(&self.llm_registry, path.into(), vec![response]);
+    }
+
+    /// Registers or replaces an OpenAI Chat Completions endpoint returning `responses` in sequence (repeating the last).
+    pub fn register_llm_sequence(&self, path: impl Into<String>, responses: Vec<MockLlmResponse>) {
+        insert_llm_sequence_route(&self.llm_registry, path.into(), responses);
+    }
+
+    /// Registers or replaces an OpenAI Chat Completions endpoint handled dynamically by `handler`.
+    pub fn register_llm_handler(
+        &self,
+        path: impl Into<String>,
+        handler: impl Fn(&RecordedLlmRequest) -> MockLlmResponse + Send + Sync + 'static,
+    ) {
+        insert_llm_handler_route(&self.llm_registry, path.into(), Arc::new(handler));
+    }
+
+    /// Returns all recorded LLM JSON requests targeting `path`.
+    pub fn recorded_llm_requests(&self, path: &str) -> Vec<RecordedLlmRequest> {
+        let normalized = normalize_route_path(path);
+        self.llm_registry
+            .lock()
+            .expect("mock llm registry lock")
+            .requests
+            .iter()
+            .filter(|req| req.path == normalized)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns all recorded LLM JSON requests across all paths.
+    pub fn all_llm_requests(&self) -> Vec<RecordedLlmRequest> {
+        self.llm_registry
+            .lock()
+            .expect("mock llm registry lock")
+            .requests
+            .clone()
+    }
+
+    /// Clears recorded LLM requests targeting `path`.
+    pub fn clear_llm_requests(&self, path: &str) {
+        let normalized = normalize_route_path(path);
+        self.llm_registry
+            .lock()
+            .expect("mock llm registry lock")
+            .requests
+            .retain(|req| req.path != normalized);
+    }
+
+    /// Clears all recorded LLM requests across all paths.
+    pub fn clear_all_llm_requests(&self) {
+        self.llm_registry
+            .lock()
+            .expect("mock llm registry lock")
+            .requests
+            .clear();
+    }
 }
 
 impl Drop for MockHttpServer {
@@ -415,9 +568,43 @@ fn insert_asr_route(
         .insert(normalized, AsrRouteEntry { queue, fallback });
 }
 
+fn insert_llm_sequence_route(
+    registry: &Arc<Mutex<MockLlmRegistry>>,
+    path: String,
+    responses: Vec<MockLlmResponse>,
+) {
+    let normalized = normalize_route_path(&path);
+    let fallback = responses
+        .last()
+        .cloned()
+        .unwrap_or_else(|| MockLlmResponse::StatusError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: "empty mock LLM response sequence".to_string(),
+            retry_after_secs: None,
+        });
+    let queue = VecDeque::from(responses);
+    let mut guard = registry.lock().expect("mock llm registry lock");
+    guard
+        .routes
+        .insert(normalized, LlmRouteMode::Sequence { queue, fallback });
+}
+
+fn insert_llm_handler_route(
+    registry: &Arc<Mutex<MockLlmRegistry>>,
+    path: String,
+    handler: MockLlmHandler,
+) {
+    let normalized = normalize_route_path(&path);
+    let mut guard = registry.lock().expect("mock llm registry lock");
+    guard
+        .routes
+        .insert(normalized, LlmRouteMode::Handler(handler));
+}
+
 async fn handle_fallback(
     dl_registry: Arc<Mutex<MockDownloadRegistry>>,
     asr_registry: Arc<Mutex<MockAsrRegistry>>,
+    llm_registry: Arc<Mutex<MockLlmRegistry>>,
     request: Request,
 ) -> Response {
     if request.method() == Method::POST {
@@ -430,8 +617,151 @@ async fn handle_fallback(
         if has_asr_route {
             return handle_registered_asr(asr_registry, request).await;
         }
+        let has_llm_route = llm_registry
+            .lock()
+            .expect("mock llm registry lock")
+            .routes
+            .contains_key(&path);
+        if has_llm_route {
+            return handle_registered_llm(llm_registry, request).await;
+        }
     }
     handle_registered_download(dl_registry, request).await
+}
+
+async fn handle_registered_llm(
+    registry: Arc<Mutex<MockLlmRegistry>>,
+    request: Request,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let authorization =
+        header_str(request.headers(), &header::AUTHORIZATION).map(ToString::to_string);
+    let body_bytes = match to_bytes(request.into_body(), 16 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("failed to read LLM request body: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let raw_body = String::from_utf8_lossy(&body_bytes).into_owned();
+    let body_json: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+    let recorded = RecordedLlmRequest {
+        path: path.clone(),
+        authorization,
+        raw_body,
+        body_json,
+    };
+
+    enum Selected {
+        Ready(MockLlmResponse),
+        Dynamic(MockLlmHandler),
+        Missing,
+    }
+
+    let selected = {
+        let mut guard = registry.lock().expect("mock llm registry lock");
+        guard.requests.push(recorded.clone());
+        match guard.routes.get_mut(&path) {
+            Some(LlmRouteMode::Sequence { queue, fallback }) => {
+                Selected::Ready(queue.pop_front().unwrap_or_else(|| fallback.clone()))
+            }
+            Some(LlmRouteMode::Handler(handler)) => Selected::Dynamic(Arc::clone(handler)),
+            None => Selected::Missing,
+        }
+    };
+
+    let response = match selected {
+        Selected::Ready(resp) => resp,
+        Selected::Dynamic(handler) => handler(&recorded),
+        Selected::Missing => return (StatusCode::NOT_FOUND, "llm route not found").into_response(),
+    };
+
+    render_llm_response(response).await
+}
+
+fn render_llm_response(
+    response: MockLlmResponse,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
+    Box::pin(async move {
+        match response {
+            MockLlmResponse::Delayed { delay, inner } => {
+                tokio::time::sleep(delay).await;
+                render_llm_response(*inner).await
+            }
+            MockLlmResponse::JsonContent { content, usage } => {
+                let mut payload = json!({
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": content,
+                            },
+                            "finish_reason": "stop"
+                        }
+                    ]
+                });
+                if let Some(u) = usage {
+                    let mut usage_obj = serde_json::Map::new();
+                    usage_obj.insert("prompt_tokens".to_string(), json!(u.prompt_tokens));
+                    usage_obj.insert("completion_tokens".to_string(), json!(u.completion_tokens));
+                    usage_obj.insert(
+                        "total_tokens".to_string(),
+                        json!(u.prompt_tokens + u.completion_tokens),
+                    );
+                    if let Some(cached) = u.openai_cached_tokens {
+                        usage_obj.insert(
+                            "prompt_tokens_details".to_string(),
+                            json!({ "cached_tokens": cached }),
+                        );
+                    }
+                    if let Some(hit) = u.deepseek_cache_hit_tokens {
+                        usage_obj.insert("prompt_cache_hit_tokens".to_string(), json!(hit));
+                    }
+                    if let Some(miss) = u.deepseek_cache_miss_tokens {
+                        usage_obj.insert("prompt_cache_miss_tokens".to_string(), json!(miss));
+                    }
+                    if let Some(reasoning) = u.reasoning_tokens {
+                        usage_obj.insert(
+                            "completion_tokens_details".to_string(),
+                            json!({ "reasoning_tokens": reasoning }),
+                        );
+                    }
+                    payload["usage"] = Value::Object(usage_obj);
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .expect("build mock llm json response")
+            }
+            MockLlmResponse::RawJsonBody { status, body } => Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("build raw mock llm response"),
+            MockLlmResponse::StatusError {
+                status,
+                body,
+                retry_after_secs,
+            } => {
+                let mut builder = Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "application/json");
+                if let Some(secs) = retry_after_secs {
+                    builder = builder.header(header::RETRY_AFTER, secs.to_string());
+                }
+                builder
+                    .body(Body::from(body))
+                    .expect("build mock llm error response")
+            }
+        }
+    })
 }
 
 async fn handle_registered_asr(
