@@ -1,5 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// Unified result alias for all `mini-sub-core` operations.
 pub type CoreResult<T> = Result<T, CoreError>;
@@ -12,7 +13,7 @@ pub struct CoreErrorPayload {
 }
 
 /// Core domain error enum with stable i18n error codes and credential redaction.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CoreError {
     #[error("unsupported encrypted media: {}", sanitize_secret_text(.0))]
     UnsupportedEncryptedMedia(String),
@@ -122,6 +123,49 @@ impl CoreError {
     pub fn to_json_value(&self) -> serde_json::Value {
         serde_json::to_value(self.to_payload())
             .expect("CoreErrorPayload serialization should be infallible")
+    }
+}
+
+impl fmt::Debug for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedEncryptedMedia(msg) => f
+                .debug_tuple("UnsupportedEncryptedMedia")
+                .field(&sanitize_secret_text(msg))
+                .finish(),
+            Self::NoAudioTrack => f.write_str("NoAudioTrack"),
+            Self::CorruptedMedia(msg) => f
+                .debug_tuple("CorruptedMedia")
+                .field(&sanitize_secret_text(msg))
+                .finish(),
+            Self::FfmpegMissing => f.write_str("FfmpegMissing"),
+            Self::FfmpegFailed(msg) => f
+                .debug_tuple("FfmpegFailed")
+                .field(&sanitize_secret_text(msg))
+                .finish(),
+            Self::Cancelled => f.write_str("Cancelled"),
+            Self::Storage(msg) => f
+                .debug_tuple("Storage")
+                .field(&sanitize_secret_text(msg))
+                .finish(),
+            Self::InvalidWorkflow(msg) => f
+                .debug_tuple("InvalidWorkflow")
+                .field(&sanitize_secret_text(msg))
+                .finish(),
+            Self::UnsupportedAsrNoTimestamps => f.write_str("UnsupportedAsrNoTimestamps"),
+            Self::LlmAlignmentFailed(msg) => f
+                .debug_tuple("LlmAlignmentFailed")
+                .field(&sanitize_secret_text(msg))
+                .finish(),
+            Self::DownloadIntegrityFailed => f.write_str("DownloadIntegrityFailed"),
+            Self::ProofreadOverwriteRequiresConfirmation => {
+                f.write_str("ProofreadOverwriteRequiresConfirmation")
+            }
+            Self::Other(msg) => f
+                .debug_tuple("Other")
+                .field(&sanitize_secret_text(msg))
+                .finish(),
+        }
     }
 }
 
@@ -315,6 +359,15 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("sk-secret-token-123456"));
+    }
+
+    #[test]
+    fn core_error_debug_format_redacts_secrets() {
+        let err =
+            CoreError::FfmpegFailed("header Authorization: Bearer sk-debug-secret-987654".into());
+        let debug_str = format!("{err:?}");
+        assert!(!debug_str.contains("sk-debug-secret-987654"));
+        assert!(debug_str.contains("[REDACTED]"));
     }
 
     #[test]

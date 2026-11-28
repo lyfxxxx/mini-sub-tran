@@ -21,22 +21,44 @@ try {
             [string]$Name,
             [scriptblock]$Command
         )
-        & $Command
+        $errBefore = $Error.Count
+        $global:LASTEXITCODE = $null
+        $ok = $false
+        try {
+            & $Command
+            $ok = $?
+        }
+        catch {
+            Write-Host "[FAIL] $Name ($($_.Exception.Message))"
+            exit 1
+        }
         $exitCode = $LASTEXITCODE
-        if ($exitCode -ne 0) {
-            Write-Host "[FAIL] $Name (exit code $exitCode)"
-            exit $exitCode
+        if (-not $ok -or ($null -eq $exitCode) -or ($exitCode -ne 0) -or ($Error.Count -gt $errBefore)) {
+            $codeToExit = if (($null -eq $exitCode) -or ($exitCode -eq 0)) { 1 } else { $exitCode }
+            Write-Host "[FAIL] $Name (exit code $codeToExit)"
+            exit $codeToExit
         }
         Write-Host "[PASS] $Name"
     }
 
     function Assert-CoreZeroTauriDep {
-        $treeLines = & cargo tree -p mini-sub-core 2>&1
+        $errBefore = $Error.Count
+        $global:LASTEXITCODE = $null
+        $ok = $false
+        $treeLines = @()
+        try {
+            $treeLines = & cargo tree -p mini-sub-core
+            $ok = $?
+        }
+        catch {
+            Write-Host "[FAIL] G1-1 core-zero-tauri-dep ($($_.Exception.Message))"
+            exit 1
+        }
         $exitCode = $LASTEXITCODE
-        if ($exitCode -ne 0) {
-            $treeLines | ForEach-Object { Write-Host $_ }
-            Write-Host "[FAIL] G1-1 core-zero-tauri-dep (cargo tree exited with $exitCode)"
-            exit $exitCode
+        if (-not $ok -or ($null -eq $exitCode) -or ($exitCode -ne 0) -or ($Error.Count -gt $errBefore)) {
+            $codeToExit = if (($null -eq $exitCode) -or ($exitCode -eq 0)) { 1 } else { $exitCode }
+            Write-Host "[FAIL] G1-1 core-zero-tauri-dep (cargo tree exited with $codeToExit)"
+            exit $codeToExit
         }
 
         $crateLines = $treeLines | ForEach-Object { ($_ -as [string]) -replace '\s+\([^)]+\)$', '' }
