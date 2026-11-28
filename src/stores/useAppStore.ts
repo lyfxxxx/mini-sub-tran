@@ -28,7 +28,9 @@ export const useAppStore = defineStore('app', () => {
   const downloadJobs = ref<Record<string, DownloadProgressEvent>>({});
 
   let unsubscribers: UnsubscribeFn[] = [];
-  let listenersReady = false;
+  const listenersReady = ref(false);
+  let listenerEpoch = 0;
+  let historySeq = 0;
 
   function clearError(): void {
     lastError.value = null;
@@ -69,25 +71,34 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function refreshHistory(): Promise<void> {
+    const seq = ++historySeq;
     historyLoading.value = true;
     try {
-      history.value = await apiClient.listHistory();
+      const items = await apiClient.listHistory();
+      if (seq === historySeq) {
+        history.value = items;
+      }
     } catch (err) {
-      setError(err);
+      if (seq === historySeq) {
+        setError(err);
+      }
       throw err;
     } finally {
-      historyLoading.value = false;
+      if (seq === historySeq) {
+        historyLoading.value = false;
+      }
     }
   }
 
   async function initEventListeners(): Promise<void> {
-    if (listenersReady) {
+    if (listenersReady.value) {
       return;
     }
-    listenersReady = true;
+    const epoch = ++listenerEpoch;
+    listenersReady.value = true;
 
     const taskStore = useTaskStore();
-    unsubscribers = await Promise.all([
+    const results = await Promise.allSettled([
       apiClient.onTaskProgress((ev) => {
         const idx = history.value.findIndex((item) => item.id === ev.task_id);
         if (idx >= 0) {
@@ -120,14 +131,40 @@ export const useAppStore = defineStore('app', () => {
         };
       }),
     ]);
+
+    const resolvedHandles: UnsubscribeFn[] = [];
+    let firstError: unknown = null;
+    for (const res of results) {
+      if (res.status === 'fulfilled') {
+        resolvedHandles.push(res.value);
+      } else if (firstError === null) {
+        firstError = res.reason;
+      }
+    }
+
+    if (epoch !== listenerEpoch || firstError !== null) {
+      for (const unsub of resolvedHandles) {
+        unsub();
+      }
+      if (epoch === listenerEpoch) {
+        listenersReady.value = false;
+      }
+      if (firstError !== null) {
+        throw firstError;
+      }
+      return;
+    }
+
+    unsubscribers = resolvedHandles;
   }
 
   function disposeEventListeners(): void {
+    listenerEpoch++;
     for (const unsub of unsubscribers) {
       unsub();
     }
     unsubscribers = [];
-    listenersReady = false;
+    listenersReady.value = false;
   }
 
   return {
@@ -136,6 +173,7 @@ export const useAppStore = defineStore('app', () => {
     selectedTaskId,
     history,
     historyLoading,
+    listenersReady,
     lastError,
     exportJobs,
     downloadJobs,

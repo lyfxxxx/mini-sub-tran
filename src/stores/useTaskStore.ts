@@ -15,35 +15,42 @@ import type {
 export const useTaskStore = defineStore('task', () => {
   const activeTaskId = ref<string | null>(null);
   const activeTaskDetail = ref<TaskDetailDto | null>(null);
-  const activeStepDetail = ref<StepDetailView | null>(null);
   const selectedNodeId = ref<string | null>(null);
 
   // Kept shallow so 10,000+ cue entries never incur Vue deep reactive proxy overhead
+  const activeStepDetail = shallowRef<StepDetailView | null>(null);
   const activeProofreadDoc = shallowRef<ProofreadDocDto | null>(null);
   const loadingTask = ref(false);
   const loadingStep = ref(false);
 
-  let loadSequence = 0;
+  let taskLoadEpoch = 0;
+  let stepLoadSeq = 0;
 
   function clear(): void {
-    loadSequence++;
+    taskLoadEpoch++;
+    stepLoadSeq++;
     activeTaskId.value = null;
     activeTaskDetail.value = null;
     activeStepDetail.value = null;
     selectedNodeId.value = null;
     activeProofreadDoc.value = null;
+    loadingTask.value = false;
+    loadingStep.value = false;
   }
 
   async function selectTask(taskId: string | null): Promise<void> {
-    const seq = ++loadSequence;
-    // Immediately drop previous task's subtitle document before fetching the next one
+    const epoch = ++taskLoadEpoch;
+    stepLoadSeq++;
+    // Immediately drop previous task state before fetching the next one
     activeProofreadDoc.value = null;
+    activeTaskDetail.value = null;
     activeStepDetail.value = null;
     selectedNodeId.value = null;
+    loadingStep.value = false;
 
     if (!taskId) {
       activeTaskId.value = null;
-      activeTaskDetail.value = null;
+      loadingTask.value = false;
       return;
     }
 
@@ -54,13 +61,13 @@ export const useTaskStore = defineStore('task', () => {
         apiClient.getTaskDetail(taskId),
         apiClient.getProofread(taskId),
       ]);
-      if (seq !== loadSequence) {
+      if (epoch !== taskLoadEpoch || activeTaskId.value !== taskId) {
         return;
       }
       activeTaskDetail.value = detail;
       activeProofreadDoc.value = proofread;
     } finally {
-      if (seq === loadSequence) {
+      if (epoch === taskLoadEpoch) {
         loadingTask.value = false;
       }
     }
@@ -71,12 +78,12 @@ export const useTaskStore = defineStore('task', () => {
     if (!taskId) {
       return;
     }
-    const seq = ++loadSequence;
+    const epoch = ++taskLoadEpoch;
     const [detail, proofread] = await Promise.all([
       apiClient.getTaskDetail(taskId),
       apiClient.getProofread(taskId),
     ]);
-    if (seq !== loadSequence) {
+    if (epoch !== taskLoadEpoch || activeTaskId.value !== taskId) {
       return;
     }
     activeTaskDetail.value = detail;
@@ -84,26 +91,33 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   async function selectStep(nodeId: string | null): Promise<void> {
+    const seq = ++stepLoadSeq;
     selectedNodeId.value = nodeId;
     if (!nodeId || !activeTaskId.value) {
       activeStepDetail.value = null;
+      loadingStep.value = false;
       return;
     }
     const taskId = activeTaskId.value;
     loadingStep.value = true;
     try {
       const detail = await apiClient.getStepDetail(taskId, nodeId);
-      if (activeTaskId.value === taskId && selectedNodeId.value === nodeId) {
+      if (seq === stepLoadSeq && activeTaskId.value === taskId && selectedNodeId.value === nodeId) {
         activeStepDetail.value = detail;
       }
     } finally {
-      loadingStep.value = false;
+      if (seq === stepLoadSeq) {
+        loadingStep.value = false;
+      }
     }
   }
 
   async function updateTaskSnapshot(request: UpdateTaskSnapshotRequest): Promise<void> {
     const updatedTask = await apiClient.updateTaskSnapshot(request);
-    if (activeTaskDetail.value && activeTaskDetail.value.task.id === updatedTask.id) {
+    if (
+      activeTaskId.value === updatedTask.id &&
+      activeTaskDetail.value?.task.id === updatedTask.id
+    ) {
       activeTaskDetail.value = {
         ...activeTaskDetail.value,
         task: updatedTask,
@@ -117,12 +131,15 @@ export const useTaskStore = defineStore('task', () => {
       return;
     }
     await apiClient.saveProofread(taskId, doc, isManual);
+    if (activeTaskId.value !== taskId) {
+      return;
+    }
     activeProofreadDoc.value = {
       task_id: taskId,
       doc,
       is_manual: isManual,
     };
-    if (activeTaskDetail.value && activeTaskDetail.value.task.id === taskId) {
+    if (activeTaskDetail.value?.task.id === taskId) {
       activeTaskDetail.value = {
         ...activeTaskDetail.value,
         has_manual_proofread_edits: isManual,
@@ -131,11 +148,12 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   async function pauseActiveTask(): Promise<boolean> {
-    if (!activeTaskId.value) {
+    const taskId = activeTaskId.value;
+    if (!taskId) {
       return false;
     }
-    const cancelled = await apiClient.pauseTask(activeTaskId.value);
-    if (cancelled) {
+    const cancelled = await apiClient.pauseTask(taskId);
+    if (cancelled && activeTaskId.value === taskId) {
       await refreshActiveTask();
     }
     return cancelled;
@@ -150,32 +168,33 @@ export const useTaskStore = defineStore('task', () => {
       return;
     }
     await apiClient.rerunFromStep(taskId, stepIndex, allowOverwriteProofread);
+    if (activeTaskId.value !== taskId) {
+      return;
+    }
     await refreshActiveTask();
-    if (selectedNodeId.value) {
+    if (activeTaskId.value === taskId && selectedNodeId.value) {
       await selectStep(selectedNodeId.value);
     }
   }
 
   async function handleTaskProgressEvent(ev: TaskProgressEvent): Promise<void> {
-    if (activeTaskId.value !== ev.task_id) {
+    if (activeTaskId.value !== ev.task_id || activeTaskDetail.value?.task.id !== ev.task_id) {
       return;
     }
-    if (activeTaskDetail.value) {
-      activeTaskDetail.value = {
-        ...activeTaskDetail.value,
-        task: {
-          ...activeTaskDetail.value.task,
-          status: ev.status,
-        },
-      };
-    }
+    activeTaskDetail.value = {
+      ...activeTaskDetail.value,
+      task: {
+        ...activeTaskDetail.value.task,
+        status: ev.status,
+      },
+    };
     if (ev.awaiting_review || ev.status === 'completed' || ev.status === 'failed') {
       await refreshActiveTask();
     }
   }
 
   async function handleNodeStatusEvent(ev: NodeStatusEvent): Promise<void> {
-    if (activeTaskId.value !== ev.task_id || !activeTaskDetail.value) {
+    if (activeTaskId.value !== ev.task_id || activeTaskDetail.value?.task.id !== ev.task_id) {
       return;
     }
     if (ev.record) {
@@ -196,7 +215,7 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   function handleCostUpdatedEvent(ev: CostUpdatedEvent): void {
-    if (activeTaskId.value !== ev.task_id || !activeTaskDetail.value) {
+    if (activeTaskId.value !== ev.task_id || activeTaskDetail.value?.task.id !== ev.task_id) {
       return;
     }
     activeTaskDetail.value = {

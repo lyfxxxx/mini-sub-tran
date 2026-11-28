@@ -527,8 +527,38 @@ function resolveLlmPricing(
   llmProviders: LlmProviderDto[],
 ): { modelId: string; pricing: ModelPricing | null; isLocalFree: boolean } {
   const enabledProviders = llmProviders.filter((p) => p.enabled);
+  const overrideId = modelOverrideId?.trim() || null;
+
+  if (overrideId) {
+    for (const provider of enabledProviders) {
+      const found = provider.models.find((m) => m.id === overrideId);
+      if (found) {
+        return {
+          modelId: found.id,
+          pricing: found.pricing,
+          isLocalFree: found.is_local_free,
+        };
+      }
+    }
+    return { modelId: overrideId, pricing: null, isLocalFree: false };
+  }
+
+  const defaultProvider = settings.default_llm_provider_id
+    ? enabledProviders.find((p) => p.id === settings.default_llm_provider_id)
+    : undefined;
   const targetModelId =
-    modelOverrideId?.trim() || settings.default_llm_model_id || 'gpt-4o-mini';
+    settings.default_llm_model_id?.trim() ||
+    defaultProvider?.default_model_id?.trim() ||
+    'gpt-4o-mini';
+
+  const fromDefaultProvider = defaultProvider?.models.find((m) => m.id === targetModelId);
+  if (fromDefaultProvider) {
+    return {
+      modelId: fromDefaultProvider.id,
+      pricing: fromDefaultProvider.pricing,
+      isLocalFree: fromDefaultProvider.is_local_free,
+    };
+  }
 
   for (const provider of enabledProviders) {
     const found = provider.models.find((m) => m.id === targetModelId);
@@ -541,6 +571,68 @@ function resolveLlmPricing(
     }
   }
   return { modelId: targetModelId, pricing: null, isLocalFree: false };
+}
+
+function computeMockNodeConfigHash(node: PipelineNode, task: TaskRecord): string {
+  const base = {
+    id: node.id,
+    kind: node.kind,
+    enabled: node.enabled,
+  };
+  if (node.kind === 'extract_audio') {
+    return JSON.stringify({ ...base, track: task.selected_audio_track });
+  }
+  if (node.kind === 'asr') {
+    const normSrc = task.source_language?.trim() || '';
+    return JSON.stringify({
+      ...base,
+      source_lang: normSrc.toLowerCase() === 'auto' ? '' : normSrc,
+    });
+  }
+  const cfg = node.llm_config;
+  return JSON.stringify({
+    ...base,
+    target_lang: task.target_language.trim(),
+    context: task.global_context?.trim() || '',
+    llm: cfg
+      ? {
+          io_mode: cfg.io_mode,
+          strategy: cfg.strategy,
+          prompt_template: cfg.prompt_template,
+          model_override_id: cfg.model_override_id?.trim() || null,
+          temperature: cfg.temperature,
+          batch_size: cfg.batch_size,
+          concurrency: cfg.concurrency,
+          max_line_chars: cfg.max_line_chars,
+          thinking_enabled: cfg.thinking_enabled,
+        }
+      : null,
+  });
+}
+
+function computeTaskInvalidatedFrom(state: MockTaskState): number | null {
+  const nodes = state.task.workflow_snapshot.nodes;
+  for (let idx = 0; idx < nodes.length; idx++) {
+    const node = nodes[idx];
+    const run = state.nodeRuns[idx];
+    if (!run) {
+      return idx;
+    }
+    const expectedStatus = node.enabled ? 'completed' : 'skipped';
+    const expectedHash = computeMockNodeConfigHash(node, state.task);
+    if (
+      run.node_id !== node.id ||
+      run.node_kind !== node.kind ||
+      run.status !== expectedStatus ||
+      run.config_hash !== expectedHash
+    ) {
+      return idx;
+    }
+  }
+  if (state.nodeRuns.length > nodes.length) {
+    return nodes.length;
+  }
+  return null;
 }
 
 function aggregateTaskCost(
@@ -729,10 +821,16 @@ function computePreRunSummary(
       thinking_enabled: false,
     };
 
-    const minutes = durationMs / MS_PER_MINUTE;
+    const minutes = durationMs > 0 ? durationMs / MS_PER_MINUTE : 0;
     const contentMin = minutes * PRE_RUN_TOKENS_PER_MIN_MIN;
     const contentMax = minutes * PRE_RUN_TOKENS_PER_MIN_MAX;
-    const batches = Math.max(1, Math.ceil(Math.max(1, minutes * PRE_RUN_AVG_CUES_PER_MIN) / Math.max(1, cfg.batch_size)));
+    const batches =
+      durationMs > 0
+        ? Math.max(
+            1,
+            Math.ceil(Math.max(1, minutes * PRE_RUN_AVG_CUES_PER_MIN) / Math.max(1, cfg.batch_size)),
+          )
+        : 0;
     const ioFactor = cfg.io_mode === 'bilingual_to_target' ? 1.5 : 1.0;
     const reflectionFactor = cfg.strategy === 'two_pass_reflection' ? REFLECTION_MULTIPLIER : 1.0;
     const thinkingFactor = cfg.thinking_enabled ? THINKING_OUTPUT_MULTIPLIER : 1.0;
@@ -1214,14 +1312,30 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
     });
 
     const nodes = task.workflow_snapshot.nodes;
-    // Preserve upstream step records strictly before startIndex
-    taskState.nodeRuns = taskState.nodeRuns.filter((run) => {
-      const idx = nodes.findIndex((n) => n.id === run.node_id);
-      return idx !== -1 && idx < startIndex;
-    });
+    const preservedIds = new Set(nodes.slice(0, startIndex).map((n) => n.id));
+    for (const key of Object.keys(taskState.stepInputs)) {
+      if (!preservedIds.has(key)) {
+        delete taskState.stepInputs[key];
+      }
+    }
+    for (const key of Object.keys(taskState.stepOutputs)) {
+      if (!preservedIds.has(key)) {
+        delete taskState.stepOutputs[key];
+      }
+    }
+
+    // Preserve upstream step records strictly before startIndex matching current node order
+    const preservedRuns: NodeRunRecord[] = [];
+    for (let idx = 0; idx < Math.min(startIndex, nodes.length); idx++) {
+      const existing = taskState.nodeRuns[idx];
+      if (existing && existing.node_id === nodes[idx].id) {
+        preservedRuns.push(existing);
+      }
+    }
+    taskState.nodeRuns = preservedRuns;
 
     let currentDoc: SubtitleDocument | null = null;
-    for (let i = startIndex - 1; i >= 0; i--) {
+    for (let i = Math.min(startIndex, nodes.length) - 1; i >= 0; i--) {
       const prevNode = nodes[i];
       if (prevNode.enabled && taskState.stepOutputs[prevNode.id]) {
         currentDoc = clone(taskState.stepOutputs[prevNode.id]);
@@ -1233,19 +1347,28 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       .map((r) => r.cost_summary)
       .filter((c): c is StepCostSummary => c !== null);
 
+    let lastEmittedFinal = false;
+
+    const markPaused = () => {
+      task.status = 'paused';
+      task.updated_at = nowIso();
+      emit(taskProgressListeners, {
+        task_id: task.id,
+        status: 'paused',
+        awaiting_review: false,
+      });
+    };
+
     for (let i = startIndex; i < nodes.length; i++) {
       if (taskState.cancelled) {
-        task.status = 'paused';
-        task.updated_at = nowIso();
-        emit(taskProgressListeners, {
-          task_id: task.id,
-          status: 'paused',
-          awaiting_review: false,
-        });
+        markPaused();
         return;
       }
 
       const node = nodes[i];
+      delete taskState.stepInputs[node.id];
+      delete taskState.stepOutputs[node.id];
+
       if (!node.enabled) {
         const skippedRun: NodeRunRecord = {
           task_id: task.id,
@@ -1255,7 +1378,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           status: 'skipped',
           model_used: null,
           backend_used: null,
-          config_hash: `hash-${node.id}`,
+          config_hash: computeMockNodeConfigHash(node, task),
           duration_ms: 0,
           batches: 0,
           retries: 0,
@@ -1268,6 +1391,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           updated_at: nowIso(),
         };
         taskState.nodeRuns.push(skippedRun);
+        lastEmittedFinal = false;
         emit(nodeStatusListeners, {
           task_id: task.id,
           node_id: node.id,
@@ -1296,6 +1420,11 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         await Promise.resolve();
       }
 
+      if (taskState.cancelled) {
+        markPaused();
+        return;
+      }
+
       const inputSnapshot = currentDoc ? clone(currentDoc) : null;
       const result = applyStepTransform(node, inputSnapshot, task);
       if (node.kind !== 'extract_audio') {
@@ -1314,7 +1443,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         status: 'completed',
         model_used: result.modelUsed,
         backend_used: result.backendUsed,
-        config_hash: `hash-${node.id}-v1`,
+        config_hash: computeMockNodeConfigHash(node, task),
         duration_ms: node.kind === 'extract_audio' ? 420 : node.kind === 'asr' ? 2150 : 880,
         batches: node.kind === 'extract_audio' || node.kind === 'asr' ? 1 : 2,
         retries: 0,
@@ -1331,10 +1460,11 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
 
       const isFinalStep = i === nodes.length - 1;
       const costSummary = aggregateTaskCost(
-        isFinalStep ? 'final' : node.kind === 'asr' ? 'post_asr' : 'post_asr',
+        isFinalStep ? 'final' : 'post_asr',
         clone(completedStepCosts),
         settings.usd_to_cny_rate,
       );
+      lastEmittedFinal = isFinalStep;
       task.cost_summary = costSummary;
       task.updated_at = nowIso();
 
@@ -1353,9 +1483,27 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       });
     }
 
-    if (currentDoc) {
-      taskState.proofreadDoc = clone(currentDoc);
+    if (taskState.cancelled) {
+      markPaused();
+      return;
     }
+
+    if (!lastEmittedFinal) {
+      const finalSummary = aggregateTaskCost(
+        'final',
+        clone(completedStepCosts),
+        settings.usd_to_cny_rate,
+      );
+      task.cost_summary = finalSummary;
+      emit(costUpdatedListeners, {
+        task_id: task.id,
+        cost_summary: finalSummary,
+      });
+    }
+
+    taskState.proofreadDoc = currentDoc
+      ? clone(currentDoc)
+      : { cues: [], language: task.source_language, has_word_timestamps: false };
     task.status = 'awaiting_review';
     task.updated_at = nowIso();
     emit(taskProgressListeners, {
@@ -1430,7 +1578,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         status: 'completed',
         model_used: res.modelUsed,
         backend_used: res.backendUsed,
-        config_hash: `hash-${node.id}-v1`,
+        config_hash: computeMockNodeConfigHash(node, task),
         duration_ms: node.kind === 'extract_audio' ? 400 : 1200,
         batches: 1,
         retries: 0,
@@ -1661,6 +1809,16 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       if (request.style_template_id !== null) {
         state.task.style_template_id = request.style_template_id.trim() || null;
       }
+      if (state.task.status === 'pending' && state.task.media_probe) {
+        state.task.cost_summary = computePreRunSummary(
+          state.task.media_probe.duration_ms,
+          state.task.workflow_snapshot,
+          settings,
+          providers,
+        );
+      }
+      state.invalidatedFrom =
+        state.task.status === 'pending' ? null : computeTaskInvalidatedFrom(state);
       state.task.updated_at = nowIso();
       return clone(state.task);
     },
@@ -1678,15 +1836,18 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
 
     async rerunFromStep(taskId, stepIndex, allowOverwriteProofread) {
       const state = getTaskStateOrThrow(taskId);
+      const nodesLen = state.task.workflow_snapshot.nodes.length;
+      if (stepIndex !== null && (stepIndex < 0 || stepIndex >= nodesLen)) {
+        throw invalidWorkflow(`rerun step index ${stepIndex} out of bounds (len=${nodesLen})`);
+      }
       if (state.hasManualProofreadEdits && !allowOverwriteProofread) {
         throw new CoreClientError({
           error_code: 'proofread_overwrite_requires_confirmation',
           params: {},
         });
       }
-      const maxIndex = Math.max(0, state.task.workflow_snapshot.nodes.length - 1);
-      const effectiveIndex = Math.min(maxIndex, Math.max(0, stepIndex ?? 0));
-      await runPipelineFrom(state, effectiveIndex);
+      const startIndex = stepIndex ?? state.invalidatedFrom ?? 0;
+      await runPipelineFrom(state, startIndex);
       return null;
     },
 

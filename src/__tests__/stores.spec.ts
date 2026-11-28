@@ -1,10 +1,21 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { isProxy, isReactive } from 'vue';
-import { CoreClientError, apiClient, resetApiClient } from '@/api/client';
+import { CoreClientError, apiClient, resetApiClient, setApiClient } from '@/api/client';
+import { createMockApiClient } from '@/mocks/tauriMock';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { useTaskStore } from '@/stores/useTaskStore';
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 describe('Pinia stores & offline Tauri mock adapter', () => {
   beforeEach(() => {
@@ -140,5 +151,224 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
     appStore.openTask('task-1');
     expect(appStore.activeView).toBe('task-detail');
     expect(appStore.selectedTaskId).toBe('task-1');
+  });
+
+  it('cleans up async event listeners when disposed mid-flight or on registration failure', async () => {
+    const base = createMockApiClient();
+    const unsubSpies = Array.from({ length: 5 }, () => vi.fn());
+    const deferreds = Array.from({ length: 5 }, () => createDeferred<() => void>());
+
+    setApiClient({
+      ...base,
+      onTaskProgress: () => deferreds[0].promise,
+      onNodeStatus: () => deferreds[1].promise,
+      onCostUpdated: () => deferreds[2].promise,
+      onExportProgress: () => deferreds[3].promise,
+      onDownloadProgress: () => deferreds[4].promise,
+    });
+
+    const appStore = useAppStore();
+    const initPromise = appStore.initEventListeners();
+    expect(appStore.listenersReady).toBe(true);
+
+    // Dispose before listener registration resolves
+    appStore.disposeEventListeners();
+    expect(appStore.listenersReady).toBe(false);
+
+    deferreds.forEach((d, idx) => d.resolve(unsubSpies[idx]));
+    await initPromise;
+
+    for (const spy of unsubSpies) {
+      expect(spy).toHaveBeenCalledTimes(1);
+    }
+    expect(appStore.listenersReady).toBe(false);
+
+    // Partial rejection resets listenersReady so retry succeeds cleanly
+    const retryUnsub = vi.fn();
+    setApiClient({
+      ...base,
+      onTaskProgress: async () => retryUnsub,
+      onNodeStatus: async () => {
+        throw new Error('ipc failure');
+      },
+    });
+    await expect(appStore.initEventListeners()).rejects.toThrow('ipc failure');
+    expect(retryUnsub).toHaveBeenCalledTimes(1);
+    expect(appStore.listenersReady).toBe(false);
+
+    setApiClient(base);
+    await appStore.initEventListeners();
+    expect(appStore.listenersReady).toBe(true);
+    appStore.disposeEventListeners();
+  });
+
+  it('keeps latest-wins order on concurrent refreshHistory calls', async () => {
+    const base = createMockApiClient();
+    const first = createDeferred<Awaited<ReturnType<typeof base.listHistory>>>();
+    const second = createDeferred<Awaited<ReturnType<typeof base.listHistory>>>();
+    let callCount = 0;
+
+    setApiClient({
+      ...base,
+      listHistory: () => {
+        callCount++;
+        return callCount === 1 ? first.promise : second.promise;
+      },
+    });
+
+    const appStore = useAppStore();
+    const p1 = appStore.refreshHistory();
+    const p2 = appStore.refreshHistory();
+
+    const newerItem = {
+      id: 'task-new',
+      batch_id: null,
+      batch_name: null,
+      title: 'Newer.mp4',
+      source_language: 'en',
+      target_language: 'zh-CN',
+      status: 'completed' as const,
+      created_at: '2026-11-28T10:00:00Z',
+      updated_at: '2026-11-28T10:00:00Z',
+    };
+    second.resolve([newerItem]);
+    await p2;
+
+    first.resolve([]);
+    await p1;
+
+    expect(appStore.history).toEqual([newerItem]);
+  });
+
+  it('clears activeTaskDetail synchronously, keeps activeStepDetail shallow, and guards stale saveProofread', async () => {
+    const base = createMockApiClient();
+    const slowSave = createDeferred<null>();
+    setApiClient({
+      ...base,
+      saveProofread: async (taskId, doc, isManual) => {
+        if (taskId === 'task-1') {
+          await slowSave.promise;
+        }
+        return base.saveProofread(taskId, doc, isManual);
+      },
+    });
+
+    const taskStore = useTaskStore();
+    await taskStore.selectTask('task-1');
+    await taskStore.selectStep('translate');
+
+    expect(taskStore.activeStepDetail?.node_id).toBe('translate');
+    expect(isReactive(taskStore.activeStepDetail)).toBe(false);
+    expect(isProxy(taskStore.activeStepDetail?.input_doc?.cues)).toBe(false);
+    expect(isProxy(taskStore.activeStepDetail?.output_doc?.cues)).toBe(false);
+
+    const doc1 = structuredClone(taskStore.activeProofreadDoc!.doc);
+    doc1.cues[0].target_text = 'Delayed edit on task-1';
+    const savePromise = taskStore.saveProofread(doc1, true);
+
+    const switchPromise = taskStore.selectTask('task-2');
+    // Immediately cleared before async resolution
+    expect(taskStore.activeTaskDetail).toBeNull();
+    expect(taskStore.activeStepDetail).toBeNull();
+    expect(taskStore.activeProofreadDoc).toBeNull();
+
+    await switchPromise;
+    expect(taskStore.activeTaskDetail?.task.id).toBe('task-2');
+    expect(taskStore.activeProofreadDoc?.task_id).toBe('task-2');
+    expect(taskStore.activeTaskDetail?.has_manual_proofread_edits).toBe(false);
+
+    // Resolving task-1's save must not overwrite task-2's store state
+    slowSave.resolve(null);
+    await savePromise;
+    expect(taskStore.activeTaskDetail?.task.id).toBe('task-2');
+    expect(taskStore.activeProofreadDoc?.task_id).toBe('task-2');
+    expect(taskStore.activeTaskDetail?.has_manual_proofread_edits).toBe(false);
+  });
+
+  it('computes invalidatedFrom on snapshot edits, clears disabled caches on rerun, and respects mid-step pause', async () => {
+    const detailBefore = await apiClient.getTaskDetail('task-1');
+    const upstreamUpdatedAt = detailBefore.node_runs[0].updated_at;
+
+    const updatedSnapshot = structuredClone(detailBefore.task.workflow_snapshot);
+    updatedSnapshot.nodes[4].llm_config!.prompt_template = 'Refined translation prompt';
+
+    await apiClient.updateTaskSnapshot({
+      task_id: 'task-1',
+      workflow_snapshot: updatedSnapshot,
+      source_language: null,
+      target_language: null,
+      global_context: null,
+      selected_audio_track: null,
+      style_template_id: null,
+    });
+
+    const invalidatedDetail = await apiClient.getTaskDetail('task-1');
+    expect(invalidatedDetail.invalidated_from).toBe(4);
+
+    // Passing stepIndex = null uses invalidated_from (4), preserving upstream runs (0..3)
+    await apiClient.rerunFromStep('task-1', null, true);
+    const afterRerun = await apiClient.getTaskDetail('task-1');
+    expect(afterRerun.invalidated_from).toBeNull();
+    expect(afterRerun.node_runs[0].updated_at).toBe(upstreamUpdatedAt);
+    expect(afterRerun.node_runs[4].status).toBe('completed');
+
+    // Disabling all LLM steps clears downstream caches and recomputes final cost
+    const disabledSnapshot = structuredClone(afterRerun.task.workflow_snapshot);
+    for (let i = 2; i < disabledSnapshot.nodes.length; i++) {
+      disabledSnapshot.nodes[i].enabled = false;
+    }
+    await apiClient.updateTaskSnapshot({
+      task_id: 'task-1',
+      workflow_snapshot: disabledSnapshot,
+      source_language: null,
+      target_language: null,
+      global_context: null,
+      selected_audio_track: null,
+      style_template_id: null,
+    });
+    expect((await apiClient.getTaskDetail('task-1')).invalidated_from).toBe(2);
+
+    await apiClient.rerunFromStep('task-1', null, true);
+    const afterDisableRerun = await apiClient.getTaskDetail('task-1');
+    expect(afterDisableRerun.node_runs[4].status).toBe('skipped');
+    expect(afterDisableRerun.task.cost_summary?.totals_by_currency).toEqual([]);
+    const clearedStep = await apiClient.getStepDetail('task-1', 'translate');
+    expect(clearedStep.input_doc).toBeNull();
+    expect(clearedStep.output_doc).toBeNull();
+
+    // Zero-duration media yields 0 estimated tokens
+    const zeroCost = await apiClient.estimateTaskCost(0, afterRerun.task.workflow_snapshot);
+    expect(zeroCost.steps.every((s) => (s.estimated_tokens_max ?? 0) === 0)).toBe(true);
+
+    // Mid-flight pauseTask prevents transitioning to awaiting_review
+    const slowMock = createMockApiClient({ stepDelayMs: 25 });
+    const presets = await slowMock.listWorkflowPresets();
+    const runPromise = slowMock.createTasks(
+      [
+        {
+          source_media_path: '/mock/media/pause_test.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: presets[1].id,
+            preset_name: presets[1].name,
+            nodes: structuredClone(presets[1].nodes),
+          },
+          style_template_id: null,
+          title: 'Pause Test',
+        },
+      ],
+      null,
+      true,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    const paused = await slowMock.pauseTask('task-3');
+    expect(paused).toBe(true);
+    await runPromise;
+    const pausedDetail = await slowMock.getTaskDetail('task-3');
+    expect(pausedDetail.task.status).toBe('paused');
   });
 });
