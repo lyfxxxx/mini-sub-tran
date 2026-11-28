@@ -179,7 +179,7 @@ pub(crate) fn atomic_write_bytes(
 }
 
 #[cfg(not(windows))]
-fn replace_file_atomically(
+pub(crate) fn replace_file_atomically(
     tmp_path: &Path,
     dest: &Path,
     restrict_permissions: bool,
@@ -199,7 +199,7 @@ fn replace_file_atomically(
 }
 
 #[cfg(windows)]
-fn replace_file_atomically(
+pub(crate) fn replace_file_atomically(
     tmp_path: &Path,
     dest: &Path,
     _restrict_permissions: bool,
