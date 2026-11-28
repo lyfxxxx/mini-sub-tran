@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_CAPTURED_STDERR_BYTES: usize = 64 * 1024;
 const TEMP_REMOVE_RETRIES: usize = 5;
+const MAX_IN_PROGRESS_RATIO: f32 = 0.99;
 
 /// Escapes a filesystem path for FFmpeg's two-level libavfilter + AVOption parser
 /// (e.g., `-vf ass=filename=<escaped>:fontsdir=<escaped>`).
@@ -39,7 +40,7 @@ pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
             ']' => out.push_str(r"\]"),
             ',' => out.push_str(r"\,"),
             ';' => out.push_str(r"\;"),
-            ' ' if idx == 0 || idx + 1 == char_count => out.push_str(r"\\ "),
+            ' ' if idx == 0 || idx + 1 == char_count => out.push_str(r"\\\ "),
             other => out.push(other),
         }
     }
@@ -593,20 +594,19 @@ where
                 }
                 next_line = lines.next_line() => {
                     match next_line {
-                        Ok(Some(line)) => {
-                            if let Some(event) = parse_ffmpeg_progress_line(&line) {
-                                let ratio = match event {
-                                    ProgressEvent::OutTimeUs(us) => {
-                                        compute_progress_ratio(us, total_duration_us)
-                                    }
-                                    ProgressEvent::End => 1.0,
-                                };
+                        Ok(Some(line)) => match parse_ffmpeg_progress_line(&line) {
+                            Some(ProgressEvent::OutTimeUs(us)) => {
+                                // Defer 1.0 until commit_temp_output succeeds so observers never
+                                // read output_path prematurely or see 1.0 on post-end errors/cancels.
+                                let ratio = compute_progress_ratio(us, total_duration_us)
+                                    .min(MAX_IN_PROGRESS_RATIO);
                                 if ratio > last_progress {
                                     last_progress = ratio;
                                     on_progress(last_progress);
                                 }
                             }
-                        }
+                            Some(ProgressEvent::End) | None => {}
+                        },
                         Ok(None) | Err(_) => break,
                     }
                 }
@@ -653,9 +653,7 @@ where
     }
 
     commit_temp_output(temp_path, output_path).await?;
-    if last_progress < 1.0 {
-        on_progress(1.0);
-    }
+    on_progress(1.0);
 
     Ok(())
 }
@@ -723,16 +721,16 @@ async fn probe_duration_us_cancellable(
     input: &Path,
     cancel: &CancellationToken,
 ) -> CoreResult<Option<u64>> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(CoreError::Cancelled),
-        dur = probe_duration_us_best_effort(ffmpeg_bin, input) => Ok(dur),
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
     }
-}
 
-async fn probe_duration_us_best_effort(ffmpeg_bin: &Path, input: &Path) -> Option<u64> {
-    let ffprobe_bin =
-        resolve_sibling_ffprobe(ffmpeg_bin).or_else(|| resolve_system_ffprobe().ok())?;
+    let Some(ffprobe_bin) =
+        resolve_sibling_ffprobe(ffmpeg_bin).or_else(|| resolve_system_ffprobe().ok())
+    else {
+        return Ok(None);
+    };
+
     let mut cmd = Command::new(ffprobe_bin);
     configure_tokio_command(&mut cmd);
     cmd.args([
@@ -744,13 +742,72 @@ async fn probe_duration_us_best_effort(ffmpeg_bin: &Path, input: &Path) -> Optio
         "default=noprint_wrappers=1:nokey=1",
     ])
     .arg(input);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
 
-    let output = cmd.output().await.ok()?;
-    if !output.status.success() {
-        return None;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return Ok(None),
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        match stdout {
+            Some(stream) => read_capped_stream(stream, 16 * 1024).await,
+            None => Vec::new(),
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        match stderr {
+            Some(stream) => read_capped_stream(stream, 16 * 1024).await,
+            None => Vec::new(),
+        }
+    });
+
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            abort_and_join_tasks(stdout_task, stderr_task).await;
+            return Err(CoreError::Cancelled);
+        }
+        wait_res = child.wait() => {
+            match wait_res {
+                Ok(status) => status,
+                Err(_) => {
+                    abort_and_join_tasks(stdout_task, stderr_task).await;
+                    return Ok(None);
+                }
+            }
+        }
+    };
+
+    if cancel.is_cancelled() {
+        abort_and_join_tasks(stdout_task, stderr_task).await;
+        return Err(CoreError::Cancelled);
     }
 
-    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let _ = stderr_task.await;
+    if !status.success() {
+        return Ok(None);
+    }
+
+    Ok(parse_ffprobe_duration_output(&stdout_bytes))
+}
+
+async fn abort_and_join_tasks(stdout_task: JoinHandle<Vec<u8>>, stderr_task: JoinHandle<Vec<u8>>) {
+    stdout_task.abort();
+    stderr_task.abort();
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+}
+
+fn parse_ffprobe_duration_output(stdout_bytes: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(stdout_bytes).ok()?.trim();
     if text.is_empty() || text.eq_ignore_ascii_case("N/A") {
         return None;
     }
@@ -828,6 +885,18 @@ mod tests {
             escape_ffmpeg_filter_path(unix_path),
             r"/tmp/my subs/line\\\'1\[0\].ass"
         );
+
+        let trailing_space = Path::new(r"C:\dir\sub ");
+        assert_eq!(
+            escape_ffmpeg_filter_path(trailing_space),
+            r"C\\:/dir/sub\\\ "
+        );
+
+        let leading_space = Path::new(" lead.ass");
+        assert_eq!(escape_ffmpeg_filter_path(leading_space), r"\\\ lead.ass");
+
+        let both_spaces = Path::new(" sub ");
+        assert_eq!(escape_ffmpeg_filter_path(both_spaces), r"\\\ sub\\\ ");
     }
 
     #[test]
@@ -1162,6 +1231,223 @@ mod tests {
         .expect_err("pre-cancelled compress_audio_for_cloud must return Cancelled");
         assert!(matches!(err, CoreError::Cancelled));
         assert!(!out_mp3.exists());
+    }
+
+    #[tokio::test]
+    async fn probe_duration_us_cancellable_kills_and_reaps_ffprobe_on_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let started_flag = tmp.path().join("probe.started");
+        let lock_file = tmp.path().join("probe.lock");
+
+        #[cfg(windows)]
+        let (fake_ffmpeg, fake_ffprobe) = (
+            tmp.path().join("ffmpeg.cmd"),
+            tmp.path().join("ffprobe.cmd"),
+        );
+        #[cfg(not(windows))]
+        let (fake_ffmpeg, fake_ffprobe) = (tmp.path().join("ffmpeg"), tmp.path().join("ffprobe"));
+
+        std::fs::write(&fake_ffmpeg, b"").unwrap();
+
+        #[cfg(windows)]
+        {
+            let script = "@echo off\r\ncall :sub > \"%~dp0probe.lock\"\r\nexit /b 0\r\n:sub\r\necho started> \"%~dp0probe.started\"\r\n:loop\r\ngoto loop\r\n";
+            std::fs::write(&fake_ffprobe, script).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script =
+                "#!/bin/sh\necho started > \"$(dirname \"$0\")/probe.started\"\nexec sleep 30\n";
+            std::fs::write(&fake_ffprobe, script).unwrap();
+            std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&fake_ffprobe, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let started_wait = started_flag.clone();
+        let watcher = tokio::spawn(async move {
+            for _ in 0..100 {
+                if started_wait.is_file() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            cancel_trigger.cancel();
+        });
+
+        let input = tmp.path().join("dummy.mp4");
+        let res = probe_duration_us_cancellable(&fake_ffmpeg, &input, &cancel).await;
+        let _ = watcher.await;
+
+        assert!(
+            matches!(res, Err(CoreError::Cancelled)),
+            "expected Cancelled, got {res:?}"
+        );
+        assert!(
+            started_flag.is_file(),
+            "fake ffprobe should have started before cancel fired"
+        );
+        #[cfg(windows)]
+        assert!(
+            std::fs::remove_file(&lock_file).is_ok(),
+            "ffprobe child process must be killed and reaped so probe.lock handle is released"
+        );
+        #[cfg(not(windows))]
+        let _ = lock_file;
+    }
+
+    #[tokio::test]
+    async fn progress_one_point_zero_only_emitted_after_output_file_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ffmpeg = resolve_system_ffmpeg().unwrap();
+
+        let src_mp4 = tmp.path().join("src.mp4");
+        let mut cmd = Command::new(&ffmpeg);
+        configure_tokio_command(&mut cmd);
+        let gen = cmd
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=25:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&src_mp4)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success());
+
+        let out_wav = tmp.path().join("out.wav");
+        let wav_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(f32, bool)>::new()));
+        let wav_events_cb = std::sync::Arc::clone(&wav_events);
+        let wav_check_path = out_wav.clone();
+
+        extract_audio(
+            &ffmpeg,
+            &src_mp4,
+            0,
+            &out_wav,
+            CancellationToken::new(),
+            move |p| {
+                wav_events_cb
+                    .lock()
+                    .unwrap()
+                    .push((p, wav_check_path.is_file()));
+            },
+        )
+        .await
+        .unwrap();
+
+        let recorded_wav = wav_events.lock().unwrap().clone();
+        assert!(!recorded_wav.is_empty());
+        assert_eq!(recorded_wav.last().copied(), Some((1.0, true)));
+        assert!(recorded_wav[..recorded_wav.len() - 1]
+            .iter()
+            .all(|&(p, _)| p < 1.0));
+
+        let ass_path = tmp.path().join("sub.ass");
+        std::fs::write(
+            &ass_path,
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Primary,Microsoft YaHei,32,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,20,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Primary,,0,0,0,,Test\n",
+        )
+        .unwrap();
+
+        let out_mp4 = tmp.path().join("burned.mp4");
+        let mp4_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(f32, bool)>::new()));
+        let mp4_events_cb = std::sync::Arc::clone(&mp4_events);
+        let mp4_check_path = out_mp4.clone();
+
+        burn_hardsub(
+            &ffmpeg,
+            &src_mp4,
+            &ass_path,
+            None,
+            &out_mp4,
+            &[HardwareEncoder::SoftwareLibx264],
+            CancellationToken::new(),
+            move |p, _| {
+                mp4_events_cb
+                    .lock()
+                    .unwrap()
+                    .push((p, mp4_check_path.is_file()));
+            },
+        )
+        .await
+        .unwrap();
+
+        let recorded_mp4 = mp4_events.lock().unwrap().clone();
+        assert!(!recorded_mp4.is_empty());
+        assert_eq!(recorded_mp4.last().copied(), Some((1.0, true)));
+        assert!(recorded_mp4[..recorded_mp4.len() - 1]
+            .iter()
+            .all(|&(p, _)| p < 1.0));
+    }
+
+    #[tokio::test]
+    async fn progress_one_point_zero_not_emitted_when_ffmpeg_fails_after_progress_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let fake_ffmpeg = tmp.path().join("ffmpeg.cmd");
+        #[cfg(not(windows))]
+        let fake_ffmpeg = tmp.path().join("ffmpeg");
+
+        #[cfg(windows)]
+        std::fs::write(
+            &fake_ffmpeg,
+            "@echo off\r\necho out_time_us=500000\r\necho progress=end\r\nexit /b 1\r\n",
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fake_ffmpeg,
+                "#!/bin/sh\necho out_time_us=500000\necho progress=end\nexit 1\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let out_wav = tmp.path().join("should_not_exist.wav");
+        let temp_part = build_temp_part_path(&out_wav);
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+        let recorded_cb = std::sync::Arc::clone(&recorded);
+
+        let err = run_ffmpeg_to_output(
+            &fake_ffmpeg,
+            &[],
+            &temp_part,
+            &out_wav,
+            &CancellationToken::new(),
+            Some(500_000),
+            &mut |p| recorded_cb.lock().unwrap().push(p),
+        )
+        .await
+        .expect_err("non-zero ffmpeg after progress=end must fail");
+
+        assert!(matches!(err, CoreError::FfmpegFailed(_)));
+        assert!(!out_wav.exists());
+        let events = recorded.lock().unwrap();
+        assert!(events.iter().all(|&p| p < 1.0), "got events: {events:?}");
     }
 
     #[test]
