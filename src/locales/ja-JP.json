@@ -4,6 +4,16 @@
     "tagline": "軽量バイリンガル字幕生成・合成ワークベンチ",
     "statusReady": "準備完了"
   },
+  "common": {
+    "cancel": "キャンセル",
+    "confirm": "確認",
+    "dismiss": "閉じる",
+    "remove": "削除",
+    "enabled": "有効",
+    "disabled": "無効",
+    "optional": "任意",
+    "loading": "読み込み中..."
+  },
   "nav": {
     "newTask": "新規タスク",
     "configSection": "ワークスペース",
@@ -65,7 +75,11 @@
     "startSingle": "字幕生成を開始",
     "startBatch": "バッチを作成して開始",
     "probingFiles": "メディアを解析中...",
-    "probeSuccess": "メディア解析完了"
+    "probeSuccess": "メディア解析完了",
+    "batchName": "バッチ名",
+    "batchNamePlaceholder": "任意のバッチ名（空欄の場合は自動命名）",
+    "duration": "再生時間",
+    "noFilesYet": "メディアファイルを選択するとストリーム情報と推定コストが表示されます"
   },
   "batch": {
     "title": "バッチタスクキュー",
@@ -81,6 +95,14 @@
     "styleTemplate": "字幕スタイルテンプレート",
     "exportFormat": "字幕形式",
     "exportMode": "出力方式",
+    "exportTargets": {
+      "ass": "ASS 字幕 (.ass)",
+      "srt": "SRT 字幕 (.srt)",
+      "soft_sub_mkv": "ソフト字幕 MKV（無劣化）",
+      "soft_sub_mp4": "ソフト字幕 MP4 (mov_text)",
+      "hard_sub_mp4": "ハード字幕焼付 MP4"
+    },
+    "exportQueued": "{count} 件のエクスポートをキューに追加しました",
     "submitExport": "バックグラウンド出力に追加",
     "openTask": "詳細を見る",
     "retryTask": "再試行",
@@ -133,7 +155,8 @@
       "errorLog": "エラーログ（マスク済み）",
       "empty": "このステップの実行記録はまだありません"
     },
-    "noTaskSelected": "左の履歴からタスクを選択するか、新規作成してください"
+    "noTaskSelected": "左の履歴からタスクを選択するか、新規作成してください",
+    "placeholderNote": "このタスクの処理フロー・字幕校正・スタイル出力ワークスペース"
   },
   "proofread": {
     "title": "バイリンガル字幕校正",
@@ -204,7 +227,14 @@
     "estimatedRange": "{min} – {max}",
     "actual": "{amount}",
     "tokenRange": "{min}–{max} tokens",
-    "cacheHit": "キャッシュ率 {percent}%"
+    "cacheHit": "キャッシュ率 {percent}%",
+    "promptTokens": "入力 {count}",
+    "completionTokens": "出力 {count}",
+    "reasoningTokens": "思考 {count}",
+    "cacheSavings": "節約 {amount}",
+    "stepBreakdown": "ステップ別内訳",
+    "estimatedTokensLabel": "推定トークン",
+    "noData": "コスト推定はまだありません"
   },
   "presets": {
     "title": "ワークフローテンプレート",
@@ -218,7 +248,12 @@
     "save": "テンプレートを保存",
     "delete": "削除",
     "cannotDeleteBuiltin": "組み込みテンプレートは削除できません",
+    "builtinReadonlyHint": "組み込みテンプレートは保護されています。複製してから自由にノードやプロンプトを編集してください。",
     "addNode": "カスタムステップ追加",
+    "addSmartSplit": "スマート分割を追加",
+    "savedToast": "テンプレートを保存しました",
+    "validationError": "ワークフロー検証エラー",
+    "emptyCustomNodes": "カスタム LLM ステップはありません",
     "nodeName": "ステップ名",
     "nodeKind": "ステップ種別",
     "ioMode": "入出力モード",
@@ -273,6 +308,13 @@
     "testSuccess": "接続成功",
     "testFailed": "接続失敗",
     "saveProvider": "設定を保存",
+    "providerSaved": "プロバイダ設定を保存しました",
+    "addModel": "モデル追加",
+    "removeModel": "モデル削除",
+    "useAsDefault": "既定に設定",
+    "activeDefaultBadge": "既定として使用中",
+    "activeCloudAsr": "有効なクラウド ASR",
+    "setActive": "有効にする",
     "asrMode": "既定の音声認識方式",
     "asrModes": {
       "local": "ローカルオフライン (whisper.cpp)",
@@ -288,6 +330,7 @@
     "mirrorsAndProxy": "ミラーとプロキシ設定",
     "githubMirror": "GitHub ミラープレフィックス",
     "hfMirror": "Hugging Face ミラー URL",
+    "hfMirrorQuick": "hf-mirror.com を設定",
     "proxyUrl": "HTTP / SOCKS5 プロキシ",
     "ffmpegStatus": "FFmpeg 状態",
     "ffprobeStatus": "FFprobe 状態",
@@ -295,8 +338,22 @@
     "available": "利用可能",
     "missing": "未検出",
     "downloadAsset": "ダウンロード",
+    "downloadFfmpeg": "FFmpeg をダウンロード",
+    "downloadWhisperCli": "whisper-cli をダウンロード",
+    "downloadWhisperModel": "Whisper モデルをダウンロード",
+    "downloadProgress": "{percent}%",
+    "downloadComplete": "ダウンロード完了: {path}",
     "importLocal": "ローカルファイルを指定",
-    "hardwareEncoders": "利用可能な H.264 ハードウェアエンコーダ"
+    "localAssetKind": "アセット種別",
+    "localAssetPath": "ローカルファイルパス",
+    "localAssetImportBtn": "インポート",
+    "assetImported": "インポート完了: {path}",
+    "saveLocalSettings": "ローカル Whisper 設定を保存",
+    "localWhisperSaved": "ローカル Whisper 設定を保存しました",
+    "saveMirrors": "ミラー・プロキシを保存",
+    "mirrorsSaved": "ミラー・プロキシを保存しました",
+    "hardwareEncoders": "利用可能な H.264 ハードウェアエンコーダ",
+    "noEncoders": "検出されませんでした"
   },
   "settings": {
     "title": "設定",
@@ -326,6 +383,8 @@
       "graphite": "グラファイト"
     },
     "customAccentHex": "カスタム HEX",
+    "exportSection": "出力・並列設定",
+    "traySection": "ウィンドウとトレイ",
     "defaultExportDir": "既定の出力先フォルダ",
     "chooseDir": "フォルダを選択",
     "defaultExportFormat": "既定の字幕出力形式",

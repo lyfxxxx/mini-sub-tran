@@ -4,6 +4,16 @@
     "tagline": "Lightweight bilingual subtitle generator & synthesizer",
     "statusReady": "Ready"
   },
+  "common": {
+    "cancel": "Cancel",
+    "confirm": "Confirm",
+    "dismiss": "Dismiss",
+    "remove": "Remove",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "optional": "Optional",
+    "loading": "Loading..."
+  },
   "nav": {
     "newTask": "New Task",
     "configSection": "Workspace",
@@ -65,7 +75,11 @@
     "startSingle": "Start Subtitle Pipeline",
     "startBatch": "Create & Run Batch",
     "probingFiles": "Probing media streams...",
-    "probeSuccess": "Media probed"
+    "probeSuccess": "Media probed",
+    "batchName": "Batch Name",
+    "batchNamePlaceholder": "Optional batch title (auto-named if left blank)",
+    "duration": "Duration",
+    "noFilesYet": "Select media files above to preview stream info and estimated cost"
   },
   "batch": {
     "title": "Batch Queue",
@@ -81,6 +95,14 @@
     "styleTemplate": "Subtitle Style Template",
     "exportFormat": "Subtitle Format",
     "exportMode": "Output Mode",
+    "exportTargets": {
+      "ass": "ASS Subtitle (.ass)",
+      "srt": "SRT Subtitle (.srt)",
+      "soft_sub_mkv": "Soft-Sub MKV (Lossless)",
+      "soft_sub_mp4": "Soft-Sub MP4 (mov_text)",
+      "hard_sub_mp4": "Hard-Sub MP4 (Burn-in)"
+    },
+    "exportQueued": "Queued {count} export job(s)",
     "submitExport": "Queue Batch Export",
     "openTask": "Inspect",
     "retryTask": "Retry",
@@ -133,7 +155,8 @@
       "errorLog": "Sanitized Error Log",
       "empty": "No execution record for this step yet"
     },
-    "noTaskSelected": "Select a task from history or create a new one"
+    "noTaskSelected": "Select a task from history or create a new one",
+    "placeholderNote": "Detailed Pipeline, Proofread, and Style Preview workspace for this task"
   },
   "proofread": {
     "title": "Bilingual Proofreading",
@@ -204,7 +227,14 @@
     "estimatedRange": "{min} – {max}",
     "actual": "{amount}",
     "tokenRange": "{min}–{max} tokens",
-    "cacheHit": "Cache hit {percent}%"
+    "cacheHit": "Cache hit {percent}%",
+    "promptTokens": "Prompt {count}",
+    "completionTokens": "Completion {count}",
+    "reasoningTokens": "Reasoning {count}",
+    "cacheSavings": "Saved {amount}",
+    "stepBreakdown": "Step Breakdown",
+    "estimatedTokensLabel": "Est. Tokens",
+    "noData": "No cost estimate yet"
   },
   "presets": {
     "title": "Workflow Presets",
@@ -218,7 +248,12 @@
     "save": "Save Preset",
     "delete": "Delete Preset",
     "cannotDeleteBuiltin": "Built-in presets cannot be deleted",
+    "builtinReadonlyHint": "Built-in templates are protected. Duplicate this preset to customize nodes and prompts.",
     "addNode": "Add Custom Node",
+    "addSmartSplit": "Add Smart Split",
+    "savedToast": "Preset saved",
+    "validationError": "Workflow validation error",
+    "emptyCustomNodes": "No custom LLM nodes yet",
     "nodeName": "Node Name",
     "nodeKind": "Node Kind",
     "ioMode": "I/O Mode",
@@ -273,6 +308,13 @@
     "testSuccess": "Connected",
     "testFailed": "Connection failed",
     "saveProvider": "Save Provider",
+    "providerSaved": "Provider saved",
+    "addModel": "Add Model",
+    "removeModel": "Remove Model",
+    "useAsDefault": "Set Global Default",
+    "activeDefaultBadge": "Active Default",
+    "activeCloudAsr": "Active Cloud ASR",
+    "setActive": "Set Active",
     "asrMode": "Active ASR Mode",
     "asrModes": {
       "local": "Local Offline (whisper.cpp)",
@@ -288,6 +330,7 @@
     "mirrorsAndProxy": "Mirrors & Proxy",
     "githubMirror": "GitHub Mirror Prefix",
     "hfMirror": "Hugging Face Mirror URL",
+    "hfMirrorQuick": "Use hf-mirror.com",
     "proxyUrl": "HTTP / SOCKS5 Proxy",
     "ffmpegStatus": "FFmpeg Status",
     "ffprobeStatus": "FFprobe Status",
@@ -295,8 +338,22 @@
     "available": "Available",
     "missing": "Missing",
     "downloadAsset": "Download",
+    "downloadFfmpeg": "Download FFmpeg",
+    "downloadWhisperCli": "Download whisper-cli",
+    "downloadWhisperModel": "Download Whisper Model",
+    "downloadProgress": "{percent}%",
+    "downloadComplete": "Downloaded: {path}",
     "importLocal": "Import Local File",
-    "hardwareEncoders": "Hardware H.264 Encoders"
+    "localAssetKind": "Asset Type",
+    "localAssetPath": "Local File Path",
+    "localAssetImportBtn": "Import Asset",
+    "assetImported": "Imported: {path}",
+    "saveLocalSettings": "Save Local Whisper Settings",
+    "localWhisperSaved": "Local Whisper settings saved",
+    "saveMirrors": "Save Mirrors & Proxy",
+    "mirrorsSaved": "Mirrors and proxy saved",
+    "hardwareEncoders": "Hardware H.264 Encoders",
+    "noEncoders": "None detected"
   },
   "settings": {
     "title": "Settings",
@@ -326,6 +383,8 @@
       "graphite": "Graphite"
     },
     "customAccentHex": "Custom Hex",
+    "exportSection": "Export & Concurrency",
+    "traySection": "Window & Tray",
     "defaultExportDir": "Default Export Directory",
     "chooseDir": "Choose Folder",
     "defaultExportFormat": "Default Subtitle Format",

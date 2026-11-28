@@ -4,6 +4,16 @@
     "tagline": "轻量双语字幕生成与合成工作台",
     "statusReady": "就绪"
   },
+  "common": {
+    "cancel": "取消",
+    "confirm": "确认",
+    "dismiss": "关闭",
+    "remove": "移除",
+    "enabled": "已启用",
+    "disabled": "已停用",
+    "optional": "可选",
+    "loading": "加载中..."
+  },
   "nav": {
     "newTask": "新建任务",
     "configSection": "工作区配置",
@@ -65,7 +75,11 @@
     "startSingle": "开始生成字幕",
     "startBatch": "创建批量任务并运行",
     "probingFiles": "正在探测媒体信息...",
-    "probeSuccess": "媒体探测完成"
+    "probeSuccess": "媒体探测完成",
+    "batchName": "批次名称",
+    "batchNamePlaceholder": "可选批次名称（留空自动生成）",
+    "duration": "时长",
+    "noFilesYet": "选择媒体文件后将在此显示音轨详情与费用预估"
   },
   "batch": {
     "title": "批量任务队列",
@@ -81,6 +95,14 @@
     "styleTemplate": "选择字幕样式模板",
     "exportFormat": "字幕文件格式",
     "exportMode": "导出方式",
+    "exportTargets": {
+      "ass": "ASS 字幕文件 (.ass)",
+      "srt": "SRT 字幕文件 (.srt)",
+      "soft_sub_mkv": "合成软字幕 MKV（无损）",
+      "soft_sub_mp4": "合成软字幕 MP4 (mov_text)",
+      "hard_sub_mp4": "烧录硬字幕 MP4"
+    },
+    "exportQueued": "已提交 {count} 个后台导出任务",
     "submitExport": "提交后台导出队列",
     "openTask": "查看详情",
     "retryTask": "重试",
@@ -133,7 +155,8 @@
       "errorLog": "错误诊断（已脱敏）",
       "empty": "该节点尚未产生运行记录"
     },
-    "noTaskSelected": "请从左侧选择一个任务，或新建任务"
+    "noTaskSelected": "请从左侧选择一个任务，或新建任务",
+    "placeholderNote": "此任务的处理流程、字幕校对与样式导出工作区"
   },
   "proofread": {
     "title": "双栏字幕校对",
@@ -204,7 +227,14 @@
     "estimatedRange": "{min} – {max}",
     "actual": "{amount}",
     "tokenRange": "{min}–{max} tokens",
-    "cacheHit": "缓存命中 {percent}%"
+    "cacheHit": "缓存命中 {percent}%",
+    "promptTokens": "输入 {count}",
+    "completionTokens": "输出 {count}",
+    "reasoningTokens": "思考 {count}",
+    "cacheSavings": "节省 {amount}",
+    "stepBreakdown": "分步骤明细",
+    "estimatedTokensLabel": "预估 Token",
+    "noData": "暂无费用预估"
   },
   "presets": {
     "title": "工作流模板",
@@ -218,7 +248,12 @@
     "save": "保存模板",
     "delete": "删除模板",
     "cannotDeleteBuiltin": "内置模板不可删除",
+    "builtinReadonlyHint": "内置模板受只读保护，点击“复制为新模板”后即可自由增删或调整节点参数。",
     "addNode": "添加自定义节点",
+    "addSmartSplit": "添加智能断句",
+    "savedToast": "模板已保存",
+    "validationError": "工作流校验失败",
+    "emptyCustomNodes": "暂无自定义 LLM 节点",
     "nodeName": "节点名称",
     "nodeKind": "节点类型",
     "ioMode": "读写模式",
@@ -273,6 +308,13 @@
     "testSuccess": "连通成功",
     "testFailed": "测试失败",
     "saveProvider": "保存配置",
+    "providerSaved": "提供商配置已保存",
+    "addModel": "新增模型",
+    "removeModel": "移除模型",
+    "useAsDefault": "设为全局默认",
+    "activeDefaultBadge": "当前默认",
+    "activeCloudAsr": "当前云端 ASR",
+    "setActive": "设为当前启用",
     "asrMode": "默认语音识别轨道",
     "asrModes": {
       "local": "本地离线 (whisper.cpp)",
@@ -288,6 +330,7 @@
     "mirrorsAndProxy": "下载镜像与网络代理",
     "githubMirror": "GitHub 加速镜像前缀",
     "hfMirror": "Hugging Face 镜像地址",
+    "hfMirrorQuick": "一键填入 hf-mirror.com",
     "proxyUrl": "HTTP / SOCKS5 代理",
     "ffmpegStatus": "FFmpeg 状态",
     "ffprobeStatus": "FFprobe 状态",
@@ -295,8 +338,22 @@
     "available": "可用",
     "missing": "未检测到",
     "downloadAsset": "按需下载",
+    "downloadFfmpeg": "下载 FFmpeg",
+    "downloadWhisperCli": "下载 whisper-cli",
+    "downloadWhisperModel": "下载 Whisper 模型",
+    "downloadProgress": "{percent}%",
+    "downloadComplete": "已下载至：{path}",
     "importLocal": "手动导入本地文件",
-    "hardwareEncoders": "可用 H.264 硬件编码器"
+    "localAssetKind": "资产类型",
+    "localAssetPath": "本地文件路径",
+    "localAssetImportBtn": "导入并注册",
+    "assetImported": "已导入：{path}",
+    "saveLocalSettings": "保存本地 Whisper 设置",
+    "localWhisperSaved": "本地 Whisper 设置已保存",
+    "saveMirrors": "保存镜像与代理",
+    "mirrorsSaved": "镜像与代理设置已保存",
+    "hardwareEncoders": "可用 H.264 硬件编码器",
+    "noEncoders": "暂无可用硬件编码器"
   },
   "settings": {
     "title": "应用设置",
@@ -326,6 +383,8 @@
       "graphite": "石墨灰"
     },
     "customAccentHex": "自定义色值",
+    "exportSection": "导出与并发配置",
+    "traySection": "窗口与托盘",
     "defaultExportDir": "默认导出目录",
     "chooseDir": "选择目录",
     "defaultExportFormat": "默认字幕导出格式",

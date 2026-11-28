@@ -1,0 +1,213 @@
+import type {
+  Currency,
+  CurrencyAmount,
+  NodeStatus,
+  PipelineNode,
+  TaskCostSummary,
+  TaskRecord,
+  TaskStatus,
+} from '@/bindings';
+
+export function fileBasename(filePath: string): string {
+  const parts = filePath.split(/[/\\]/).filter(Boolean);
+  return parts.at(-1) || filePath;
+}
+
+export function currencySymbol(currency: Currency): string {
+  return currency === 'cny' ? '¥' : '$';
+}
+
+/**
+ * Formats currency values while preserving precision for sub-cent LLM / ASR estimates.
+ */
+export function formatCurrency(amount: number, currency: Currency): string {
+  const sym = currencySymbol(currency);
+  const abs = Math.abs(amount);
+  if (abs === 0) {
+    return `${sym}0.00`;
+  }
+  if (abs < 0.01) {
+    return `${sym}${amount.toFixed(5)}`;
+  }
+  if (abs < 1) {
+    return `${sym}${amount.toFixed(4)}`;
+  }
+  return `${sym}${amount.toFixed(2)}`;
+}
+
+/**
+ * Formats media duration in `MM:SS` or `HH:MM:SS` for tabular display.
+ */
+export function formatMediaDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hours > 0) {
+    return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+  }
+  return `${pad(minutes)}:${pad(seconds)}`;
+}
+
+export function formatStepDuration(ms: number): string {
+  if (ms < 1000) {
+    return `${Math.round(ms)} ms`;
+  }
+  return `${(ms / 1000).toFixed(2)} s`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes <= 0) {
+    return '0 B';
+  }
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val < 10 && idx > 0 ? val.toFixed(1) : Math.round(val)} ${units[idx]}`;
+}
+
+export function formatTokenCount(tokens: number): string {
+  return Math.max(0, Math.round(tokens)).toLocaleString('en-US');
+}
+
+export function formatPercent(ratio: number): string {
+  const pct = Math.min(100, Math.max(0, ratio * 100));
+  return Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
+}
+
+const STATUS_TONE_CLASSES: Record<TaskStatus | NodeStatus, string> = {
+  pending: 'bg-surface-muted text-ink-secondary border-hairline',
+  running: 'bg-accent-soft text-ink border-transparent',
+  paused: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/25',
+  awaiting_review: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/25',
+  completed: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/25',
+  failed: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/25',
+  cancelled: 'bg-surface-muted text-ink-muted border-hairline',
+  skipped: 'bg-surface-muted text-ink-muted border-hairline',
+  invalidated: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/25',
+};
+
+export function statusBadgeClass(status: TaskStatus | NodeStatus): string {
+  return STATUS_TONE_CLASSES[status] ?? STATUS_TONE_CLASSES.pending;
+}
+
+const BUILTIN_NODE_I18N_KEYS: Record<string, string> = {
+  extract_audio: 'workflow.node.extract_audio',
+  asr: 'workflow.node.asr',
+  smart_split: 'workflow.node.smart_split',
+  proofread_source: 'workflow.node.proofread',
+  translate: 'workflow.node.translate',
+  reflection_translate: 'workflow.node.reflection_translate',
+};
+
+export function resolveStepI18nKey(
+  nodeId: string,
+  nodes?: PipelineNode[],
+): string | null {
+  const matched = nodes?.find((n) => n.id === nodeId);
+  if (matched?.i18n_key) {
+    return matched.i18n_key;
+  }
+  return BUILTIN_NODE_I18N_KEYS[nodeId] ?? null;
+}
+
+export function sumEstimatedTokens(summary: TaskCostSummary): { min: number; max: number } {
+  let min = 0;
+  let max = 0;
+  for (const step of summary.steps) {
+    min += step.estimated_tokens_min ?? 0;
+    max += step.estimated_tokens_max ?? 0;
+  }
+  return { min, max };
+}
+
+export interface BatchAggregateStats {
+  totalsByCurrency: CurrencyAmount[];
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalEstimatedTokensMax: number;
+  hasActualSpend: boolean;
+}
+
+/**
+ * Aggregates estimated/actual currency amounts and token counts across all tasks in a batch.
+ */
+export function aggregateBatchStats(
+  tasks: TaskRecord[],
+  usdToCnyRate: number | null,
+): BatchAggregateStats {
+  const byCurr = new Map<Currency, CurrencyAmount>();
+  const ensureCurr = (currency: Currency): CurrencyAmount => {
+    let entry = byCurr.get(currency);
+    if (!entry) {
+      entry = {
+        currency,
+        estimated_min: 0,
+        estimated_max: 0,
+        actual_spent: 0,
+        cache_savings: 0,
+      };
+      byCurr.set(currency, entry);
+    }
+    return entry;
+  };
+
+  let totalPromptTokens = 0;
+  let totalCompletionTokens = 0;
+  let totalEstimatedTokensMax = 0;
+  let hasActualSpend = false;
+
+  for (const task of tasks) {
+    const summary = task.cost_summary;
+    if (!summary) {
+      continue;
+    }
+    totalPromptTokens += summary.total_usage.prompt_tokens;
+    totalCompletionTokens += summary.total_usage.completion_tokens;
+    for (const step of summary.steps) {
+      totalEstimatedTokensMax += step.estimated_tokens_max ?? 0;
+    }
+    for (const amt of summary.totals_by_currency) {
+      const target = ensureCurr(amt.currency);
+      target.estimated_min += amt.estimated_min;
+      target.estimated_max += amt.estimated_max;
+      target.actual_spent += amt.actual_spent;
+      target.cache_savings += amt.cache_savings;
+      if (amt.actual_spent > 0) {
+        hasActualSpend = true;
+      }
+    }
+  }
+
+  let totalsByCurrency = Array.from(byCurr.values());
+  if (usdToCnyRate && usdToCnyRate > 0 && totalsByCurrency.length > 0) {
+    const converted: CurrencyAmount = {
+      currency: 'cny',
+      estimated_min: 0,
+      estimated_max: 0,
+      actual_spent: 0,
+      cache_savings: 0,
+    };
+    for (const item of totalsByCurrency) {
+      const mult = item.currency === 'usd' ? usdToCnyRate : 1;
+      converted.estimated_min += item.estimated_min * mult;
+      converted.estimated_max += item.estimated_max * mult;
+      converted.actual_spent += item.actual_spent * mult;
+      converted.cache_savings += item.cache_savings * mult;
+    }
+    totalsByCurrency = [converted];
+  }
+
+  return {
+    totalsByCurrency,
+    totalPromptTokens,
+    totalCompletionTokens,
+    totalEstimatedTokensMax,
+    hasActualSpend,
+  };
+}
