@@ -1,0 +1,575 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "en-zh",
+      "description": "English cloud-native technical talk with terminology and seeded ASR homophone typos to Simplified Chinese",
+      "source_language": "en",
+      "target_language": "zh-CN",
+      "global_context": "Cloud-native systems engineering talk. Keep these exact technical terms verbatim in both English proofreading and Simplified Chinese subtitles: Kubernetes, Prometheus, Zero-Copy, GPU.",
+      "required_glossary": [
+        "Kubernetes",
+        "Prometheus",
+        "Zero-Copy",
+        "GPU"
+      ],
+      "typo_checkpoints": [
+        {
+          "raw_typo": "Cube Netties",
+          "expected_fix": "Kubernetes"
+        },
+        {
+          "raw_typo": "Prometheous",
+          "expected_fix": "Prometheus"
+        },
+        {
+          "raw_typo": "zero coffee",
+          "expected_fix": "Zero-Copy"
+        },
+        {
+          "raw_typo": "Gee Pee You",
+          "expected_fix": "GPU"
+        }
+      ],
+      "seed_cues": [
+        {
+          "id": 1,
+          "start_ms": 400,
+          "end_ms": 2700,
+          "source_text": "Welcome to today's Cube Netties cluster talk."
+        },
+        {
+          "id": 2,
+          "start_ms": 2800,
+          "end_ms": 5200,
+          "source_text": "We collect metrics with Prometheous every second."
+        },
+        {
+          "id": 3,
+          "start_ms": 5300,
+          "end_ms": 7700,
+          "source_text": "Our new network path uses zero coffee buffers."
+        },
+        {
+          "id": 4,
+          "start_ms": 7800,
+          "end_ms": 10200,
+          "source_text": "That avoids extra copies before Gee Pee You tasks."
+        },
+        {
+          "id": 5,
+          "start_ms": 10300,
+          "end_ms": 12600,
+          "source_text": "Watch tail latency drop during heavy traffic bursts."
+        },
+        {
+          "id": 6,
+          "start_ms": 12700,
+          "end_ms": 14800,
+          "source_text": "Let us inspect the live cluster metrics now."
+        }
+      ],
+      "reference_translations": [
+        {
+          "id": 1,
+          "text": "欢迎来到 Kubernetes 集群分享。"
+        },
+        {
+          "id": 2,
+          "text": "每秒通过 Prometheus 采集指标。"
+        },
+        {
+          "id": 3,
+          "text": "新路径采用 Zero-Copy 缓冲。"
+        },
+        {
+          "id": 4,
+          "text": "减少 GPU 任务前额外拷贝。"
+        },
+        {
+          "id": 5,
+          "text": "高并发突发时尾部延迟更低。"
+        },
+        {
+          "id": 6,
+          "text": "现在查看实时集群指标。"
+        }
+      ]
+    },
+    {
+      "id": "ja-zh",
+      "description": "Japanese colloquial dialogue and idioms with glossary terms and homophone typos to Simplified Chinese",
+      "source_language": "ja",
+      "target_language": "zh-CN",
+      "global_context": "Two developers chatting casually during a Tokyo trip. Fix Japanese homophone ASR errors and preserve these exact glossary terms in Simplified Chinese subtitles: FFmpeg=FFmpeg, GitHub=GitHub, 新幹線=新干线, 秋葉原=秋叶原.",
+      "required_glossary": [
+        "FFmpeg",
+        "GitHub",
+        "新干线",
+        "秋叶原"
+      ],
+      "typo_checkpoints": [
+        {
+          "raw_typo": "新幹船",
+          "expected_fix": "新幹線"
+        },
+        {
+          "raw_typo": "秋場原",
+          "expected_fix": "秋葉原"
+        },
+        {
+          "raw_typo": "一隻二鳥",
+          "expected_fix": "一石二鳥"
+        },
+        {
+          "raw_typo": "航海",
+          "expected_fix": "公開"
+        }
+      ],
+      "seed_cues": [
+        {
+          "id": 1,
+          "start_ms": 500,
+          "end_ms": 3000,
+          "source_text": "昨日の朝、新幹船で東京に着いたよ。"
+        },
+        {
+          "id": 2,
+          "start_ms": 3100,
+          "end_ms": 5600,
+          "source_text": "午後から秋場原でパーツを見に行こう。"
+        },
+        {
+          "id": 3,
+          "start_ms": 5700,
+          "end_ms": 8200,
+          "source_text": "移動中にFFmpegの検証も済ませたんだ。"
+        },
+        {
+          "id": 4,
+          "start_ms": 8300,
+          "end_ms": 10800,
+          "source_text": "それなら遊びと仕事で一隻二鳥だね。"
+        },
+        {
+          "id": 5,
+          "start_ms": 10900,
+          "end_ms": 13400,
+          "source_text": "修正コードはもうGitHubに航海したよ。"
+        },
+        {
+          "id": 6,
+          "start_ms": 13500,
+          "end_ms": 15800,
+          "source_text": "じゃ、駅で合流してから打ち合わせしよう。"
+        }
+      ],
+      "reference_translations": [
+        {
+          "id": 1,
+          "text": "昨天早上我坐新干线到东京了。"
+        },
+        {
+          "id": 2,
+          "text": "下午去秋叶原逛逛硬件配件吧。"
+        },
+        {
+          "id": 3,
+          "text": "路上我还顺便测完了 FFmpeg。"
+        },
+        {
+          "id": 4,
+          "text": "这样游玩工作两不误，一举两得呢。"
+        },
+        {
+          "id": 5,
+          "text": "修复代码我已经发到 GitHub 上了。"
+        },
+        {
+          "id": 6,
+          "text": "那我们先在车站碰头再聊。"
+        }
+      ]
+    },
+    {
+      "id": "zh-en",
+      "description": "Simplified Chinese software tutorial narration with ASR homophone typos to concise English",
+      "source_language": "zh-CN",
+      "target_language": "en",
+      "global_context": "Video tutorial explaining mini-sub-tran architecture. Fix Chinese ASR homophone errors in source text and keep these exact English terms in the English translation: Rust, FFmpeg, Whisper, JSON.",
+      "required_glossary": [
+        "Rust",
+        "FFmpeg",
+        "Whisper",
+        "JSON"
+      ],
+      "typo_checkpoints": [
+        {
+          "raw_typo": "音鬼",
+          "expected_fix": "音轨"
+        },
+        {
+          "raw_typo": "段句",
+          "expected_fix": "断句"
+        },
+        {
+          "raw_typo": "校队",
+          "expected_fix": "校对"
+        },
+        {
+          "raw_typo": "硬字暮",
+          "expected_fix": "硬字幕"
+        }
+      ],
+      "seed_cues": [
+        {
+          "id": 1,
+          "start_ms": 400,
+          "end_ms": 2900,
+          "source_text": "本教程演示如何用 Rust 打造轻量字幕工具。"
+        },
+        {
+          "id": 2,
+          "start_ms": 3000,
+          "end_ms": 5600,
+          "source_text": "第一步先调用 FFmpeg 提取视频里的音鬼。"
+        },
+        {
+          "id": 3,
+          "start_ms": 5700,
+          "end_ms": 8300,
+          "source_text": "接着使用 Whisper 完成识别并智能段句。"
+        },
+        {
+          "id": 4,
+          "start_ms": 8400,
+          "end_ms": 11000,
+          "source_text": "每个步骤都会输出严格对齐的 JSON 数据。"
+        },
+        {
+          "id": 5,
+          "start_ms": 11100,
+          "end_ms": 13600,
+          "source_text": "你可以在双栏表格里快速校队时间轴。"
+        },
+        {
+          "id": 6,
+          "start_ms": 13700,
+          "end_ms": 16200,
+          "source_text": "最后一键压制画面清晰的硬字暮视频。"
+        }
+      ],
+      "reference_translations": [
+        {
+          "id": 1,
+          "text": "This guide builds a subtitle tool in Rust."
+        },
+        {
+          "id": 2,
+          "text": "First, FFmpeg extracts the audio track."
+        },
+        {
+          "id": 3,
+          "text": "Next, Whisper transcribes and splits lines."
+        },
+        {
+          "id": 4,
+          "text": "Every step outputs aligned JSON data."
+        },
+        {
+          "id": 5,
+          "text": "Review timelines in the dual-column editor."
+        },
+        {
+          "id": 6,
+          "text": "Finally, burn crisp subtitles into video."
+        }
+      ]
+    },
+    {
+      "id": "en-ja",
+      "description": "English media engineering briefing with ASR homophone typos to concise Japanese",
+      "source_language": "en",
+      "target_language": "ja",
+      "global_context": "Media tooling engineering briefing. Keep these exact English terms in both English proofreading and Japanese subtitles: FFmpeg, Whisper, Rust, GPU.",
+      "required_glossary": [
+        "FFmpeg",
+        "Whisper",
+        "Rust",
+        "GPU"
+      ],
+      "typo_checkpoints": [
+        {
+          "raw_typo": "FF mpeg",
+          "expected_fix": "FFmpeg"
+        },
+        {
+          "raw_typo": "wisper",
+          "expected_fix": "Whisper"
+        },
+        {
+          "raw_typo": "gee pee you",
+          "expected_fix": "GPU"
+        },
+        {
+          "raw_typo": "cash",
+          "expected_fix": "cache"
+        }
+      ],
+      "seed_cues": [
+        {
+          "id": 1,
+          "start_ms": 400,
+          "end_ms": 2900,
+          "source_text": "First, FF mpeg extracts a clean mono audio track."
+        },
+        {
+          "id": 2,
+          "start_ms": 3000,
+          "end_ms": 5600,
+          "source_text": "Then wisper generates accurate word timestamps."
+        },
+        {
+          "id": 3,
+          "start_ms": 5700,
+          "end_ms": 8300,
+          "source_text": "Our core pipeline runs on Rust with low memory."
+        },
+        {
+          "id": 4,
+          "start_ms": 8400,
+          "end_ms": 11000,
+          "source_text": "Repeated runs reuse the local disk cash."
+        },
+        {
+          "id": 5,
+          "start_ms": 11100,
+          "end_ms": 13700,
+          "source_text": "Hardware encoding offloads burn-in to your gee pee you."
+        },
+        {
+          "id": 6,
+          "start_ms": 13800,
+          "end_ms": 16200,
+          "source_text": "Preview the final frame before exporting."
+        }
+      ],
+      "reference_translations": [
+        {
+          "id": 1,
+          "text": "まず FFmpeg で音声を抽出します。"
+        },
+        {
+          "id": 2,
+          "text": "次に Whisper が単語時刻を生成。"
+        },
+        {
+          "id": 3,
+          "text": "中核処理は省メモリな Rust です。"
+        },
+        {
+          "id": 4,
+          "text": "再実行時はキャッシュを使います。"
+        },
+        {
+          "id": 5,
+          "text": "ハードウェア出力は GPU で高速化。"
+        },
+        {
+          "id": 6,
+          "text": "書き出し前にプレビューを確認します。"
+        }
+      ]
+    },
+    {
+      "id": "en-ko",
+      "description": "English workflow walkthrough with ASR homophone typos to concise Korean",
+      "source_language": "en",
+      "target_language": "ko",
+      "global_context": "Developer product walkthrough. Keep these exact English terms in both English proofreading and Korean subtitles: FFmpeg, Whisper, Docker, JSON.",
+      "required_glossary": [
+        "FFmpeg",
+        "Whisper",
+        "Docker",
+        "JSON"
+      ],
+      "typo_checkpoints": [
+        {
+          "raw_typo": "FF mpeg",
+          "expected_fix": "FFmpeg"
+        },
+        {
+          "raw_typo": "wisper",
+          "expected_fix": "Whisper"
+        },
+        {
+          "raw_typo": "dock her",
+          "expected_fix": "Docker"
+        },
+        {
+          "raw_typo": "Jason",
+          "expected_fix": "JSON"
+        }
+      ],
+      "seed_cues": [
+        {
+          "id": 1,
+          "start_ms": 400,
+          "end_ms": 2900,
+          "source_text": "Deploy the worker inside a dock her container."
+        },
+        {
+          "id": 2,
+          "start_ms": 3000,
+          "end_ms": 5600,
+          "source_text": "Use FF mpeg to probe every incoming video stream."
+        },
+        {
+          "id": 3,
+          "start_ms": 5700,
+          "end_ms": 8300,
+          "source_text": "Run wisper locally for offline speech recognition."
+        },
+        {
+          "id": 4,
+          "start_ms": 8400,
+          "end_ms": 11000,
+          "source_text": "Each transform step validates a strict Jason schema."
+        },
+        {
+          "id": 5,
+          "start_ms": 11100,
+          "end_ms": 13700,
+          "source_text": "Two-pass reflection keeps subtitle lines concise."
+        },
+        {
+          "id": 6,
+          "start_ms": 13800,
+          "end_ms": 16200,
+          "source_text": "Export bilingual subtitles with one click."
+        }
+      ],
+      "reference_translations": [
+        {
+          "id": 1,
+          "text": "Docker 컨테이너에서 실행합니다."
+        },
+        {
+          "id": 2,
+          "text": "FFmpeg로 영상을 분석합니다."
+        },
+        {
+          "id": 3,
+          "text": "로컬 Whisper로 인식합니다."
+        },
+        {
+          "id": 4,
+          "text": "단계마다 JSON을 검증합니다."
+        },
+        {
+          "id": 5,
+          "text": "이중 검토로 간결하게 번역합니다."
+        },
+        {
+          "id": 6,
+          "text": "한 번에 이중 자막을 내보내세요."
+        }
+      ]
+    },
+    {
+      "id": "en-es",
+      "description": "English video localization demo with ASR homophone typos to concise Spanish",
+      "source_language": "en",
+      "target_language": "es",
+      "global_context": "Engineering demo on automated video localization. Keep these exact English technical terms verbatim in both English proofreading and Spanish subtitles: Kubernetes, FFmpeg, Whisper, GPU.",
+      "required_glossary": [
+        "Kubernetes",
+        "FFmpeg",
+        "Whisper",
+        "GPU"
+      ],
+      "typo_checkpoints": [
+        {
+          "raw_typo": "Cube Netties",
+          "expected_fix": "Kubernetes"
+        },
+        {
+          "raw_typo": "FF mpeg",
+          "expected_fix": "FFmpeg"
+        },
+        {
+          "raw_typo": "wisper",
+          "expected_fix": "Whisper"
+        },
+        {
+          "raw_typo": "gee pee you",
+          "expected_fix": "GPU"
+        }
+      ],
+      "seed_cues": [
+        {
+          "id": 1,
+          "start_ms": 400,
+          "end_ms": 2900,
+          "source_text": "Our Cube Netties cluster schedules media jobs."
+        },
+        {
+          "id": 2,
+          "start_ms": 3000,
+          "end_ms": 5600,
+          "source_text": "First, FF mpeg normalizes the audio track."
+        },
+        {
+          "id": 3,
+          "start_ms": 5700,
+          "end_ms": 8300,
+          "source_text": "Next, wisper produces timed source captions."
+        },
+        {
+          "id": 4,
+          "start_ms": 8400,
+          "end_ms": 11000,
+          "source_text": "We accelerate encoding on a dedicated gee pee you."
+        },
+        {
+          "id": 5,
+          "start_ms": 11100,
+          "end_ms": 13700,
+          "source_text": "Subtitles stay readable without exceeding line limits."
+        },
+        {
+          "id": 6,
+          "start_ms": 13800,
+          "end_ms": 16200,
+          "source_text": "Verify the rendered frame before final delivery."
+        }
+      ],
+      "reference_translations": [
+        {
+          "id": 1,
+          "text": "Nuestro clúster Kubernetes programa tareas."
+        },
+        {
+          "id": 2,
+          "text": "Primero, FFmpeg normaliza la pista de audio."
+        },
+        {
+          "id": 3,
+          "text": "Luego, Whisper genera subtítulos con tiempos."
+        },
+        {
+          "id": 4,
+          "text": "Aceleramos el renderizado con una GPU."
+        },
+        {
+          "id": 5,
+          "text": "Los subtítulos respetan el límite de línea."
+        },
+        {
+          "id": 6,
+          "text": "Revisa el fotograma antes de exportar."
+        }
+      ]
+    }
+  ]
+}
