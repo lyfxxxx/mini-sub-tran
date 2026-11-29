@@ -2,10 +2,10 @@ use chrono::Utc;
 use mini_sub_core::{
     aggregate_batch_cost, burn_hardsub, compute_actual_asr_step_cost, compute_actual_step_cost,
     compute_node_config_hash, detect_available_encoders, evaluate_subtitle_quality, extract_audio,
-    extract_frame, mux_softsub, noop_event_sink, probe_media, render_ass_frame_preview,
-    resolve_default_cjk_font, resolve_system_ffmpeg, resolve_system_ffprobe, sanitize_secret_text,
-    serialize_ass, serialize_srt, strip_markdown_fences, AppDatabase, AsrMode, AsrPricingMode,
-    AsrProviderConfig, CancellationToken, ChatMessage, Currency, EventSink, HardwareEncoder,
+    extract_frame, mux_softsub, probe_media, render_ass_frame_preview, resolve_default_cjk_font,
+    resolve_system_ffmpeg, resolve_system_ffprobe, sanitize_secret_text, serialize_ass,
+    serialize_srt, strip_markdown_fences, AppDatabase, AsrMode, AsrPricingMode, AsrProviderConfig,
+    CancellationToken, ChatMessage, Currency, CurrencyAmount, EventSink, HardwareEncoder,
     InMemorySecretStore, LlmClient, LlmModelConfig, LlmProviderConfig, LocalAsrBackend,
     LocalAsrConfig, ModelPricing, NodeRunRecord, NodeStatus, PipelineEvent, PipelineNode,
     PipelineRunner, PriceState, SecretStore, StepCostSummary, SubtitleCue, SubtitleDocument,
@@ -182,16 +182,21 @@ impl LiveEnvConfig {
             "LIVE_LLM_MODEL is required (copy .env.live.example to .env.live.local or set env var)",
         );
 
-        let price_in = get_var("LIVE_LLM_PRICE_IN").and_then(|v| v.parse::<f64>().ok());
-        let price_cached = get_var("LIVE_LLM_PRICE_CACHED_IN").and_then(|v| v.parse::<f64>().ok());
-        let price_out = get_var("LIVE_LLM_PRICE_OUT").and_then(|v| v.parse::<f64>().ok());
+        let price_in = parse_optional_env_price("LIVE_LLM_PRICE_IN", get_var("LIVE_LLM_PRICE_IN"));
+        let price_cached = parse_optional_env_price(
+            "LIVE_LLM_PRICE_CACHED_IN",
+            get_var("LIVE_LLM_PRICE_CACHED_IN"),
+        );
+        let price_out =
+            parse_optional_env_price("LIVE_LLM_PRICE_OUT", get_var("LIVE_LLM_PRICE_OUT"));
         let currency = match get_var("LIVE_LLM_CURRENCY")
             .unwrap_or_else(|| "usd".to_string())
             .to_ascii_lowercase()
             .as_str()
         {
+            "usd" => Currency::Usd,
             "cny" => Currency::Cny,
-            _ => Currency::Usd,
+            other => panic!("unsupported LIVE_LLM_CURRENCY='{other}' (expected 'usd' or 'cny')"),
         };
         let llm_pricing = if price_in.is_some() || price_out.is_some() {
             Some(ModelPricing {
@@ -304,7 +309,7 @@ struct JudgeScores {
     conciseness: f64,
     terminology: f64,
     #[serde(default)]
-    notes: String,
+    notes: Option<String>,
 }
 
 impl JudgeScores {
@@ -339,8 +344,20 @@ struct JudgeComparisonResult {
     two_pass_scores: JudgeScores,
     single_pass_cost: StepCostSummary,
     two_pass_usage: TokenUsage,
-    two_pass_cost: Option<f64>,
+    two_pass_cost: Option<StepCostSummary>,
     judge_usage: TokenUsage,
+}
+
+fn parse_optional_env_price(name: &str, raw: Option<String>) -> Option<f64> {
+    let text = raw?;
+    let parsed: f64 = text
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid float for {name}='{text}': {err}"));
+    assert!(
+        parsed.is_finite() && parsed >= 0.0,
+        "{name} must be a finite non-negative number, got '{text}'"
+    );
+    Some(parsed)
 }
 
 fn repo_root() -> PathBuf {
@@ -362,35 +379,75 @@ fn load_golden_dataset() -> GoldenDataset {
         .unwrap_or_else(|err| panic!("failed to parse golden dataset {}: {err}", path.display()))
 }
 
-fn read_env_file_map(path: &Path) -> HashMap<String, String> {
+fn strip_unquoted_inline_comment(raw_val: &str) -> &str {
+    let trimmed_start = raw_val.trim_start();
+    let mut in_quote: Option<char> = None;
+    let mut just_closed_quote = false;
+    let mut prev_was_ws = true;
+
+    for (idx, ch) in trimmed_start.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+                just_closed_quote = true;
+                prev_was_ws = false;
+            }
+            continue;
+        }
+
+        if ch == '#' && (prev_was_ws || just_closed_quote) {
+            return &trimmed_start[..idx];
+        }
+        if idx == 0 && (ch == '"' || ch == '\'') {
+            in_quote = Some(ch);
+            prev_was_ws = false;
+        } else {
+            prev_was_ws = ch.is_whitespace();
+            if !ch.is_whitespace() {
+                just_closed_quote = false;
+            }
+        }
+    }
+
+    trimmed_start
+}
+
+fn parse_env_lines(raw: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Ok(raw) = fs::read_to_string(path) else {
-        return map;
-    };
     for raw_line in raw.lines() {
         let mut line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(after) = line.strip_prefix("export ") {
-            line = after.trim();
+        if let Some(after) = line.strip_prefix("export") {
+            if after.starts_with(char::is_whitespace) {
+                line = after.trim_start();
+            }
         }
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
         let key = k.trim();
-        let mut val = v.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = strip_unquoted_inline_comment(v).trim();
         if val.len() >= 2
             && ((val.starts_with('"') && val.ends_with('"'))
                 || (val.starts_with('\'') && val.ends_with('\'')))
         {
             val = &val[1..val.len() - 1];
         }
-        if !key.is_empty() {
-            map.insert(key.to_string(), val.to_string());
-        }
+        map.insert(key.to_string(), val.to_string());
     }
     map
+}
+
+fn read_env_file_map(path: &Path) -> HashMap<String, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => parse_env_lines(&raw),
+        Err(_) => HashMap::new(),
+    }
 }
 
 fn run_sync_tool(bin: &Path, args: &[&str]) -> std::process::Output {
@@ -768,6 +825,23 @@ fn collect_event_sink() -> (Arc<Mutex<Vec<String>>>, EventSink) {
     (logs, sink)
 }
 
+fn parse_judge_pair_json(raw: &str) -> RawJudgePair {
+    let cleaned = strip_markdown_fences(raw);
+    if let Ok(parsed) = serde_json::from_str::<RawJudgePair>(cleaned) {
+        return parsed;
+    }
+    if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if start < end {
+            let slice = &cleaned[start..=end];
+            if let Ok(parsed) = serde_json::from_str::<RawJudgePair>(slice) {
+                return parsed;
+            }
+        }
+    }
+    let err = serde_json::from_str::<RawJudgePair>(cleaned).unwrap_err();
+    panic!("failed to parse LLM-as-a-Judge JSON ({err}): {cleaned}");
+}
+
 async fn run_llm_judge_comparison(
     client: &LlmClient,
     cfg: &LiveEnvConfig,
@@ -842,18 +916,14 @@ async fn run_llm_judge_comparison(
         .chat_json(messages, 0.1, false, CancellationToken::new())
         .await
         .expect("LLM-as-a-Judge call should succeed");
-    let cleaned = strip_markdown_fences(&raw_judge);
-    let parsed: RawJudgePair = serde_json::from_str(cleaned)
-        .unwrap_or_else(|err| panic!("failed to parse LLM-as-a-Judge JSON ({err}): {cleaned}"));
+    let parsed = parse_judge_pair_json(&raw_judge);
     parsed.candidate_a.validate("single_pass");
     parsed.candidate_b.validate("two_pass_reflection");
 
     let two_pass_usage = two_pass_run
         .and_then(|r| r.usage.clone())
         .unwrap_or_default();
-    let two_pass_cost = two_pass_run
-        .and_then(|r| r.cost_summary.as_ref())
-        .and_then(|c| c.actual_cost);
+    let two_pass_cost = two_pass_run.and_then(|r| r.cost_summary.clone());
 
     JudgeComparisonResult {
         single_pass_scores: parsed.candidate_a,
@@ -894,19 +964,15 @@ fn format_cost_value(cost_summary: Option<&StepCostSummary>) -> String {
     }
 }
 
-fn format_task_totals(cost: &TaskCostSummary) -> String {
-    let cache_str = cost
-        .overall_cache_hit_rate
-        .map(|r| format!("{:.1}%", r * 100.0))
-        .unwrap_or_else(|| "N/A".to_string());
-    let currency_str = if cost.totals_by_currency.is_empty() {
-        if cost.has_unconfigured_pricing {
+fn format_currency_totals(totals: &[CurrencyAmount], has_unconfigured_pricing: bool) -> String {
+    if totals.is_empty() {
+        if has_unconfigured_pricing {
             "Unconfigured pricing".to_string()
         } else {
             "LocalFree".to_string()
         }
     } else {
-        cost.totals_by_currency
+        totals
             .iter()
             .map(|c| {
                 let tag = match c.currency {
@@ -920,7 +986,16 @@ fn format_task_totals(cost: &TaskCostSummary) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ")
-    };
+    }
+}
+
+fn format_task_totals(cost: &TaskCostSummary) -> String {
+    let cache_str = cost
+        .overall_cache_hit_rate
+        .map(|r| format!("{:.1}%", r * 100.0))
+        .unwrap_or_else(|| "N/A".to_string());
+    let currency_str =
+        format_currency_totals(&cost.totals_by_currency, cost.has_unconfigured_pricing);
 
     format!(
         "prompt={}, completion={}, cached={}, reasoning={}, cache_hit_rate={}, spend=[{}]",
@@ -1000,10 +1075,6 @@ fn append_judge_markdown(out: &mut String, j: &JudgeComparisonResult) {
         sp_usage.map(|u| u.completion_tokens).unwrap_or(0),
         format_cost_value(Some(&j.single_pass_cost))
     );
-    let tp_cost_str = j
-        .two_pass_cost
-        .map(|c| format!("{c:.6}"))
-        .unwrap_or_else(|| "Unconfigured".to_string());
     let _ = writeln!(
         out,
         "| TwoPassReflection | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {} / {} | {} |",
@@ -1014,13 +1085,14 @@ fn append_judge_markdown(out: &mut String, j: &JudgeComparisonResult) {
         tp.mean(),
         j.two_pass_usage.prompt_tokens,
         j.two_pass_usage.completion_tokens,
-        tp_cost_str
+        format_cost_value(j.two_pass_cost.as_ref())
     );
-    if !sp.notes.is_empty() || !tp.notes.is_empty() {
+    let sp_notes = sp.notes.as_deref().map(str::trim).unwrap_or("");
+    let tp_notes = tp.notes.as_deref().map(str::trim).unwrap_or("");
+    if !sp_notes.is_empty() || !tp_notes.is_empty() {
         let _ = writeln!(
             out,
-            "- Judge Notes: SinglePass=`{}` | TwoPassReflection=`{}`",
-            sp.notes, tp.notes
+            "- Judge Notes: SinglePass=`{sp_notes}` | TwoPassReflection=`{tp_notes}`"
         );
     }
     let _ = writeln!(
@@ -1192,6 +1264,64 @@ fn golden_multilang_dataset_matches_schema_and_covers_six_directions() {
             "missing required direction '{required}' in golden_multilang.json"
         );
     }
+}
+
+#[test]
+fn env_file_parser_strips_inline_comments_and_preserves_quoted_hashes() {
+    let raw = "\
+# Leading comment
+LIVE_ENABLE_LLM_JUDGE=1 # judge
+LIVE_LLM_MODEL=\"gpt-4o-mini\" # fast
+LIVE_LLM_BASE_URL='https://api.example.com/v1'#tight comment
+export   LIVE_LLM_API_KEY=\"sk-hash#inside-quotes\" # trailing comment
+LIVE_SINGLE_HASH='value#kept' # trailing
+LIVE_EMPTY_WITH_COMMENT=# empty
+LIVE_VIDEO_PATH=\"C:\\Users\\demo\\clip.mp4\" # windows path
+";
+    let parsed = parse_env_lines(raw);
+    assert_eq!(
+        parsed.get("LIVE_ENABLE_LLM_JUDGE").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        parsed.get("LIVE_LLM_MODEL").map(String::as_str),
+        Some("gpt-4o-mini")
+    );
+    assert_eq!(
+        parsed.get("LIVE_LLM_BASE_URL").map(String::as_str),
+        Some("https://api.example.com/v1")
+    );
+    assert_eq!(
+        parsed.get("LIVE_LLM_API_KEY").map(String::as_str),
+        Some("sk-hash#inside-quotes")
+    );
+    assert_eq!(
+        parsed.get("LIVE_SINGLE_HASH").map(String::as_str),
+        Some("value#kept")
+    );
+    assert_eq!(
+        parsed.get("LIVE_EMPTY_WITH_COMMENT").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        parsed.get("LIVE_VIDEO_PATH").map(String::as_str),
+        Some("C:\\Users\\demo\\clip.mp4")
+    );
+}
+
+#[test]
+fn judge_json_parser_handles_fences_null_notes_and_surrounding_prose() {
+    let null_notes_raw = "```json\n{\"candidate_a\":{\"fidelity\":4,\"fluency\":4,\"conciseness\":4,\"terminology\":5,\"notes\":null},\"candidate_b\":{\"fidelity\":5,\"fluency\":5,\"conciseness\":4,\"terminology\":5}}\n```";
+    let parsed_a = parse_judge_pair_json(null_notes_raw);
+    assert_eq!(parsed_a.candidate_a.notes, None);
+    assert_eq!(parsed_a.candidate_b.notes, None);
+    parsed_a.candidate_a.validate("a");
+    parsed_a.candidate_b.validate("b");
+
+    let prose_wrapped_raw = "Here is the evaluation:\n{\"candidate_a\":{\"fidelity\":3.5,\"fluency\":4,\"conciseness\":4,\"terminology\":4,\"notes\":\"ok\"},\"candidate_b\":{\"fidelity\":5,\"fluency\":5,\"conciseness\":5,\"terminology\":5,\"notes\":\"great\"}}\nDone.";
+    let parsed_b = parse_judge_pair_json(prose_wrapped_raw);
+    assert_eq!(parsed_b.candidate_a.notes.as_deref(), Some("ok"));
+    assert_eq!(parsed_b.candidate_b.notes.as_deref(), Some("great"));
 }
 
 #[tokio::test]
@@ -1472,8 +1602,11 @@ async fn live_e2e_real_llm_and_local_ffmpeg_full_pipeline() {
     });
     let preferred_encoders = detect_available_encoders(&ffmpeg).await;
 
-    let play_res_x = source_probe.width.max(1280);
-    let play_res_y = source_probe.height.max(720);
+    let (play_res_x, play_res_y) = if source_probe.width > 0 && source_probe.height > 0 {
+        (source_probe.width, source_probe.height)
+    } else {
+        (1920, 1080)
+    };
     let srt_path = artifacts_dir.join("output.srt");
     let ass_path = artifacts_dir.join("output.ass");
     fs::write(&srt_path, serialize_srt(&final_doc, style.bilingual_order)).unwrap();
@@ -1892,7 +2025,6 @@ async fn live_e2e_multilang_subtitle_quality_benchmark() {
         });
     }
 
-    let _ = noop_event_sink();
     let task_costs: Vec<TaskCostSummary> = outcomes.iter().map(|o| o.cost.clone()).collect();
     let batch_cost = aggregate_batch_cost(&task_costs, None);
 
@@ -1921,9 +2053,13 @@ async fn live_e2e_multilang_subtitle_quality_benchmark() {
         .overall_cache_hit_rate
         .map(|r| format!("{:.1}%", r * 100.0))
         .unwrap_or_else(|| "N/A".to_string());
+    let batch_spend_str = format_currency_totals(
+        &batch_cost.totals_by_currency,
+        batch_cost.has_unconfigured_pricing,
+    );
     let _ = writeln!(
         report,
-        "- **Batch Usage**: prompt={}, completion={}, cached={}, cache_hit_rate={}\n",
+        "- **Batch Usage**: prompt={}, completion={}, cached={}, cache_hit_rate={}, spend=[{}]\n",
         batch_cost.total_usage.prompt_tokens,
         batch_cost.total_usage.completion_tokens,
         batch_cost
@@ -1931,7 +2067,8 @@ async fn live_e2e_multilang_subtitle_quality_benchmark() {
             .cached_tokens
             .map(|v| v.to_string())
             .unwrap_or_else(|| "N/A".to_string()),
-        batch_cache_str
+        batch_cache_str,
+        batch_spend_str
     );
 
     let _ = writeln!(report, "## Summary Matrix\n");

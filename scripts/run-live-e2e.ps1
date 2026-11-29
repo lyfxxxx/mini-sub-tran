@@ -24,18 +24,50 @@ try {
             if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#")) {
                 continue
             }
-            if ($line.StartsWith("export ")) {
-                $line = $line.Substring(7).Trim()
+            if ($line -match '^export\s+(.+)$') {
+                $line = $Matches[1].TrimStart()
             }
             $eqIdx = $line.IndexOf('=')
             if ($eqIdx -le 0) {
                 continue
             }
             $key = $line.Substring(0, $eqIdx).Trim()
-            $val = $line.Substring($eqIdx + 1).Trim()
+            $rawVal = $line.Substring($eqIdx + 1).TrimStart()
             if ([string]::IsNullOrEmpty($key)) {
                 continue
             }
+
+            $inQuote = $null
+            $justClosedQuote = $false
+            $prevWasWs = $true
+            $cutIdx = $rawVal.Length
+            for ($i = 0; $i -lt $rawVal.Length; $i++) {
+                $ch = $rawVal[$i]
+                if ($null -ne $inQuote) {
+                    if ($ch -eq $inQuote) {
+                        $inQuote = $null
+                        $justClosedQuote = $true
+                        $prevWasWs = $false
+                    }
+                    continue
+                }
+                if (($ch -eq '#') -and ($prevWasWs -or $justClosedQuote)) {
+                    $cutIdx = $i
+                    break
+                }
+                if (($i -eq 0) -and (($ch -eq '"') -or ($ch -eq "'"))) {
+                    $inQuote = $ch
+                    $prevWasWs = $false
+                }
+                else {
+                    $prevWasWs = [char]::IsWhiteSpace($ch)
+                    if (-not $prevWasWs) {
+                        $justClosedQuote = $false
+                    }
+                }
+            }
+
+            $val = $rawVal.Substring(0, $cutIdx).Trim()
             if (($val.Length -ge 2) -and (
                 ($val.StartsWith('"') -and $val.EndsWith('"')) -or
                 ($val.StartsWith("'") -and $val.EndsWith("'"))

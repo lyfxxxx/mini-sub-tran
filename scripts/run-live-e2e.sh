@@ -26,8 +26,8 @@ if [ -f "$ENV_FILE" ]; then
     if [ -z "$line" ] || [[ "$line" == \#* ]]; then
       continue
     fi
-    if [[ "$line" == export\ * ]]; then
-      line="${line#export }"
+    if [[ "$line" =~ ^export[[:space:]]+(.*)$ ]]; then
+      line="${BASH_REMATCH[1]}"
       line="${line#"${line%%[![:space:]]*}"}"
     fi
     if [[ "$line" != *=* ]]; then
@@ -35,15 +35,46 @@ if [ -f "$ENV_FILE" ]; then
     fi
 
     key="${line%%=*}"
-    val="${line#*=}"
+    raw_val="${line#*=}"
     key="${key#"${key%%[![:space:]]*}"}"
     key="${key%"${key##*[![:space:]]}"}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
+    raw_val="${raw_val#"${raw_val%%[![:space:]]*}"}"
 
     if [ -z "$key" ] || ! [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
       continue
     fi
+
+    in_quote=""
+    just_closed_quote=0
+    prev_was_ws=1
+    cut_idx="${#raw_val}"
+    for ((i = 0; i < ${#raw_val}; i++)); do
+      ch="${raw_val:$i:1}"
+      if [ -n "$in_quote" ]; then
+        if [ "$ch" = "$in_quote" ]; then
+          in_quote=""
+          just_closed_quote=1
+          prev_was_ws=0
+        fi
+        continue
+      fi
+      if [ "$ch" = "#" ] && { [ "$prev_was_ws" -eq 1 ] || [ "$just_closed_quote" -eq 1 ]; }; then
+        cut_idx="$i"
+        break
+      fi
+      if [ "$i" -eq 0 ] && { [ "$ch" = '"' ] || [ "$ch" = "'" ]; }; then
+        in_quote="$ch"
+        prev_was_ws=0
+      elif [[ "$ch" =~ [[:space:]] ]]; then
+        prev_was_ws=1
+      else
+        prev_was_ws=0
+        just_closed_quote=0
+      fi
+    done
+
+    val="${raw_val:0:$cut_idx}"
+    val="${val%"${val##*[![:space:]]}"}"
 
     if [ "${#val}" -ge 2 ]; then
       if [[ "$val" == \"*\" ]] || [[ "$val" == \'*\' ]]; then
