@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_name: Linux
+            os: ubuntu-24.04
+            platform: linux
+          - os_name: macOS
+            os: macos-15
+            platform: darwin
+          - os_name: Windows
+            os: windows-latest
+            platform: windows
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install Linux Tauri dependencies and FFmpeg
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            build-essential \
+            ffmpeg
+          command -v ffmpeg
+          command -v ffprobe
+          ffmpeg -version
+          ffprobe -version
+          ENCODERS_OUT="$(ffmpeg -hide_banner -encoders)"
+          FILTERS_OUT="$(ffmpeg -hide_banner -filters)"
+          printf '%s\n' "$ENCODERS_OUT" | grep -w "libx264"
+          printf '%s\n' "$FILTERS_OUT" | grep -E '(^|[[:space:]])ass([[:space:]]|$)'
+
+      - name: Install macOS FFmpeg
+        if: matrix.platform == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ffmpeg
+          command -v ffmpeg
+          command -v ffprobe
+          ffmpeg -version
+          ffprobe -version
+          ENCODERS_OUT="$(ffmpeg -hide_banner -encoders)"
+          FILTERS_OUT="$(ffmpeg -hide_banner -filters)"
+          printf '%s\n' "$ENCODERS_OUT" | grep -w "libx264"
+          printf '%s\n' "$FILTERS_OUT" | grep -E '(^|[[:space:]])ass([[:space:]]|$)'
+
+      - name: Install Windows FFmpeg (with libx264 and libass)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installRoot = Join-Path $env:RUNNER_TEMP "ffmpeg-ci"
+          $zipPath = Join-Path $installRoot "ffmpeg.zip"
+          $extractDir = Join-Path $installRoot "extract"
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+
+          $primaryUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl.zip"
+          $fallbackUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+
+          try {
+            Invoke-WebRequest -Uri $primaryUrl -OutFile $zipPath -UseBasicParsing
+          }
+          catch {
+            Write-Warning "Primary BtbN Windows FFmpeg download failed ($($_.Exception.Message)); falling back to gyan.dev"
+            Invoke-WebRequest -Uri $fallbackUrl -OutFile $zipPath -UseBasicParsing
+          }
+
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1 -ExpandProperty FullName
+          $ffprobeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "Extracted Windows ffmpeg.exe or ffprobe.exe not found"
+          }
+
+          $binDir = Split-Path -Parent $ffmpegExe
+          $probeDir = Split-Path -Parent $ffprobeExe
+          "$binDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if ($probeDir -ne $binDir) {
+            "$probeDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+          & $ffmpegExe -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $ffprobeExe -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $encoders = & $ffmpegExe -hide_banner -encoders 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($encoders -notmatch '(?m)(^|\s)libx264(\s|$)') {
+            throw "ffmpeg -encoders does not contain libx264"
+          }
+
+          $filters = & $ffmpegExe -hide_banner -filters 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($filters -notmatch '(?m)(^|\s)ass(\s|$)') {
+            throw "ffmpeg -filters does not contain ass"
+          }
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium (Linux with system deps)
+        if: matrix.platform == 'linux'
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium (macOS / Windows)
+        if: matrix.platform != 'linux'
+        run: pnpm exec playwright install chromium
+
+      - name: Run full verification suite (Unix)
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: ./scripts/verify.sh all
+
+      - name: Run full verification suite (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 -Phase all

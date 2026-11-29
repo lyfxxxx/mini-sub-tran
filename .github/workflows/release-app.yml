@@ -1,0 +1,397 @@
+name: Release Desktop App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional dry-run build label (e.g. v0.1.0; workflow_dispatch runs full build + size gates without publishing a GitHub Release)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-app-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-gates:
+    name: Run 3-OS CI verification gates
+    uses: ./.github/workflows/ci.yml
+
+  build-release:
+    name: Build Tauri bundle (${{ matrix.id }})
+    needs: verify-gates
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-x64
+            os: windows-latest
+            platform: windows
+            rust_target: x86_64-pc-windows-msvc
+            tauri_args: ""
+          - id: macos-arm64
+            os: macos-15
+            platform: darwin
+            rust_target: aarch64-apple-darwin
+            tauri_args: "--target aarch64-apple-darwin"
+          - id: macos-x64
+            os: macos-15
+            platform: darwin
+            rust_target: x86_64-apple-darwin
+            tauri_args: "--target x86_64-apple-darwin"
+          - id: linux-x64
+            os: ubuntu-24.04
+            platform: linux
+            rust_target: x86_64-unknown-linux-gnu
+            tauri_args: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Verify Tauri config excludes bundled external binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const conf = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+          if (conf.bundle && conf.bundle.externalBin) {
+            throw new Error('src-tauri/tauri.conf.json must not declare bundle.externalBin');
+          }
+          if (conf.bundle && conf.bundle.resources) {
+            const serialized = JSON.stringify(conf.bundle.resources).toLowerCase();
+            if (serialized.includes('ffmpeg') || serialized.includes('whisper')) {
+              throw new Error('src-tauri/tauri.conf.json bundle.resources must not include ffmpeg or whisper binaries');
+            }
+          }
+
+          function scanTree(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const fullPath = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                if (entry.name === 'target') continue;
+                scanTree(fullPath);
+              } else if (entry.isFile()) {
+                const lower = entry.name.toLowerCase();
+                if (lower.includes('ffmpeg') || lower.includes('whisper-cli')) {
+                  throw new Error(`Unexpected external binary in src-tauri/: ${fullPath}`);
+                }
+              }
+            }
+          }
+          scanTree('src-tauri');
+          console.log('[PASS] Verified src-tauri excludes externalBin and ffmpeg/whisper-cli binaries');
+          EOF
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: release-${{ matrix.id }}
+
+      - name: Install Linux Tauri bundler dependencies
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            build-essential \
+            file \
+            xdg-utils
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Tauri installers (build-only before size gate)
+        id: tauri_build
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        with:
+          projectPath: .
+          args: ${{ matrix.tauri_args }}
+
+      - name: Stage installers and verify zero leaked external binaries
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri_build.outputs.artifactPaths }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execFileSync } = require('node:child_process');
+
+          const INSTALLER_EXTS = new Set(['.msi', '.exe', '.dmg', '.appimage', '.deb']);
+          const rawArtifacts = (process.env.ARTIFACT_PATHS || '').trim();
+          let candidatePaths = [];
+
+          if (rawArtifacts.startsWith('[')) {
+            candidatePaths = JSON.parse(rawArtifacts);
+          } else if (rawArtifacts.length > 0) {
+            candidatePaths = rawArtifacts.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          }
+
+          if (candidatePaths.length === 0) {
+            throw new Error('tauri-action produced no artifactPaths');
+          }
+
+          const stageDir = path.resolve('bundle-check');
+          fs.rmSync(stageDir, { recursive: true, force: true });
+          fs.mkdirSync(stageDir, { recursive: true });
+
+          const staged = [];
+          for (const rawPath of candidatePaths) {
+            const absPath = path.resolve(rawPath);
+            if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+              continue;
+            }
+            const base = path.basename(absPath);
+            const lower = base.toLowerCase();
+            if (lower.includes('ffmpeg') || lower.includes('whisper-cli')) {
+              throw new Error(`Forbidden external binary found in tauri-action output: ${absPath}`);
+            }
+            const ext = path.extname(lower);
+            if (INSTALLER_EXTS.has(ext)) {
+              const dest = path.join(stageDir, base);
+              if (fs.existsSync(dest)) {
+                throw new Error(`Duplicate installer filename staged: ${base}`);
+              }
+              fs.copyFileSync(absPath, dest);
+              staged.push(dest);
+            }
+          }
+
+          if (staged.length === 0) {
+            throw new Error(`No installer artifacts (.msi, .exe, .dmg, .AppImage, .deb) found in artifactPaths: ${JSON.stringify(candidatePaths)}`);
+          }
+
+          // Inspect built app bundles / archives where applicable to guarantee ffmpeg/whisper-cli never leaked inside
+          const targetDir = path.resolve('src-tauri', 'target');
+          if (fs.existsSync(targetDir)) {
+            function walkBundles(dir) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                  walkBundles(full);
+                } else if (entry.isFile()) {
+                  const lower = entry.name.toLowerCase();
+                  if (full.includes(`${path.sep}bundle${path.sep}`) && (lower.includes('ffmpeg') || lower.includes('whisper-cli'))) {
+                    throw new Error(`Forbidden external binary detected inside bundle tree: ${full}`);
+                  }
+                }
+              }
+            }
+            walkBundles(targetDir);
+          }
+
+          if (process.env.TARGET_PLATFORM === 'linux') {
+            for (const file of staged) {
+              if (file.toLowerCase().endsWith('.deb')) {
+                const debContents = execFileSync('dpkg-deb', ['-c', file], { encoding: 'utf8' });
+                if (/ffmpeg|whisper-cli/i.test(debContents)) {
+                  throw new Error(`Forbidden external binary detected inside .deb package: ${file}`);
+                }
+              }
+            }
+          }
+
+          console.log('Staged installer artifacts:', staged.map((p) => path.basename(p)));
+          EOF
+
+      - name: Enforce bundle size hard gate (G4-3 <= 25 MB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/check-bundle-size.mjs bundle-check --max-mb 25
+
+      - name: Upload verified installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.id }}
+          path: bundle-check/*
+          if-no-files-found: error
+          retention-days: 5
+
+  publish-release:
+    name: Final size gate & publish GitHub Release
+    needs: build-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download verified bundle artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          path: release-bundles
+
+      - name: Re-verify bundle size gate across all platforms (G4-3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/check-bundle-size.mjs release-bundles --max-mb 25
+
+      - name: Enforce GPLv2+ & third-party license documentation gate (G4-2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for req in "LICENSES/GPL-2.0.txt" "LICENSES/THIRD_PARTY_LICENSES.md"; do
+            if [ ! -s "$req" ]; then
+              echo "[FAIL] G4-2 license gate failed: '$req' is missing or empty" >&2
+              exit 1
+            fi
+            ls -lh "$req"
+          done
+
+      - name: Flatten release assets and generate release notes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          DISPATCH_TAG_VAL="${DISPATCH_TAG:-}"
+          if [ -n "$DISPATCH_TAG_VAL" ] && [[ ! "$DISPATCH_TAG_VAL" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid dispatch tag '$DISPATCH_TAG_VAL': must match ^[A-Za-z0-9._-]+$" >&2
+            exit 1
+          fi
+
+          node - <<'EOF'
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const srcRoot = path.resolve('release-bundles');
+          const uploadDir = path.resolve('release-upload');
+          fs.rmSync(uploadDir, { recursive: true, force: true });
+          fs.mkdirSync(uploadDir, { recursive: true });
+
+          const installers = [];
+          function collectFiles(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                collectFiles(full);
+              } else if (entry.isFile()) {
+                installers.push(full);
+              }
+            }
+          }
+          collectFiles(srcRoot);
+          installers.sort((a, b) => path.basename(a).localeCompare(path.basename(b)));
+
+          if (installers.length === 0) {
+            throw new Error(`No installer files found under ${srcRoot}`);
+          }
+
+          const rows = [];
+          for (const srcPath of installers) {
+            const name = path.basename(srcPath);
+            const destPath = path.join(uploadDir, name);
+            if (fs.existsSync(destPath)) {
+              throw new Error(`Duplicate installer filename in release-upload: ${name}`);
+            }
+            fs.copyFileSync(srcPath, destPath);
+            const stat = fs.statSync(destPath);
+            const sha256 = crypto.createHash('sha256').update(fs.readFileSync(destPath)).digest('hex');
+            const sizeMb = (stat.size / (1024 * 1024)).toFixed(2);
+            rows.push(`| \`${name}\` | ${sizeMb} MB (${stat.size} B) | \`${sha256}\` |`);
+          }
+
+          const label = process.env.EVENT_NAME === 'push'
+            ? process.env.REF_NAME
+            : (process.env.DISPATCH_TAG || 'dry-run');
+
+          const notes = [
+            `# mini-sub-tran ${label}`,
+            '',
+            'Lightweight Tauri 2 desktop installers verified against the `<= 25 MB` bundle size gate (`G4-3`).',
+            'External `FFmpeg` / `ffprobe` and `whisper-cli` binaries are **not** embedded in these installers; configure local paths or download verified binaries on demand inside **Models & Engines**.',
+            '',
+            '## Installers & Checksums',
+            '',
+            '| File | Size | SHA-256 |',
+            '| :--- | ---: | :--- |',
+            ...rows,
+            '',
+            '## macOS Gatekeeper Note (Unsigned Open-Source Build)',
+            '',
+            'Because community `.dmg` builds are not notarized by Apple, macOS Gatekeeper may block first launch with a "damaged" or "unverified developer" warning. After dragging `mini-sub-tran.app` to `/Applications`, run:',
+            '',
+            '```sh',
+            'xattr -cr /Applications/mini-sub-tran.app',
+            '```',
+            '',
+            '## Licenses',
+            '',
+            '- `GPL-2.0.txt` and `THIRD_PARTY_LICENSES.md` are attached to this release.',
+            '',
+          ].join('\n');
+
+          fs.writeFileSync('release-notes.md', notes, 'utf8');
+          console.log(`Prepared ${rows.length} release installer(s) for '${label}'`);
+          EOF
+
+      - name: Publish GitHub Release on v* tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          name: "mini-sub-tran ${{ github.ref_name }}"
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            release-upload/*
+            LICENSES/GPL-2.0.txt
+            LICENSES/THIRD_PARTY_LICENSES.md

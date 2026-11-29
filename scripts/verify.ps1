@@ -98,12 +98,14 @@ try {
 
     function Invoke-PhaseAll {
         Invoke-GateStep "G4-1 verify-manifest" { & node scripts/verify-manifest.mjs assets/manifest.example.json }
-        if (-not (Test-Path "LICENSES/GPL-2.0.txt") -or ((Get-Item "LICENSES/GPL-2.0.txt").Length -eq 0)) {
-            Write-Host "[FAIL] license-gpl-2.0: LICENSES/GPL-2.0.txt missing or empty"
-            exit 1
+        foreach ($licenseFile in @("LICENSES/GPL-2.0.txt", "LICENSES/THIRD_PARTY_LICENSES.md")) {
+            if (-not (Test-Path $licenseFile) -or ((Get-Item $licenseFile).Length -eq 0)) {
+                Write-Host "[FAIL] G4-2 license-check: $licenseFile missing or empty"
+                exit 1
+            }
         }
-        Write-Host "[PASS] license-gpl-2.0"
-        Invoke-GateStep "cargo check --workspace" { & cargo check --workspace }
+        Write-Host "[PASS] G4-2 license-check (GPL-2.0.txt + THIRD_PARTY_LICENSES.md)"
+        Invoke-GateStep "cargo check --workspace --all-targets" { & cargo check --workspace --all-targets }
     }
 
     if ($Mode -eq "fast") {
