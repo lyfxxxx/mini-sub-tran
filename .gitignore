@@ -4,6 +4,8 @@
 /dist/
 /src-tauri/target/
 /src-tauri/gen/
+/test-results/
+/playwright-report/
 
 # Secrets & Live E2E local config
 .env
