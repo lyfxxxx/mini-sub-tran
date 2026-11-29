@@ -25,6 +25,9 @@ on:
 permissions:
   contents: read
 
+env:
+  VULKAN_SDK_VERSION: "1.4.309.0"
+
 concurrency:
   group: release-assets-${{ github.ref }}
   cancel-in-progress: false
@@ -39,13 +42,14 @@ jobs:
         include:
           - id: whisper-cli-darwin-arm64-metal
             target: darwin-arm64-metal
-            os: macos-14
+            os: macos-15
             platform: darwin
             arch: arm64
             backend: metal
             archive_ext: tar.gz
             cmake_args: >-
               -DCMAKE_BUILD_TYPE=Release
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
               -DBUILD_SHARED_LIBS=OFF
               -DGGML_NATIVE=OFF
               -DGGML_METAL=ON
@@ -58,13 +62,14 @@ jobs:
               -DWHISPER_SDL2=OFF
           - id: whisper-cli-darwin-x64-cpu
             target: darwin-x64-cpu
-            os: macos-14
+            os: macos-15
             platform: darwin
             arch: x64
             backend: cpu
             archive_ext: tar.gz
             cmake_args: >-
               -DCMAKE_BUILD_TYPE=Release
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
               -DCMAKE_OSX_ARCHITECTURES=x86_64
               -DBUILD_SHARED_LIBS=OFF
               -DGGML_NATIVE=OFF
@@ -109,7 +114,7 @@ jobs:
               -DWHISPER_SDL2=OFF
           - id: whisper-cli-linux-x64-vulkan
             target: linux-x64-vulkan
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             platform: linux
             arch: x64
             backend: vulkan
@@ -126,7 +131,7 @@ jobs:
               -DWHISPER_SDL2=OFF
           - id: whisper-cli-linux-x64-cpu
             target: linux-x64-cpu
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             platform: linux
             arch: x64
             backend: cpu
@@ -169,7 +174,7 @@ jobs:
         if: matrix.backend == 'vulkan'
         uses: humbletim/install-vulkan-sdk@v1.2
         with:
-          version: latest
+          version: ${{ env.VULKAN_SDK_VERSION }}
           cache: true
 
       - name: Verify shader compiler on Linux Vulkan build
@@ -209,7 +214,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BIN_PATH="$(find whisper.cpp/build -type f -name 'whisper-cli' -perm -111 | head -n 1)"
+          FIND_OUT="$(find whisper.cpp/build -type f -name 'whisper-cli' -perm -111)"
+          BIN_PATH="${FIND_OUT%%$'\n'*}"
           if [ -z "$BIN_PATH" ] || [ ! -f "$BIN_PATH" ]; then
             echo "whisper-cli binary not found in whisper.cpp/build" >&2
             exit 1
@@ -230,10 +236,10 @@ jobs:
             ARCHS="$(lipo -archs out/stage/whisper-cli)"
             echo "Detected Mach-O archs: ${ARCHS}"
             if [ "${{ matrix.arch }}" = "arm64" ]; then
-              echo "$ARCHS" | grep -qw "arm64"
+              printf '%s\n' "$ARCHS" | grep -qw "arm64"
             else
-              echo "$ARCHS" | grep -qw "x86_64"
-              if echo "$ARCHS" | grep -qw "arm64"; then
+              printf '%s\n' "$ARCHS" | grep -qw "x86_64"
+              if printf '%s\n' "$ARCHS" | grep -qw "arm64"; then
                 echo "darwin-x64-cpu unexpectedly contains arm64 slice" >&2
                 exit 1
               fi
@@ -241,11 +247,11 @@ jobs:
 
             OTOOL_OUT="$(otool -L out/stage/whisper-cli)"
             echo "$OTOOL_OUT"
-            if echo "$OTOOL_OUT" | grep -qiE '(/opt/homebrew/|/usr/local/)'; then
+            if printf '%s\n' "$OTOOL_OUT" | grep -qiE '(/opt/homebrew/|/usr/local/)'; then
               echo "Forbidden non-system Homebrew/local dynamic library detected" >&2
               exit 1
             fi
-            if [ "${{ matrix.backend }}" = "cpu" ] && echo "$OTOOL_OUT" | grep -qiE '(vulkan|metal)'; then
+            if [ "${{ matrix.backend }}" = "cpu" ] && printf '%s\n' "$OTOOL_OUT" | grep -qiE '(vulkan|metal)'; then
               echo "Forbidden GPU framework detected in darwin-x64-cpu" >&2
               exit 1
             fi
@@ -258,6 +264,8 @@ jobs:
               fi
               if arch -x86_64 /usr/bin/true 2>/dev/null; then
                 arch -x86_64 out/stage/whisper-cli --help >/dev/null
+              else
+                echo "::warning::Rosetta 2 unavailable on runner; skipping x86_64 whisper-cli runtime smoke check"
               fi
             fi
           else
@@ -265,7 +273,7 @@ jobs:
             LDD_OUT="$(ldd out/stage/whisper-cli 2>&1)"
             echo "$LDD_OUT"
             if [ "${{ matrix.backend }}" = "cpu" ]; then
-              if echo "$LDD_OUT" | grep -qi "vulkan"; then
+              if printf '%s\n' "$LDD_OUT" | grep -qi "vulkan"; then
                 echo "[FAIL] Forbidden Vulkan dynamic dependency detected in linux-x64-cpu!" >&2
                 exit 1
               fi
@@ -406,13 +414,13 @@ jobs:
       matrix:
         include:
           - id: ffmpeg-darwin-arm64-static
-            os: macos-14
+            os: macos-15
             platform: darwin
             arch: arm64
             backend: static
             archive_ext: tar.gz
           - id: ffmpeg-darwin-x64-static
-            os: macos-14
+            os: macos-15
             platform: darwin
             arch: x64
             backend: static
@@ -424,7 +432,7 @@ jobs:
             backend: static
             archive_ext: zip
           - id: ffmpeg-linux-x64-static
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             platform: linux
             arch: x64
             backend: static
@@ -460,8 +468,10 @@ jobs:
           unzip -q -o tmp_dl/ffmpeg.zip -d tmp_dl/ffmpeg
           unzip -q -o tmp_dl/ffprobe.zip -d tmp_dl/ffprobe
 
-          FFMPEG_BIN="$(find tmp_dl/ffmpeg -type f -name 'ffmpeg' | head -n 1)"
-          FFPROBE_BIN="$(find tmp_dl/ffprobe -type f -name 'ffprobe' | head -n 1)"
+          FIND_FFMPEG="$(find tmp_dl/ffmpeg -type f -name 'ffmpeg')"
+          FIND_FFPROBE="$(find tmp_dl/ffprobe -type f -name 'ffprobe')"
+          FFMPEG_BIN="${FIND_FFMPEG%%$'\n'*}"
+          FFPROBE_BIN="${FIND_FFPROBE%%$'\n'*}"
           if [ -z "$FFMPEG_BIN" ] || [ -z "$FFPROBE_BIN" ]; then
             echo "Extracted macOS ffmpeg or ffprobe binary not found" >&2
             exit 1
@@ -478,30 +488,45 @@ jobs:
             ARCHS="$(lipo -archs "$bin")"
             echo "$bin archs: $ARCHS"
             if [ "${{ matrix.arch }}" = "arm64" ]; then
-              echo "$ARCHS" | grep -qw "arm64"
+              printf '%s\n' "$ARCHS" | grep -qw "arm64"
             else
-              echo "$ARCHS" | grep -qw "x86_64"
+              printf '%s\n' "$ARCHS" | grep -qw "x86_64"
             fi
             OTOOL_OUT="$(otool -L "$bin")"
             echo "$OTOOL_OUT"
-            if echo "$OTOOL_OUT" | grep -qiE '(/opt/homebrew/|/usr/local/)'; then
+            if printf '%s\n' "$OTOOL_OUT" | grep -qiE '(/opt/homebrew/|/usr/local/)'; then
               echo "Forbidden non-system Homebrew/local dynamic library in $bin" >&2
               exit 1
             fi
           done
 
-          RUN_PREFIX=()
+          ROSETTA_OK=0
           if [ "${{ matrix.arch }}" = "x64" ]; then
             if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-              sudo softwareupdate --install-rosetta --agree-to-license
+              sudo softwareupdate --install-rosetta --agree-to-license || true
             fi
-            RUN_PREFIX=(arch -x86_64)
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              ROSETTA_OK=1
+            else
+              echo "::warning::Rosetta 2 unavailable on runner; skipping x86_64 FFmpeg runtime smoke check"
+            fi
           fi
 
-          "${RUN_PREFIX[@]}" out/stage/ffmpeg -version
-          "${RUN_PREFIX[@]}" out/stage/ffprobe -version
-          "${RUN_PREFIX[@]}" out/stage/ffmpeg -hide_banner -encoders | grep -qw "libx264"
-          "${RUN_PREFIX[@]}" out/stage/ffmpeg -hide_banner -filters | grep -qE '(^|[[:space:]])ass([[:space:]]|$)'
+          if [ "${{ matrix.arch }}" = "arm64" ] || [ "$ROSETTA_OK" = "1" ]; then
+            run_ffmpeg_bin() {
+              if [ "${{ matrix.arch }}" = "x64" ]; then
+                arch -x86_64 "$@"
+              else
+                "$@"
+              fi
+            }
+            run_ffmpeg_bin out/stage/ffmpeg -version
+            run_ffmpeg_bin out/stage/ffprobe -version
+            ENCODERS_OUT="$(run_ffmpeg_bin out/stage/ffmpeg -hide_banner -encoders)"
+            FILTERS_OUT="$(run_ffmpeg_bin out/stage/ffmpeg -hide_banner -filters)"
+            printf '%s\n' "$ENCODERS_OUT" | grep -w "libx264"
+            printf '%s\n' "$FILTERS_OUT" | grep -E '(^|[[:space:]])ass([[:space:]]|$)'
+          fi
           rm -rf tmp_dl
 
       - name: Download and verify static FFmpeg/ffprobe (Linux)
@@ -510,12 +535,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p tmp_dl/extract out/stage
-          FFMPEG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl.tar.xz"
-          curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.tar.xz "$FFMPEG_URL"
+          PRIMARY_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl.tar.xz"
+          FALLBACK_BTBN_MASTER="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+          FALLBACK_JVS="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
+
+          if ! curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.tar.xz "$PRIMARY_URL"; then
+            echo "::warning::Primary BtbN 7.1 Linux FFmpeg download failed; trying BtbN master build"
+            if ! curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.tar.xz "$FALLBACK_BTBN_MASTER"; then
+              echo "::warning::BtbN master Linux FFmpeg download failed; falling back to johnvansickle.com"
+              curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.tar.xz "$FALLBACK_JVS"
+            fi
+          fi
           tar -xf tmp_dl/ffmpeg.tar.xz -C tmp_dl/extract
 
-          FFMPEG_BIN="$(find tmp_dl/extract -type f -name 'ffmpeg' | head -n 1)"
-          FFPROBE_BIN="$(find tmp_dl/extract -type f -name 'ffprobe' | head -n 1)"
+          FIND_FFMPEG="$(find tmp_dl/extract -type f -name 'ffmpeg')"
+          FIND_FFPROBE="$(find tmp_dl/extract -type f -name 'ffprobe')"
+          FFMPEG_BIN="${FIND_FFMPEG%%$'\n'*}"
+          FFPROBE_BIN="${FIND_FFPROBE%%$'\n'*}"
           if [ -z "$FFMPEG_BIN" ] || [ -z "$FFPROBE_BIN" ]; then
             echo "Extracted Linux ffmpeg or ffprobe binary not found" >&2
             exit 1
@@ -530,7 +566,7 @@ jobs:
           for bin in out/stage/ffmpeg out/stage/ffprobe; do
             LDD_OUT="$(ldd "$bin" 2>&1 || true)"
             echo "$LDD_OUT"
-            if echo "$LDD_OUT" | grep -qiE '(libx264|libass|libav)'; then
+            if printf '%s\n' "$LDD_OUT" | grep -qiE '(libx264|libass|libav)'; then
               echo "Expected static ffmpeg/ffprobe without shared libass/libx264/libav linkage in $bin" >&2
               exit 1
             fi
@@ -538,8 +574,10 @@ jobs:
 
           out/stage/ffmpeg -version
           out/stage/ffprobe -version
-          out/stage/ffmpeg -hide_banner -encoders | grep -qw "libx264"
-          out/stage/ffmpeg -hide_banner -filters | grep -qE '(^|[[:space:]])ass([[:space:]]|$)'
+          ENCODERS_OUT="$(out/stage/ffmpeg -hide_banner -encoders)"
+          FILTERS_OUT="$(out/stage/ffmpeg -hide_banner -filters)"
+          printf '%s\n' "$ENCODERS_OUT" | grep -w "libx264"
+          printf '%s\n' "$FILTERS_OUT" | grep -E '(^|[[:space:]])ass([[:space:]]|$)'
           rm -rf tmp_dl
 
       - name: Download and verify static FFmpeg/ffprobe (Windows)
@@ -667,7 +705,7 @@ jobs:
     needs:
       - build-whisper-cli
       - build-ffmpeg
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
 
@@ -708,11 +746,23 @@ jobs:
           GITHUB_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ -z "$ASSET_TAG" ]; then
-            echo "Resolved ASSET_TAG cannot be empty" >&2
+          if [ -z "$ASSET_TAG" ] || [ "$ASSET_TAG" = "EOF" ] || [[ ! "$ASSET_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid ASSET_TAG '$ASSET_TAG': must match ^[A-Za-z0-9._-]+$" >&2
             exit 1
           fi
-          echo "ASSET_TAG=$ASSET_TAG" >> "$GITHUB_ENV"
+          if [ -z "$RELEASE_VERSION" ] || [[ ! "$RELEASE_VERSION" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "Invalid RELEASE_VERSION '$RELEASE_VERSION': must be non-empty and whitespace-free" >&2
+            exit 1
+          fi
+          if [ -z "$WHISPER_CPP_TAG" ] || [[ ! "$WHISPER_CPP_TAG" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "Invalid WHISPER_CPP_TAG '$WHISPER_CPP_TAG': must be non-empty and whitespace-free" >&2
+            exit 1
+          fi
+          {
+            echo "ASSET_TAG<<EOF"
+            printf '%s\n' "$ASSET_TAG"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
 
           node - <<'EOF'
           const crypto = require('node:crypto');
@@ -862,6 +912,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ env.ASSET_TAG }}
+          target_commitish: ${{ github.sha }}
           name: "External Assets (${{ env.ASSET_TAG }})"
           body_path: release-notes.md
           draft: false
