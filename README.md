@@ -20,10 +20,10 @@ Desktop installers stay **<= 25 MB** (enforced by `scripts/check-bundle-size.mjs
 1. Point `mini-sub-tran` to existing local `ffmpeg`, `ffprobe`, `whisper-cli`, and Whisper `.bin` model files in **Models & Engines**, or
 2. Download prebuilt external assets from self-hosted GitHub Releases (`release-assets.yml`) and Hugging Face models in-app with SHA-256 verification and HTTP `Range` resume.
 
-For users in mainland China or behind corporate firewalls, **Settings** supports:
+For users in mainland China or behind corporate firewalls, **Models & Engines** supports:
 - **GitHub Mirror Prefix** (`github_mirror_prefix`) for GitHub Release binary archives.
 - **Hugging Face Mirror Base** (`hf_mirror_base`, e.g., `https://hf-mirror.com`) for Whisper GGML models.
-- **HTTP/SOCKS Proxy** (`proxy_url`) applied across asset downloads and LLM/ASR requests.
+- **HTTP/SOCKS5 Proxy** (`proxy_url`) applied across asset downloads and LLM/ASR requests.
 
 ## macOS Gatekeeper & Downloaded Binary Permissions
 
@@ -64,8 +64,11 @@ xattr -cr /path/to/ffmpeg /path/to/ffprobe /path/to/whisper-cli
 pnpm install --frozen-lockfile
 pnpm exec playwright install chromium   # on Linux, pass --with-deps
 
-# Start Vite frontend dev server (or full Tauri desktop dev)
+# Start browser-mock Vite dev server (uses VITE_MOCK_TAURI=1 / browser mock fallback)
 pnpm dev
+
+# Or launch the full Tauri desktop app (requires Rust + FFmpeg)
+pnpm tauri dev
 
 # Build frontend bundle
 pnpm build

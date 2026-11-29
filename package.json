@@ -7,6 +7,7 @@
     "dev": "vite --port 1420 --strictPort",
     "build": "vite build",
     "preview": "vite preview",
+    "tauri": "tauri",
     "typecheck": "vue-tsc --noEmit",
     "test:unit": "vitest run",
     "test:e2e": "playwright test -c e2e/playwright.config.ts"
@@ -22,6 +23,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.49.1",
+    "@tauri-apps/cli": "2.2.0",
     "@types/node": "^22.10.2",
     "@vitejs/plugin-vue": "^5.2.1",
     "@vue/test-utils": "^2.4.6",

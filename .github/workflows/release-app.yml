@@ -51,7 +51,7 @@ jobs:
             os: ubuntu-24.04
             platform: linux
             rust_target: x86_64-unknown-linux-gnu
-            tauri_args: ""
+            tauri_args: "--bundles deb,appimage"
 
     steps:
       - name: Checkout repository
@@ -82,8 +82,8 @@ jobs:
           }
           if (conf.bundle && conf.bundle.resources) {
             const serialized = JSON.stringify(conf.bundle.resources).toLowerCase();
-            if (serialized.includes('ffmpeg') || serialized.includes('whisper')) {
-              throw new Error('src-tauri/tauri.conf.json bundle.resources must not include ffmpeg or whisper binaries');
+            if (serialized.includes('ffmpeg') || serialized.includes('ffprobe') || serialized.includes('whisper')) {
+              throw new Error('src-tauri/tauri.conf.json bundle.resources must not include ffmpeg, ffprobe, or whisper binaries');
             }
           }
 
@@ -95,14 +95,14 @@ jobs:
                 scanTree(fullPath);
               } else if (entry.isFile()) {
                 const lower = entry.name.toLowerCase();
-                if (lower.includes('ffmpeg') || lower.includes('whisper-cli')) {
+                if (lower.includes('ffmpeg') || lower.includes('ffprobe') || lower.includes('whisper-cli')) {
                   throw new Error(`Unexpected external binary in src-tauri/: ${fullPath}`);
                 }
               }
             }
           }
           scanTree('src-tauri');
-          console.log('[PASS] Verified src-tauri excludes externalBin and ffmpeg/whisper-cli binaries');
+          console.log('[PASS] Verified src-tauri excludes externalBin and ffmpeg/ffprobe/whisper-cli binaries');
           EOF
 
       - name: Setup Rust toolchain
@@ -143,6 +143,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         with:
           projectPath: .
+          tauriScript: pnpm tauri
           args: ${{ matrix.tauri_args }}
 
       - name: Stage installers and verify zero leaked external binaries
@@ -183,7 +184,7 @@ jobs:
             }
             const base = path.basename(absPath);
             const lower = base.toLowerCase();
-            if (lower.includes('ffmpeg') || lower.includes('whisper-cli')) {
+            if (lower.includes('ffmpeg') || lower.includes('ffprobe') || lower.includes('whisper-cli')) {
               throw new Error(`Forbidden external binary found in tauri-action output: ${absPath}`);
             }
             const ext = path.extname(lower);
@@ -201,30 +202,40 @@ jobs:
             throw new Error(`No installer artifacts (.msi, .exe, .dmg, .AppImage, .deb) found in artifactPaths: ${JSON.stringify(candidatePaths)}`);
           }
 
-          // Inspect built app bundles / archives where applicable to guarantee ffmpeg/whisper-cli never leaked inside
-          const targetDir = path.resolve('src-tauri', 'target');
-          if (fs.existsSync(targetDir)) {
-            function walkBundles(dir) {
-              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-                const full = path.join(dir, entry.name);
-                if (entry.isDirectory()) {
-                  walkBundles(full);
-                } else if (entry.isFile()) {
-                  const lower = entry.name.toLowerCase();
-                  if (full.includes(`${path.sep}bundle${path.sep}`) && (lower.includes('ffmpeg') || lower.includes('whisper-cli'))) {
-                    throw new Error(`Forbidden external binary detected inside bundle tree: ${full}`);
-                  }
+          // Inspect workspace Cargo target bundle directories to guarantee ffmpeg/ffprobe/whisper-cli never leaked inside
+          const targetDir = path.resolve('target');
+          if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+            throw new Error(`Workspace Cargo target directory not found at ${targetDir}`);
+          }
+          let bundleDirsInspected = 0;
+          function walkBundles(dir, insideBundle) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                const isBundleDir = insideBundle || entry.name === 'bundle';
+                if (entry.name === 'bundle') {
+                  bundleDirsInspected += 1;
+                }
+                walkBundles(full, isBundleDir);
+              } else if (entry.isFile() && insideBundle) {
+                const lower = entry.name.toLowerCase();
+                if (lower.includes('ffmpeg') || lower.includes('ffprobe') || lower.includes('whisper-cli')) {
+                  throw new Error(`Forbidden external binary detected inside bundle tree: ${full}`);
                 }
               }
             }
-            walkBundles(targetDir);
           }
+          walkBundles(targetDir, false);
+          if (bundleDirsInspected === 0) {
+            throw new Error(`No bundle/ directory found under workspace target ${targetDir}`);
+          }
+          console.log(`[PASS] Inspected ${bundleDirsInspected} bundle directory tree(s) under ${targetDir} with zero leaked external binaries`);
 
           if (process.env.TARGET_PLATFORM === 'linux') {
             for (const file of staged) {
               if (file.toLowerCase().endsWith('.deb')) {
                 const debContents = execFileSync('dpkg-deb', ['-c', file], { encoding: 'utf8' });
-                if (/ffmpeg|whisper-cli/i.test(debContents)) {
+                if (/ffmpeg|ffprobe|whisper-cli/i.test(debContents)) {
                   throw new Error(`Forbidden external binary detected inside .deb package: ${file}`);
                 }
               }
