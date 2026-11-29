@@ -1,0 +1,873 @@
+name: Release External Assets
+
+on:
+  push:
+    tags:
+      - "assets-v*"
+  workflow_dispatch:
+    inputs:
+      assets_tag:
+        description: "GitHub Release tag for external assets (e.g. assets-v1)"
+        required: false
+        default: "assets-v1"
+        type: string
+      whisper_cpp_tag:
+        description: "Pinned ggml-org/whisper.cpp release tag"
+        required: false
+        default: "v1.7.4"
+        type: string
+      release_version:
+        description: "Semantic version recorded in manifest.json"
+        required: false
+        default: "1.0.0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-assets-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-whisper-cli:
+    name: Build whisper-cli (${{ matrix.id }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - id: whisper-cli-darwin-arm64-metal
+            target: darwin-arm64-metal
+            os: macos-14
+            platform: darwin
+            arch: arm64
+            backend: metal
+            archive_ext: tar.gz
+            cmake_args: >-
+              -DCMAKE_BUILD_TYPE=Release
+              -DBUILD_SHARED_LIBS=OFF
+              -DGGML_NATIVE=OFF
+              -DGGML_METAL=ON
+              -DGGML_METAL_EMBED_LIBRARY=ON
+              -DGGML_VULKAN=OFF
+              -DGGML_OPENMP=OFF
+              -DWHISPER_BUILD_EXAMPLES=ON
+              -DWHISPER_BUILD_TESTS=OFF
+              -DWHISPER_BUILD_SERVER=OFF
+              -DWHISPER_SDL2=OFF
+          - id: whisper-cli-darwin-x64-cpu
+            target: darwin-x64-cpu
+            os: macos-14
+            platform: darwin
+            arch: x64
+            backend: cpu
+            archive_ext: tar.gz
+            cmake_args: >-
+              -DCMAKE_BUILD_TYPE=Release
+              -DCMAKE_OSX_ARCHITECTURES=x86_64
+              -DBUILD_SHARED_LIBS=OFF
+              -DGGML_NATIVE=OFF
+              -DGGML_METAL=OFF
+              -DGGML_VULKAN=OFF
+              -DGGML_OPENMP=OFF
+              -DWHISPER_BUILD_EXAMPLES=ON
+              -DWHISPER_BUILD_TESTS=OFF
+              -DWHISPER_BUILD_SERVER=OFF
+              -DWHISPER_SDL2=OFF
+          - id: whisper-cli-windows-x64-vulkan
+            target: windows-x64-vulkan
+            os: windows-latest
+            platform: windows
+            arch: x64
+            backend: vulkan
+            archive_ext: zip
+            cmake_args: >-
+              -DCMAKE_BUILD_TYPE=Release
+              -DBUILD_SHARED_LIBS=OFF
+              -DGGML_NATIVE=OFF
+              -DGGML_VULKAN=ON
+              -DWHISPER_BUILD_EXAMPLES=ON
+              -DWHISPER_BUILD_TESTS=OFF
+              -DWHISPER_BUILD_SERVER=OFF
+              -DWHISPER_SDL2=OFF
+          - id: whisper-cli-windows-x64-cpu
+            target: windows-x64-cpu
+            os: windows-latest
+            platform: windows
+            arch: x64
+            backend: cpu
+            archive_ext: zip
+            cmake_args: >-
+              -DCMAKE_BUILD_TYPE=Release
+              -DBUILD_SHARED_LIBS=OFF
+              -DGGML_NATIVE=OFF
+              -DGGML_VULKAN=OFF
+              -DWHISPER_BUILD_EXAMPLES=ON
+              -DWHISPER_BUILD_TESTS=OFF
+              -DWHISPER_BUILD_SERVER=OFF
+              -DWHISPER_SDL2=OFF
+          - id: whisper-cli-linux-x64-vulkan
+            target: linux-x64-vulkan
+            os: ubuntu-22.04
+            platform: linux
+            arch: x64
+            backend: vulkan
+            archive_ext: tar.gz
+            cmake_args: >-
+              -G Ninja
+              -DCMAKE_BUILD_TYPE=Release
+              -DBUILD_SHARED_LIBS=OFF
+              -DGGML_NATIVE=OFF
+              -DGGML_VULKAN=ON
+              -DWHISPER_BUILD_EXAMPLES=ON
+              -DWHISPER_BUILD_TESTS=OFF
+              -DWHISPER_BUILD_SERVER=OFF
+              -DWHISPER_SDL2=OFF
+          - id: whisper-cli-linux-x64-cpu
+            target: linux-x64-cpu
+            os: ubuntu-22.04
+            platform: linux
+            arch: x64
+            backend: cpu
+            archive_ext: tar.gz
+            cmake_args: >-
+              -G Ninja
+              -DCMAKE_BUILD_TYPE=Release
+              -DBUILD_SHARED_LIBS=OFF
+              -DGGML_NATIVE=OFF
+              -DGGML_VULKAN=OFF
+              -DWHISPER_BUILD_EXAMPLES=ON
+              -DWHISPER_BUILD_TESTS=OFF
+              -DWHISPER_BUILD_SERVER=OFF
+              -DWHISPER_SDL2=OFF
+
+    steps:
+      - name: Checkout ggml-org/whisper.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ inputs.whisper_cpp_tag || 'v1.7.4' }}
+          path: whisper.cpp
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          if [ "${{ matrix.backend }}" = "vulkan" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              build-essential cmake ninja-build pkg-config \
+              libvulkan-dev spirv-headers
+          else
+            sudo apt-get install -y --no-install-recommends \
+              build-essential cmake ninja-build pkg-config
+          fi
+
+      - name: Install Vulkan SDK (Windows and Linux Vulkan targets)
+        if: matrix.backend == 'vulkan'
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: latest
+          cache: true
+
+      - name: Verify shader compiler on Linux Vulkan build
+        if: matrix.platform == 'linux' && matrix.backend == 'vulkan'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v glslc
+          glslc --version
+
+      - name: Configure and build whisper-cli (Unix)
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S whisper.cpp -B whisper.cpp/build ${{ matrix.cmake_args }}
+          if [ "${{ matrix.platform }}" = "darwin" ]; then
+            JOBS="$(sysctl -n hw.ncpu)"
+          else
+            JOBS="$(nproc)"
+          fi
+          cmake --build whisper.cpp/build --config Release --target whisper-cli -j "${JOBS}"
+
+      - name: Configure and build whisper-cli (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cmakeArgs = "${{ matrix.cmake_args }}" -split '\s+' | Where-Object { $_ -ne '' }
+          & cmake -S whisper.cpp -B whisper.cpp/build @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & cmake --build whisper.cpp/build --config Release --target whisper-cli --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify binary architecture, dependencies, and permissions (Unix)
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_PATH="$(find whisper.cpp/build -type f -name 'whisper-cli' -perm -111 | head -n 1)"
+          if [ -z "$BIN_PATH" ] || [ ! -f "$BIN_PATH" ]; then
+            echo "whisper-cli binary not found in whisper.cpp/build" >&2
+            exit 1
+          fi
+
+          mkdir -p out/stage
+          cp "$BIN_PATH" out/stage/whisper-cli
+          cp whisper.cpp/LICENSE out/stage/LICENSE.whisper.cpp.txt
+          if [ "${{ matrix.platform }}" = "darwin" ]; then
+            xattr -cr out/stage || true
+          fi
+          chmod 0755 out/stage/whisper-cli
+          chmod 0644 out/stage/LICENSE.whisper.cpp.txt
+          ls -la out/stage
+
+          if [ "${{ matrix.platform }}" = "darwin" ]; then
+            file out/stage/whisper-cli
+            ARCHS="$(lipo -archs out/stage/whisper-cli)"
+            echo "Detected Mach-O archs: ${ARCHS}"
+            if [ "${{ matrix.arch }}" = "arm64" ]; then
+              echo "$ARCHS" | grep -qw "arm64"
+            else
+              echo "$ARCHS" | grep -qw "x86_64"
+              if echo "$ARCHS" | grep -qw "arm64"; then
+                echo "darwin-x64-cpu unexpectedly contains arm64 slice" >&2
+                exit 1
+              fi
+            fi
+
+            OTOOL_OUT="$(otool -L out/stage/whisper-cli)"
+            echo "$OTOOL_OUT"
+            if echo "$OTOOL_OUT" | grep -qiE '(/opt/homebrew/|/usr/local/)'; then
+              echo "Forbidden non-system Homebrew/local dynamic library detected" >&2
+              exit 1
+            fi
+            if [ "${{ matrix.backend }}" = "cpu" ] && echo "$OTOOL_OUT" | grep -qiE '(vulkan|metal)'; then
+              echo "Forbidden GPU framework detected in darwin-x64-cpu" >&2
+              exit 1
+            fi
+
+            if [ "${{ matrix.arch }}" = "arm64" ]; then
+              out/stage/whisper-cli --help >/dev/null
+            else
+              if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+                sudo softwareupdate --install-rosetta --agree-to-license || true
+              fi
+              if arch -x86_64 /usr/bin/true 2>/dev/null; then
+                arch -x86_64 out/stage/whisper-cli --help >/dev/null
+              fi
+            fi
+          else
+            file out/stage/whisper-cli
+            LDD_OUT="$(ldd out/stage/whisper-cli 2>&1)"
+            echo "$LDD_OUT"
+            if [ "${{ matrix.backend }}" = "cpu" ]; then
+              if echo "$LDD_OUT" | grep -qi "vulkan"; then
+                echo "[FAIL] Forbidden Vulkan dynamic dependency detected in linux-x64-cpu!" >&2
+                exit 1
+              fi
+            fi
+            out/stage/whisper-cli --help >/dev/null
+          fi
+
+      - name: Verify binary and enforce CPU zero-Vulkan gate (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $binFile = Get-ChildItem -Path "whisper.cpp\build" -Recurse -Filter "whisper-cli.exe" |
+            Where-Object { $_.FullName -match '\\Release\\' } |
+            Select-Object -First 1
+          if (-not $binFile) {
+            $binFile = Get-ChildItem -Path "whisper.cpp\build" -Recurse -Filter "whisper-cli.exe" |
+              Select-Object -First 1
+          }
+          if (-not $binFile) {
+            throw "whisper-cli.exe not found under whisper.cpp\build"
+          }
+
+          New-Item -ItemType Directory -Force -Path "out\stage" | Out-Null
+          Copy-Item -Path $binFile.FullName -Destination "out\stage\whisper-cli.exe" -Force
+          Copy-Item -Path "whisper.cpp\LICENSE" -Destination "out\stage\LICENSE.whisper.cpp.txt" -Force
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vcRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vcRoot) {
+            throw "Visual Studio VC tools installation path not found"
+          }
+          $dumpbin = Get-ChildItem -Path "$vcRoot\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse |
+            Where-Object { $_.FullName -match '\\Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) {
+            $dumpbin = Get-ChildItem -Path "$vcRoot\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $dumpbin) {
+            throw "dumpbin.exe not found under $vcRoot\VC\Tools\MSVC"
+          }
+
+          $depsOutput = & $dumpbin /dependents "out\stage\whisper-cli.exe" 2>&1 | Out-String
+          Write-Host $depsOutput
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin /dependents failed with exit code $LASTEXITCODE"
+          }
+          if ("${{ matrix.backend }}" -eq "cpu" -and ($depsOutput -match '(?i)vulkan')) {
+            Write-Error "[FAIL] Forbidden Vulkan dynamic dependency detected in windows-x64-cpu!"
+            exit 1
+          }
+
+          & "out\stage\whisper-cli.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "whisper-cli.exe --help exited with $LASTEXITCODE"
+          }
+
+      - name: Package archive and write asset metadata (Unix)
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILENAME="${{ matrix.id }}.${{ matrix.archive_ext }}"
+          ARCHIVE_PATH="out/${FILENAME}"
+
+          tar -C out/stage -czf "$ARCHIVE_PATH" whisper-cli LICENSE.whisper.cpp.txt
+          TAR_LIST="$(tar -tzvf "$ARCHIVE_PATH")"
+          echo "$TAR_LIST"
+          echo "$TAR_LIST" | grep -E '^-rwxr-xr-x[@+]?.*whisper-cli$'
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            SHA256="$(sha256sum "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
+          else
+            SHA256="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
+          fi
+          SIZE_BYTES="$(wc -c < "$ARCHIVE_PATH" | tr -d '[:space:]')"
+
+          cat > out/asset.json <<EOF
+          {
+            "id": "${{ matrix.id }}",
+            "kind": "whisper_cli",
+            "platform": "${{ matrix.platform }}",
+            "arch": "${{ matrix.arch }}",
+            "backend": "${{ matrix.backend }}",
+            "filename": "${FILENAME}",
+            "sha256": "${SHA256}",
+            "size_bytes": ${SIZE_BYTES}
+          }
+          EOF
+          cat out/asset.json
+          rm -rf out/stage
+
+      - name: Package archive and write asset metadata (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $filename = "${{ matrix.id }}.${{ matrix.archive_ext }}"
+          $archivePath = "out\$filename"
+
+          Compress-Archive -Path "out\stage\*" -DestinationPath $archivePath -CompressionLevel Optimal -Force
+          $sha256 = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeBytes = [int64](Get-Item -Path $archivePath).Length
+
+          $meta = [ordered]@{
+            id         = "${{ matrix.id }}"
+            kind       = "whisper_cli"
+            platform   = "${{ matrix.platform }}"
+            arch       = "${{ matrix.arch }}"
+            backend    = "${{ matrix.backend }}"
+            filename   = $filename
+            sha256     = $sha256
+            size_bytes = $sizeBytes
+          }
+          $meta | ConvertTo-Json -Depth 4 | Set-Content -Path "out\asset.json" -Encoding utf8NoBOM
+          Get-Content "out\asset.json"
+          Remove-Item -Path "out\stage" -Recurse -Force
+
+      - name: Upload built whisper-cli artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.id }}
+          path: |
+            out/${{ matrix.id }}.${{ matrix.archive_ext }}
+            out/asset.json
+          if-no-files-found: error
+          retention-days: 5
+
+  build-ffmpeg:
+    name: Collect & verify static FFmpeg (${{ matrix.id }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - id: ffmpeg-darwin-arm64-static
+            os: macos-14
+            platform: darwin
+            arch: arm64
+            backend: static
+            archive_ext: tar.gz
+          - id: ffmpeg-darwin-x64-static
+            os: macos-14
+            platform: darwin
+            arch: x64
+            backend: static
+            archive_ext: tar.gz
+          - id: ffmpeg-windows-x64-static
+            os: windows-latest
+            platform: windows
+            arch: x64
+            backend: static
+            archive_ext: zip
+          - id: ffmpeg-linux-x64-static
+            os: ubuntu-22.04
+            platform: linux
+            arch: x64
+            backend: static
+            archive_ext: tar.gz
+
+    steps:
+      - name: Download and verify static FFmpeg/ffprobe (macOS)
+        if: matrix.platform == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tmp_dl/ffmpeg tmp_dl/ffprobe out/stage
+
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            FFMPEG_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip"
+            FFPROBE_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip"
+          else
+            FFMPEG_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip"
+            FFPROBE_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip"
+          fi
+
+          if ! curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.zip "$FFMPEG_URL" || \
+             ! curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffprobe.zip "$FFPROBE_URL"; then
+            if [ "${{ matrix.arch }}" = "x64" ]; then
+              echo "Primary macOS x64 FFmpeg mirror failed; falling back to evermeet.cx"
+              curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.zip "https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip"
+              curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffprobe.zip "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip"
+            else
+              exit 1
+            fi
+          fi
+
+          unzip -q -o tmp_dl/ffmpeg.zip -d tmp_dl/ffmpeg
+          unzip -q -o tmp_dl/ffprobe.zip -d tmp_dl/ffprobe
+
+          FFMPEG_BIN="$(find tmp_dl/ffmpeg -type f -name 'ffmpeg' | head -n 1)"
+          FFPROBE_BIN="$(find tmp_dl/ffprobe -type f -name 'ffprobe' | head -n 1)"
+          if [ -z "$FFMPEG_BIN" ] || [ -z "$FFPROBE_BIN" ]; then
+            echo "Extracted macOS ffmpeg or ffprobe binary not found" >&2
+            exit 1
+          fi
+
+          cp "$FFMPEG_BIN" out/stage/ffmpeg
+          cp "$FFPROBE_BIN" out/stage/ffprobe
+          xattr -cr out/stage || true
+          chmod 0755 out/stage/ffmpeg out/stage/ffprobe
+          ls -la out/stage
+
+          file out/stage/ffmpeg out/stage/ffprobe
+          for bin in out/stage/ffmpeg out/stage/ffprobe; do
+            ARCHS="$(lipo -archs "$bin")"
+            echo "$bin archs: $ARCHS"
+            if [ "${{ matrix.arch }}" = "arm64" ]; then
+              echo "$ARCHS" | grep -qw "arm64"
+            else
+              echo "$ARCHS" | grep -qw "x86_64"
+            fi
+            OTOOL_OUT="$(otool -L "$bin")"
+            echo "$OTOOL_OUT"
+            if echo "$OTOOL_OUT" | grep -qiE '(/opt/homebrew/|/usr/local/)'; then
+              echo "Forbidden non-system Homebrew/local dynamic library in $bin" >&2
+              exit 1
+            fi
+          done
+
+          RUN_PREFIX=()
+          if [ "${{ matrix.arch }}" = "x64" ]; then
+            if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+              sudo softwareupdate --install-rosetta --agree-to-license
+            fi
+            RUN_PREFIX=(arch -x86_64)
+          fi
+
+          "${RUN_PREFIX[@]}" out/stage/ffmpeg -version
+          "${RUN_PREFIX[@]}" out/stage/ffprobe -version
+          "${RUN_PREFIX[@]}" out/stage/ffmpeg -hide_banner -encoders | grep -qw "libx264"
+          "${RUN_PREFIX[@]}" out/stage/ffmpeg -hide_banner -filters | grep -qE '(^|[[:space:]])ass([[:space:]]|$)'
+          rm -rf tmp_dl
+
+      - name: Download and verify static FFmpeg/ffprobe (Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tmp_dl/extract out/stage
+          FFMPEG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl.tar.xz"
+          curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.tar.xz "$FFMPEG_URL"
+          tar -xf tmp_dl/ffmpeg.tar.xz -C tmp_dl/extract
+
+          FFMPEG_BIN="$(find tmp_dl/extract -type f -name 'ffmpeg' | head -n 1)"
+          FFPROBE_BIN="$(find tmp_dl/extract -type f -name 'ffprobe' | head -n 1)"
+          if [ -z "$FFMPEG_BIN" ] || [ -z "$FFPROBE_BIN" ]; then
+            echo "Extracted Linux ffmpeg or ffprobe binary not found" >&2
+            exit 1
+          fi
+
+          cp "$FFMPEG_BIN" out/stage/ffmpeg
+          cp "$FFPROBE_BIN" out/stage/ffprobe
+          chmod 0755 out/stage/ffmpeg out/stage/ffprobe
+          ls -la out/stage
+          file out/stage/ffmpeg out/stage/ffprobe
+
+          for bin in out/stage/ffmpeg out/stage/ffprobe; do
+            LDD_OUT="$(ldd "$bin" 2>&1 || true)"
+            echo "$LDD_OUT"
+            if echo "$LDD_OUT" | grep -qiE '(libx264|libass|libav)'; then
+              echo "Expected static ffmpeg/ffprobe without shared libass/libx264/libav linkage in $bin" >&2
+              exit 1
+            fi
+          done
+
+          out/stage/ffmpeg -version
+          out/stage/ffprobe -version
+          out/stage/ffmpeg -hide_banner -encoders | grep -qw "libx264"
+          out/stage/ffmpeg -hide_banner -filters | grep -qE '(^|[[:space:]])ass([[:space:]]|$)'
+          rm -rf tmp_dl
+
+      - name: Download and verify static FFmpeg/ffprobe (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "tmp_dl\extract", "out\stage" | Out-Null
+
+          $primaryUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl.zip"
+          $fallbackUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          $zipPath = "tmp_dl\ffmpeg.zip"
+
+          try {
+            Invoke-WebRequest -Uri $primaryUrl -OutFile $zipPath -UseBasicParsing
+          }
+          catch {
+            Write-Warning "Primary BtbN Windows FFmpeg download failed ($($_.Exception.Message)); falling back to gyan.dev"
+            Invoke-WebRequest -Uri $fallbackUrl -OutFile $zipPath -UseBasicParsing
+          }
+
+          Expand-Archive -Path $zipPath -DestinationPath "tmp_dl\extract" -Force
+          $ffmpegExe = Get-ChildItem -Path "tmp_dl\extract" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1 -ExpandProperty FullName
+          $ffprobeExe = Get-ChildItem -Path "tmp_dl\extract" -Recurse -Filter "ffprobe.exe" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "Extracted Windows ffmpeg.exe or ffprobe.exe not found"
+          }
+
+          Copy-Item -Path $ffmpegExe -Destination "out\stage\ffmpeg.exe" -Force
+          Copy-Item -Path $ffprobeExe -Destination "out\stage\ffprobe.exe" -Force
+
+          & "out\stage\ffmpeg.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "out\stage\ffprobe.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $encoders = & "out\stage\ffmpeg.exe" -hide_banner -encoders 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($encoders -notmatch '(?m)(^|\s)libx264(\s|$)') {
+            throw "ffmpeg -encoders does not contain libx264"
+          }
+
+          $filters = & "out\stage\ffmpeg.exe" -hide_banner -filters 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($filters -notmatch '(?m)(^|\s)ass(\s|$)') {
+            throw "ffmpeg -filters does not contain ass"
+          }
+
+          Remove-Item -Path "tmp_dl" -Recurse -Force
+
+      - name: Package FFmpeg archive and write asset metadata (Unix)
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILENAME="${{ matrix.id }}.${{ matrix.archive_ext }}"
+          ARCHIVE_PATH="out/${FILENAME}"
+
+          tar -C out/stage -czf "$ARCHIVE_PATH" ffmpeg ffprobe
+          TAR_LIST="$(tar -tzvf "$ARCHIVE_PATH")"
+          echo "$TAR_LIST"
+          echo "$TAR_LIST" | grep -E '^-rwxr-xr-x[@+]?.*ffmpeg$'
+          echo "$TAR_LIST" | grep -E '^-rwxr-xr-x[@+]?.*ffprobe$'
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            SHA256="$(sha256sum "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
+          else
+            SHA256="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
+          fi
+          SIZE_BYTES="$(wc -c < "$ARCHIVE_PATH" | tr -d '[:space:]')"
+
+          cat > out/asset.json <<EOF
+          {
+            "id": "${{ matrix.id }}",
+            "kind": "ffmpeg",
+            "platform": "${{ matrix.platform }}",
+            "arch": "${{ matrix.arch }}",
+            "backend": "${{ matrix.backend }}",
+            "filename": "${FILENAME}",
+            "sha256": "${SHA256}",
+            "size_bytes": ${SIZE_BYTES}
+          }
+          EOF
+          cat out/asset.json
+          rm -rf out/stage
+
+      - name: Package FFmpeg archive and write asset metadata (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $filename = "${{ matrix.id }}.${{ matrix.archive_ext }}"
+          $archivePath = "out\$filename"
+
+          Compress-Archive -Path "out\stage\*" -DestinationPath $archivePath -CompressionLevel Optimal -Force
+          $sha256 = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeBytes = [int64](Get-Item -Path $archivePath).Length
+
+          $meta = [ordered]@{
+            id         = "${{ matrix.id }}"
+            kind       = "ffmpeg"
+            platform   = "${{ matrix.platform }}"
+            arch       = "${{ matrix.arch }}"
+            backend    = "${{ matrix.backend }}"
+            filename   = $filename
+            sha256     = $sha256
+            size_bytes = $sizeBytes
+          }
+          $meta | ConvertTo-Json -Depth 4 | Set-Content -Path "out\asset.json" -Encoding utf8NoBOM
+          Get-Content "out\asset.json"
+          Remove-Item -Path "out\stage" -Recurse -Force
+
+      - name: Upload FFmpeg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.id }}
+          path: |
+            out/${{ matrix.id }}.${{ matrix.archive_ext }}
+            out/asset.json
+          if-no-files-found: error
+          retention-days: 5
+
+  assemble-and-release:
+    name: Verify manifest, compliance gates & publish release
+    needs:
+      - build-whisper-cli
+      - build-ffmpeg
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download built asset artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          path: artifacts-staging
+
+      - name: Enforce GPLv2+ license documentation gate (G4-2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for req in "LICENSES/GPL-2.0.txt" "LICENSES/THIRD_PARTY_LICENSES.md"; do
+            if [ ! -s "$req" ]; then
+              echo "[FAIL] G4-2 license gate failed: '$req' is missing or empty" >&2
+              exit 1
+            fi
+            ls -lh "$req"
+          done
+          echo "[PASS] G4-2 license documentation gate"
+
+      - name: Assemble release directory and generate manifest.json
+        shell: bash
+        env:
+          ASSET_TAG: ${{ github.event_name == 'push' && github.ref_name || (inputs.assets_tag || 'assets-v1') }}
+          WHISPER_CPP_TAG: ${{ inputs.whisper_cpp_tag || 'v1.7.4' }}
+          RELEASE_VERSION: ${{ inputs.release_version || '1.0.0' }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ASSET_TAG" ]; then
+            echo "Resolved ASSET_TAG cannot be empty" >&2
+            exit 1
+          fi
+          echo "ASSET_TAG=$ASSET_TAG" >> "$GITHUB_ENV"
+
+          node - <<'EOF'
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const EXPECTED_IDS = [
+            'whisper-cli-darwin-arm64-metal',
+            'whisper-cli-darwin-x64-cpu',
+            'whisper-cli-windows-x64-vulkan',
+            'whisper-cli-windows-x64-cpu',
+            'whisper-cli-linux-x64-vulkan',
+            'whisper-cli-linux-x64-cpu',
+            'ffmpeg-darwin-arm64-static',
+            'ffmpeg-darwin-x64-static',
+            'ffmpeg-windows-x64-static',
+            'ffmpeg-linux-x64-static',
+          ];
+
+          const stagingRoot = path.resolve('artifacts-staging');
+          const releaseDir = path.resolve('release-dir');
+          fs.rmSync(releaseDir, { recursive: true, force: true });
+          fs.mkdirSync(releaseDir, { recursive: true });
+
+          const repo = process.env.GITHUB_REPO;
+          const tag = process.env.ASSET_TAG;
+          const version = process.env.RELEASE_VERSION;
+          const whisperTag = process.env.WHISPER_CPP_TAG;
+
+          const discovered = new Map();
+          function findAssetMetas(dir) {
+            const results = [];
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const fullPath = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                results.push(...findAssetMetas(fullPath));
+              } else if (entry.isFile() && entry.name === 'asset.json') {
+                results.push(fullPath);
+              }
+            }
+            return results;
+          }
+
+          async function sha256File(filePath) {
+            return new Promise((resolve, reject) => {
+              const hash = crypto.createHash('sha256');
+              const stream = fs.createReadStream(filePath);
+              stream.on('data', (chunk) => hash.update(chunk));
+              stream.on('error', reject);
+              stream.on('end', () => resolve(hash.digest('hex')));
+            });
+          }
+
+          (async () => {
+            const metaFiles = findAssetMetas(stagingRoot);
+            if (metaFiles.length === 0) {
+              throw new Error(`No asset.json files found under ${stagingRoot}`);
+            }
+
+            for (const metaPath of metaFiles) {
+              const subDir = path.dirname(metaPath);
+              const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+              const archiveSrc = path.join(subDir, meta.filename);
+              if (!fs.existsSync(archiveSrc)) {
+                throw new Error(`Missing archive '${meta.filename}' in ${subDir}`);
+              }
+
+              const actualSha = await sha256File(archiveSrc);
+              const actualSize = fs.statSync(archiveSrc).size;
+              if (actualSha !== meta.sha256) {
+                throw new Error(`SHA-256 mismatch for ${meta.id}: meta=${meta.sha256} actual=${actualSha}`);
+              }
+              if (actualSize !== meta.size_bytes) {
+                throw new Error(`Size mismatch for ${meta.id}: meta=${meta.size_bytes} actual=${actualSize}`);
+              }
+
+              const archiveDest = path.join(releaseDir, meta.filename);
+              fs.copyFileSync(archiveSrc, archiveDest);
+
+              if (discovered.has(meta.id)) {
+                throw new Error(`Duplicate asset id '${meta.id}'`);
+              }
+              discovered.set(meta.id, {
+                id: meta.id,
+                kind: meta.kind,
+                platform: meta.platform,
+                arch: meta.arch,
+                backend: meta.backend,
+                url: `https://github.com/${repo}/releases/download/${tag}/${meta.filename}`,
+                sha256: actualSha,
+                size_bytes: actualSize,
+              });
+            }
+
+            const assets = [];
+            for (const expectedId of EXPECTED_IDS) {
+              const item = discovered.get(expectedId);
+              if (!item) {
+                throw new Error(`Missing required built asset '${expectedId}'`);
+              }
+              assets.push(item);
+            }
+
+            const manifest = {
+              version,
+              assets,
+            };
+            fs.writeFileSync(
+              path.join(releaseDir, 'manifest.json'),
+              `${JSON.stringify(manifest, null, 2)}\n`,
+              'utf8',
+            );
+
+            const rows = assets.map(
+              (a) => `| \`${a.id}\` | \`${a.kind}\` | \`${a.platform}-${a.arch}\` | \`${a.backend}\` | ${a.size_bytes} | \`${a.sha256}\` |`,
+            );
+            const notes = [
+              `# mini-sub-tran External Binary Assets (${tag})`,
+              '',
+              `- **Manifest Version:** \`${version}\``,
+              `- **whisper.cpp Ref:** \`${whisperTag}\` (<https://github.com/ggml-org/whisper.cpp>)`,
+              '- **FFmpeg:** Static GPLv2+ builds (`libx264` + `libass`)',
+              '- **Licenses Attached:** `GPL-2.0.txt` and `THIRD_PARTY_LICENSES.md`',
+              '',
+              '| Asset ID | Kind | Target | Backend | Size (bytes) | SHA-256 |',
+              '| :--- | :--- | :--- | :--- | ---: | :--- |',
+              ...rows,
+              '',
+            ].join('\n');
+            fs.writeFileSync('release-notes.md', notes, 'utf8');
+            console.log(`Assembled ${assets.length} assets into release-dir/manifest.json`);
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+
+      - name: Verify manifest.json and local asset checksums (G4-1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/verify-manifest.mjs release-dir/manifest.json --check-files release-dir/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.ASSET_TAG }}
+          name: "External Assets (${{ env.ASSET_TAG }})"
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            release-dir/*
+            LICENSES/GPL-2.0.txt
+            LICENSES/THIRD_PARTY_LICENSES.md
