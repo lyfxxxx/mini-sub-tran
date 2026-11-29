@@ -10,7 +10,7 @@ import {
   Square,
   X,
 } from 'lucide-vue-next';
-import { apiClient, CoreClientError } from '@/api/client';
+import { apiClient } from '@/api/client';
 import type {
   ExportTargetKind,
   QueueExportJobRequest,
@@ -181,19 +181,9 @@ async function pauseBatchTask(taskId: string): Promise<void> {
 }
 
 async function retryBatchTask(taskId: string): Promise<void> {
+  appStore.clearError();
   try {
-    try {
-      await apiClient.rerunFromStep(taskId, null, false);
-    } catch (err) {
-      if (
-        err instanceof CoreClientError &&
-        err.errorCode === 'proofread_overwrite_requires_confirmation'
-      ) {
-        await apiClient.rerunFromStep(taskId, null, true);
-      } else {
-        throw err;
-      }
-    }
+    await apiClient.rerunFromStep(taskId, null, false);
     await appStore.refreshHistory();
     await loadBatchDetails();
   } catch (err) {

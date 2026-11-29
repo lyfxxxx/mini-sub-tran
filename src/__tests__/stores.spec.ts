@@ -369,6 +369,123 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
     expect(paused).toBe(true);
     await runPromise;
     const pausedDetail = await slowMock.getTaskDetail('task-3');
-    expect(pausedDetail.task.status).toBe('paused');
+    expect(pausedDetail.task.status).toBe('cancelled');
+  });
+
+  it('updates liveNodeStates on record-less NodeStatusEvent and refreshes on cancelled/paused TaskProgressEvent', async () => {
+    const base = createMockApiClient();
+    const getDetailSpy = vi.spyOn(base, 'getTaskDetail');
+    setApiClient(base);
+
+    const taskStore = useTaskStore();
+    await taskStore.selectTask('task-1');
+    const callsAfterSelect = getDetailSpy.mock.calls.length;
+
+    await taskStore.handleNodeStatusEvent({
+      task_id: 'task-1',
+      node_id: 'asr',
+      step_index: 1,
+      status: 'running',
+      progress: 0.42,
+      record: null,
+      error: null,
+    });
+    expect(taskStore.liveNodeStates.asr).toEqual({
+      status: 'running',
+      progress: 0.42,
+      error: null,
+    });
+
+    await taskStore.handleNodeStatusEvent({
+      task_id: 'task-1',
+      node_id: 'asr',
+      step_index: 1,
+      status: 'failed',
+      progress: null,
+      record: null,
+      error: { error_code: 'ffmpeg_failed', params: { detail: 'codec failure' } },
+    });
+    expect(taskStore.liveNodeStates.asr).toEqual({
+      status: 'failed',
+      progress: null,
+      error: { error_code: 'ffmpeg_failed', params: { detail: 'codec failure' } },
+    });
+
+    await taskStore.handleTaskProgressEvent({
+      task_id: 'task-1',
+      status: 'cancelled',
+      awaiting_review: false,
+    });
+    expect(getDetailSpy.mock.calls.length).toBe(callsAfterSelect + 1);
+    expect(taskStore.liveNodeStates).toEqual({});
+
+    await taskStore.handleNodeStatusEvent({
+      task_id: 'task-1',
+      node_id: 'translate',
+      step_index: 4,
+      status: 'running',
+      progress: 0.25,
+      record: null,
+      error: null,
+    });
+    expect(taskStore.liveNodeStates.translate?.status).toBe('running');
+
+    await taskStore.handleTaskProgressEvent({
+      task_id: 'task-1',
+      status: 'paused',
+      awaiting_review: false,
+    });
+    expect(getDetailSpy.mock.calls.length).toBe(callsAfterSelect + 2);
+    expect(taskStore.liveNodeStates).toEqual({});
+  });
+
+  it('avoids Tokio refresh race on desktop rerunFromStep and pauseActiveTask', async () => {
+    const base = createMockApiClient();
+    const rerunMock = vi.fn(async () => null);
+    const pauseMock = vi.fn(async () => true);
+    const getDetailSpy = vi.fn((id: string) => base.getTaskDetail(id));
+    setApiClient({
+      ...base,
+      getTaskDetail: getDetailSpy,
+      rerunFromStep: rerunMock,
+      pauseTask: pauseMock,
+    });
+
+    const taskStore = useTaskStore();
+    await taskStore.selectTask('task-1');
+    const callsAfterSelect = getDetailSpy.mock.calls.length;
+
+    await taskStore.handleNodeStatusEvent({
+      task_id: 'task-1',
+      node_id: 'translate',
+      step_index: 4,
+      status: 'failed',
+      progress: null,
+      record: null,
+      error: { error_code: 'other', params: { detail: 'old error' } },
+    });
+
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      await taskStore.rerunFromStep(3, true);
+      expect(rerunMock).toHaveBeenCalledWith('task-1', 3, true);
+      // Must NOT race getTaskDetail against async Tokio background submission
+      expect(getDetailSpy.mock.calls.length).toBe(callsAfterSelect);
+      expect(taskStore.liveNodeStates).toEqual({});
+      expect(taskStore.activeTaskDetail?.task.status).toBe('running');
+      expect(taskStore.activeTaskDetail?.node_runs.map((r) => r.node_id)).toEqual([
+        'extract_audio',
+        'asr',
+        'smart_split',
+      ]);
+
+      const paused = await taskStore.pauseActiveTask();
+      expect(paused).toBe(true);
+      expect(pauseMock).toHaveBeenCalledWith('task-1');
+      expect(getDetailSpy.mock.calls.length).toBe(callsAfterSelect);
+    } finally {
+      delete win.__TAURI_INTERNALS__;
+    }
   });
 });

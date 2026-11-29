@@ -5,14 +5,8 @@
   "windows": [
     "main"
   ],
-  "remote": {
-    "urls": [
-      "http://localhost:*/**"
-    ]
-  },
   "permissions": [
     "core:default",
-    "dialog:default",
-    "shell:default"
+    "dialog:default"
   ]
 }

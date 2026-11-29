@@ -18,6 +18,7 @@ import {
 } from 'lucide-vue-next';
 import { CoreClientError } from '@/api/client';
 import type {
+  CoreErrorPayload,
   NodeRunRecord,
   NodeStatus,
   PipelineNode,
@@ -28,7 +29,7 @@ import CostSummaryPopover from '@/components/CostSummaryPopover.vue';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
-import { useTaskStore } from '@/stores/useTaskStore';
+import { useTaskStore, type LiveNodeState } from '@/stores/useTaskStore';
 import {
   formatCueTimestamp,
   formatCurrency,
@@ -49,7 +50,7 @@ import {
 
 const MAX_DIFF_CUES = 50;
 
-const { t, translateBuiltinName } = useI18n();
+const { t, translateBuiltinName, translateCoreError } = useI18n();
 const appStore = useAppStore();
 const configStore = useConfigStore();
 const taskStore = useTaskStore();
@@ -174,7 +175,24 @@ function getNodeRun(nodeId: string): NodeRunRecord | null {
   return taskDetail.value?.node_runs.find((r) => r.node_id === nodeId) ?? null;
 }
 
+function getLiveNodeState(nodeId: string): LiveNodeState | null {
+  return taskStore.liveNodeStates[nodeId] ?? null;
+}
+
+function liveNodeProgress(nodeId: string): number | null {
+  const progress = getLiveNodeState(nodeId)?.progress;
+  return typeof progress === 'number' && Number.isFinite(progress) ? progress : null;
+}
+
+function liveNodeError(nodeId: string): CoreErrorPayload | null {
+  return getLiveNodeState(nodeId)?.error ?? null;
+}
+
 function resolveDisplayStatus(node: PipelineNode, idx: number): NodeStatus {
+  const live = getLiveNodeState(node.id);
+  if (live) {
+    return live.status;
+  }
   const run = getNodeRun(node.id);
   if (run?.status === 'running') {
     return 'running';
@@ -722,10 +740,18 @@ defineExpose({
             </span>
             <span
               :data-testid="`step-status-${node.id}`"
-              class="text-[11px] px-2 py-0.5 rounded-full border font-medium shrink-0"
+              class="text-[11px] px-2 py-0.5 rounded-full border font-medium shrink-0 tabular-nums"
               :class="statusBadgeClass(resolveDisplayStatus(node, idx))"
             >
               {{ t(`status.${resolveDisplayStatus(node, idx)}`) }}
+              <template
+                v-if="
+                  resolveDisplayStatus(node, idx) === 'running' &&
+                  liveNodeProgress(node.id) !== null
+                "
+              >
+                · {{ formatPercent(liveNodeProgress(node.id)!) }}%
+              </template>
             </span>
           </button>
 
@@ -817,6 +843,15 @@ defineExpose({
             />
             <ChevronDown v-else class="w-4 h-4 text-ink-muted" />
           </div>
+        </div>
+
+        <div
+          v-if="resolveDisplayStatus(node, idx) === 'failed' && liveNodeError(node.id)"
+          :data-testid="`step-live-error-${node.id}`"
+          class="px-3 py-1.5 rounded-[8px] bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300"
+          @click.stop
+        >
+          {{ translateCoreError(liveNodeError(node.id)!) }}
         </div>
 
         <!-- Inline Editable LLM Node Config -->
@@ -966,8 +1001,12 @@ defineExpose({
 
           <div
             v-else-if="
-              !activeStepDetail ||
-              (!activeStepRecord && !activeStepDetail.input_doc && !activeStepDetail.output_doc)
+              (!activeStepDetail && !liveNodeError(node.id)) ||
+              (activeStepDetail &&
+                !activeStepRecord &&
+                !activeStepDetail.input_doc &&
+                !activeStepDetail.output_doc &&
+                !liveNodeError(node.id))
             "
             class="text-xs text-ink-muted py-2"
           >
@@ -1064,12 +1103,15 @@ defineExpose({
 
             <!-- Sanitized error & log summary -->
             <div
-              v-if="activeStepRecord?.sanitized_error"
+              v-if="activeStepRecord?.sanitized_error || liveNodeError(node.id)"
               data-testid="step-error-log"
               class="px-3 py-2 rounded-[10px] bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300 whitespace-pre-wrap"
             >
               <div class="font-semibold mb-0.5">{{ t('taskDetail.stepDetail.errorLog') }}</div>
-              {{ activeStepRecord.sanitized_error }}
+              {{
+                activeStepRecord?.sanitized_error ||
+                (liveNodeError(node.id) ? translateCoreError(liveNodeError(node.id)!) : '')
+              }}
             </div>
 
             <div

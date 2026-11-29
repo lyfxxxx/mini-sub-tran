@@ -258,7 +258,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
       </header>
 
       <!-- Tab Content -->
-      <KeepAlive>
+      <KeepAlive :max="3">
         <PipelineStepList
           v-if="activeTab === 'pipeline'"
           :key="`pipeline-${task.id}`"

@@ -26,9 +26,7 @@
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$APPDATA/**",
-          "$CACHE/**",
-          "$TEMP/**"
+          "$APPCACHE/tasks/*/previews/**"
         ]
       }
     }

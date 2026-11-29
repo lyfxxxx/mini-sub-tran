@@ -222,22 +222,35 @@ pub async fn import_local_asset(
     asset_kind: String,
     source_path: String,
 ) -> Result<String, CoreErrorPayload> {
+    import_local_asset_impl(&state, &asset_kind, &source_path).map_err(to_payload)
+}
+
+pub(crate) fn import_local_asset_impl(
+    state: &AppState,
+    asset_kind: &str,
+    source_path: &str,
+) -> mini_sub_core::CoreResult<String> {
     let trimmed = source_path.trim();
     if trimmed.is_empty() {
-        return Err(to_payload(CoreError::Storage(
+        return Err(CoreError::Storage(
             "source_path cannot be empty".to_string(),
-        )));
+        ));
     }
     let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(CoreError::Storage(
+            "imported asset path must be an absolute path".to_string(),
+        ));
+    }
     if !path.is_file() {
-        return Err(to_payload(CoreError::Storage(format!(
+        return Err(CoreError::Storage(format!(
             "selected asset is not an existing regular file: {}",
             path.display()
-        ))));
+        )));
     }
 
     let path_str = path.to_string_lossy().into_owned();
-    let mut settings = state.db.load_settings().map_err(to_payload)?;
+    let mut settings = state.db.load_settings()?;
     match asset_kind.trim().to_ascii_lowercase().as_str() {
         "ffmpeg" => settings.ffmpeg_path = Some(path_str.clone()),
         "ffprobe" => settings.ffprobe_path = Some(path_str.clone()),
@@ -256,12 +269,12 @@ pub async fn import_local_asset(
             }
         }
         unknown => {
-            return Err(to_payload(CoreError::InvalidWorkflow(format!(
+            return Err(CoreError::InvalidWorkflow(format!(
                 "unknown asset_kind: {unknown}"
-            ))));
+            )));
         }
     }
-    state.db.save_settings(&settings).map_err(to_payload)?;
+    state.db.save_settings(&settings)?;
     Ok(path_str)
 }
 
@@ -288,16 +301,28 @@ pub async fn clear_cache(
     state: State<'_, AppState>,
     task_id: Option<String>,
 ) -> Result<CacheStatsDto, CoreErrorPayload> {
+    clear_cache_impl(&state, task_id).await.map_err(to_payload)
+}
+
+pub(crate) async fn clear_cache_impl(
+    state: &AppState,
+    task_id: Option<String>,
+) -> mini_sub_core::CoreResult<CacheStatsDto> {
+    if state.scheduler.has_active_jobs() {
+        return Err(CoreError::InvalidWorkflow(
+            "cannot clear cache while pipeline or export jobs are active".to_string(),
+        ));
+    }
+
     let cache = state.cache.clone();
     tokio::task::spawn_blocking(move || match task_id {
         Some(tid) => cache.clear_task(&tid),
         None => cache.clear_all(),
     })
     .await
-    .map_err(|e| to_payload(CoreError::Storage(format!("cache clear join failed: {e}"))))?
-    .map_err(to_payload)?;
+    .map_err(|e| CoreError::Storage(format!("cache clear join failed: {e}")))??;
 
-    compute_cache_stats_async(&state).await.map_err(to_payload)
+    compute_cache_stats_async(state).await
 }
 
 pub(crate) async fn compute_cache_stats_async(
@@ -431,5 +456,162 @@ mod tests {
             Some("D:/app/assets/models/ggml-small-q5_0.bin")
         );
         assert_eq!(reloaded.local_asr.model_name, "ggml-small-q5_0");
+    }
+
+    #[test]
+    fn import_local_asset_rejects_relative_paths_and_registers_absolute_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::init(
+            tmp.path().join("app_data"),
+            tmp.path().join("cache"),
+            mini_sub_core::noop_event_sink(),
+        )
+        .unwrap();
+
+        for rel in ["ffmpeg", "./ffmpeg.exe", "models/ggml-base.bin"] {
+            let err = import_local_asset_impl(&state, "ffmpeg", rel).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Storage(ref msg) if msg.contains("absolute path")),
+                "expected relative path '{rel}' to be rejected, got {err:?}"
+            );
+        }
+
+        let bin_file = tmp.path().join("ffmpeg.exe");
+        std::fs::write(&bin_file, b"stub").unwrap();
+        let registered =
+            import_local_asset_impl(&state, "ffmpeg", &bin_file.to_string_lossy()).unwrap();
+        assert_eq!(registered, bin_file.to_string_lossy());
+        let settings = state.db.load_settings().unwrap();
+        assert_eq!(
+            settings.ffmpeg_path.as_deref(),
+            Some(bin_file.to_string_lossy().as_ref())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clear_cache_rejects_when_active_jobs_are_running_and_succeeds_once_idle() {
+        use mini_sub_core::{
+            EventSink, PipelineEvent, SubtitleCue, SubtitleDocument, TaskRecord, TaskStatus,
+            WorkflowPreset,
+        };
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_sink = Arc::clone(&gate);
+
+        let emit: EventSink = Arc::new(move |ev| {
+            if matches!(
+                ev,
+                PipelineEvent::TaskStatusChanged {
+                    status: TaskStatus::Running,
+                    ..
+                }
+            ) {
+                let (lock, cvar) = &*gate_sink;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cvar.notify_all();
+                while !state.1 {
+                    let (next, res) = cvar.wait_timeout(state, Duration::from_secs(5)).unwrap();
+                    state = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let state =
+            AppState::init(tmp.path().join("app_data"), tmp.path().join("cache"), emit).unwrap();
+
+        struct ReleaseOnDrop(Arc<(Mutex<(bool, bool)>, Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.0;
+                if let Ok(mut st) = lock.lock() {
+                    st.1 = true;
+                    cvar.notify_all();
+                }
+            }
+        }
+        let _release_guard = ReleaseOnDrop(Arc::clone(&gate));
+
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let task = TaskRecord::new_from_preset("t-active-cache", "missing_clip.mp4", &preset);
+        state.db.create_task(&task).unwrap();
+        state
+            .cache
+            .write_step_doc(
+                "t-other-cached",
+                "asr",
+                &SubtitleDocument {
+                    cues: vec![SubtitleCue {
+                        id: 1,
+                        start_ms: 0,
+                        end_ms: 500,
+                        source_text: "hello".to_string(),
+                        target_text: None,
+                        words: None,
+                    }],
+                    language: Some("en".to_string()),
+                    has_word_timestamps: false,
+                },
+            )
+            .unwrap();
+
+        // Point ffmpeg_path to a missing binary so the job exits cleanly right after release.
+        let mut settings = state.db.load_settings().unwrap();
+        settings.ffmpeg_path = Some(
+            tmp.path()
+                .join("missing-ffmpeg.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        state.db.save_settings(&settings).unwrap();
+
+        let handle = state
+            .scheduler
+            .submit_task("t-active-cache", None, true)
+            .unwrap();
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                let (next, res) = cvar.wait_timeout(st, Duration::from_secs(5)).unwrap();
+                st = next;
+                assert!(!res.timed_out(), "timed out waiting for active job start");
+            }
+        }
+        assert!(state.scheduler.has_active_jobs());
+
+        let err_all = clear_cache_impl(&state, None).await.unwrap_err();
+        assert!(matches!(err_all, CoreError::InvalidWorkflow(_)));
+        let err_one = clear_cache_impl(&state, Some("t-other-cached".to_string()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_one, CoreError::InvalidWorkflow(_)));
+
+        // Cached artifact must remain untouched while active job runs.
+        assert!(state
+            .cache
+            .read_step_doc("t-other-cached", "asr")
+            .unwrap()
+            .is_some());
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cvar.notify_all();
+        }
+        let _ = handle.await;
+        assert!(!state.scheduler.has_active_jobs());
+
+        let stats = clear_cache_impl(&state, None).await.unwrap();
+        assert_eq!(stats.total_bytes, 0);
+        assert_eq!(stats.task_count, 0);
     }
 }

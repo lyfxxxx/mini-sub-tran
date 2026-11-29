@@ -10,6 +10,16 @@ import { useConfigStore } from '@/stores/useConfigStore';
 import { useTaskStore } from '@/stores/useTaskStore';
 import type { TaskDetailDto } from '@/bindings';
 import { cloneData } from '@/utils/workflow';
+
+const webviewMockState = vi.hoisted(() => ({
+  onDragDropEvent: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/webview', () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: webviewMockState.onDragDropEvent,
+  }),
+}));
 import SidebarNav from '@/components/SidebarNav.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import PipelineStepList from '@/components/PipelineStepList.vue';
@@ -1080,5 +1090,220 @@ describe('Phase 3 Task 4 UI component gates', () => {
     expect(wrapper.find('[data-testid="export-notice"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="preview-primary-line"]').text()).toContain('大家好');
     expect(wrapper.get('[data-testid="style-alignment"]').findAll('option')).toHaveLength(9);
+  });
+
+  it('regression 9: PipelineStepList renders live running progress and error from record-less NodeStatusEvent', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(PipelineStepList);
+    await flushPromises();
+
+    await taskStore.handleNodeStatusEvent({
+      task_id: 'task-1',
+      node_id: 'asr',
+      step_index: 1,
+      status: 'running',
+      progress: 0.45,
+      record: null,
+      error: null,
+    });
+    await nextTick();
+
+    const asrStatus = wrapper.get('[data-testid="step-status-asr"]');
+    expect(asrStatus.text()).toContain(useI18n().t('status.running'));
+    expect(asrStatus.text()).toContain('45%');
+
+    await taskStore.handleNodeStatusEvent({
+      task_id: 'task-1',
+      node_id: 'asr',
+      step_index: 1,
+      status: 'failed',
+      progress: null,
+      record: null,
+      error: { error_code: 'ffmpeg_failed', params: { detail: 'stream decode error' } },
+    });
+    await nextTick();
+
+    expect(asrStatus.text()).toContain(useI18n().t('status.failed'));
+    expect(wrapper.get('[data-testid="step-live-error-asr"]').text()).toContain(
+      'stream decode error',
+    );
+  });
+
+  it('regression 10: TaskDetailView KeepAlive max=3 prunes old task tabs when switching across tasks', async () => {
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    await configStore.loadAll();
+    await appStore.refreshHistory();
+
+    appStore.openTask('task-1');
+    const wrapper = mount(TaskDetailView);
+    await flushPromises();
+
+    // Visit proofread & style on task-1 with an unsaved edit in proofread
+    await wrapper.get('[data-testid="tab-proofread"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="cue-target-1"]').setValue('task-1 unsaved draft');
+
+    await wrapper.get('[data-testid="tab-style"]').trigger('click');
+    await flushPromises();
+
+    // Visit all 3 tabs of task-2 so KeepAlive :max="3" evicts task-1 cached tabs
+    appStore.openTask('task-2');
+    await flushPromises();
+    await wrapper.get('[data-testid="tab-proofread"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="tab-style"]').trigger('click');
+    await flushPromises();
+
+    // Switch back to task-1 and verify proofread tab re-mounted cleanly without stale unsaved draft
+    appStore.openTask('task-1');
+    await flushPromises();
+    await wrapper.get('[data-testid="tab-proofread"]').trigger('click');
+    await flushPromises();
+    expect((wrapper.get('[data-testid="cue-target-1"]').element as HTMLTextAreaElement).value).not.toBe(
+      'task-1 unsaved draft',
+    );
+  });
+
+  it('regression 11: BatchView retryBatchTask surfaces proofread overwrite error instead of silently overwriting', async () => {
+    const base = createMockApiClient();
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+
+    const presets = await base.listWorkflowPresets();
+    const created = await base.createTasks(
+      [
+        {
+          source_media_path: '/mock/media/batch_retry_1.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: presets[1].id,
+            preset_name: presets[1].name,
+            nodes: cloneData(presets[1].nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'Batch Retry 1',
+        },
+        {
+          source_media_path: '/mock/media/batch_retry_2.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: presets[1].id,
+            preset_name: presets[1].name,
+            nodes: cloneData(presets[1].nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'Batch Retry 2',
+        },
+      ],
+      'Retry Batch',
+      true,
+    );
+
+    const t1 = created.task_ids[0];
+    const proof = await base.getProofread(t1);
+    await base.saveProofread(t1, proof.doc, true);
+    const failedDetail = await base.getTaskDetail(t1);
+    failedDetail.task.status = 'failed';
+
+    const rerunSpy = vi.fn(base.rerunFromStep.bind(base));
+    setApiClient({
+      ...base,
+      listHistory: async () => {
+        const list = await base.listHistory();
+        return list.map((item) => (item.id === t1 ? { ...item, status: 'failed' } : item));
+      },
+      getTaskDetail: async (id) =>
+        id === t1 ? cloneData(failedDetail) : base.getTaskDetail(id),
+      rerunFromStep: rerunSpy,
+    });
+
+    await configStore.loadAll();
+    await appStore.refreshHistory();
+    appStore.openBatch(created.batch_id!);
+
+    const wrapper = mount(BatchView);
+    await flushPromises();
+
+    await wrapper.get(`[data-testid="batch-retry-${t1}"]`).trigger('click');
+    await flushPromises();
+
+    expect(rerunSpy).toHaveBeenCalledTimes(1);
+    expect(rerunSpy).toHaveBeenCalledWith(t1, null, false);
+    expect(appStore.lastError?.error_code).toBe('proofread_overwrite_requires_confirmation');
+  });
+
+  it('regression 12: NewTaskView handles native Tauri onDragDropEvent and unmounts mid-flight safely', async () => {
+    const mock = createMockApiClient();
+    const probeSpy = vi.spyOn(mock, 'probeFiles');
+    setApiClient(mock);
+
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      let registeredHandler: ((ev: { payload: unknown }) => void) | null = null;
+      const unlistenSpy = vi.fn();
+      webviewMockState.onDragDropEvent.mockReset();
+      webviewMockState.onDragDropEvent.mockImplementationOnce(async (cb) => {
+        registeredHandler = cb;
+        return unlistenSpy;
+      });
+
+      const wrapper = mount(NewTaskView);
+      await flushPromises();
+
+      expect(webviewMockState.onDragDropEvent).toHaveBeenCalledTimes(1);
+      expect(registeredHandler).not.toBeNull();
+
+      registeredHandler!({ payload: { type: 'enter', paths: ['C:\\media\\clip.mp4'], position: { x: 0, y: 0 } } });
+      await nextTick();
+      expect(wrapper.get('[data-testid="media-dropzone"]').classes()).toContain('border-accent');
+
+      registeredHandler!({ payload: { type: 'leave' } });
+      await nextTick();
+      expect(wrapper.get('[data-testid="media-dropzone"]').classes()).not.toContain('border-accent');
+
+      registeredHandler!({
+        payload: { type: 'drop', paths: ['C:\\media\\native_drop.mp4'], position: { x: 0, y: 0 } },
+      });
+      await flushPromises();
+      expect(probeSpy).toHaveBeenCalledWith(['C:\\media\\native_drop.mp4']);
+      expect(wrapper.get('[data-testid="selected-file-0"]').text()).toContain('native_drop.mp4');
+
+      wrapper.unmount();
+      expect(unlistenSpy).toHaveBeenCalledTimes(1);
+
+      // Unmount before onDragDropEvent resolves -> resolves into immediate unlisten
+      let resolvePendingUnlisten!: (fn: () => void) => void;
+      const lateUnlistenSpy = vi.fn();
+      webviewMockState.onDragDropEvent.mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolvePendingUnlisten = res;
+          }),
+      );
+      const wrapper2 = mount(NewTaskView);
+      wrapper2.unmount();
+      resolvePendingUnlisten(lateUnlistenSpy);
+      await flushPromises();
+      expect(lateUnlistenSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      delete win.__TAURI_INTERNALS__;
+    }
   });
 });

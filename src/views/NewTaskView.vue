@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import { Film, FolderOpen, Play, Sparkles, Trash2, Upload, X } from 'lucide-vue-next';
 import { apiClient, isMockRuntime } from '@/api/client';
@@ -48,6 +49,50 @@ const costSummary = ref<TaskCostSummary | null>(null);
 
 let estimateSeq = 0;
 let filesEpoch = 0;
+let dragDropEpoch = 0;
+let isUnmounted = false;
+let unlistenDragDrop: (() => void) | null = null;
+
+onMounted(async () => {
+  if (isMockRuntime()) {
+    return;
+  }
+  const epoch = ++dragDropEpoch;
+  try {
+    const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+      if (isUnmounted) {
+        return;
+      }
+      const payload = event.payload;
+      if (payload.type === 'enter' || payload.type === 'over') {
+        dragOver.value = true;
+      } else if (payload.type === 'leave') {
+        dragOver.value = false;
+      } else if (payload.type === 'drop') {
+        dragOver.value = false;
+        void addMediaPaths(payload.paths);
+      }
+    });
+    if (isUnmounted || epoch !== dragDropEpoch) {
+      unlisten();
+      return;
+    }
+    unlistenDragDrop = unlisten;
+  } catch (err) {
+    if (!isUnmounted && epoch === dragDropEpoch) {
+      appStore.setError(err);
+    }
+  }
+});
+
+onUnmounted(() => {
+  isUnmounted = true;
+  dragDropEpoch++;
+  if (unlistenDragDrop) {
+    unlistenDragDrop();
+    unlistenDragDrop = null;
+  }
+});
 
 const selectedPreset = computed(
   () =>

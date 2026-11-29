@@ -60,7 +60,7 @@ run_phase2() {
 }
 
 run_phase3() {
-  run_step "G3-1 specta bindings" cargo test -p mini-sub-tran-app export_typescript_bindings
+  run_step "G3-1 specta & app tests" cargo test -p mini-sub-tran-app
   run_step "pnpm typecheck" pnpm typecheck
   run_step "pnpm test:unit" pnpm test:unit
   run_step "pnpm test:e2e" pnpm test:e2e

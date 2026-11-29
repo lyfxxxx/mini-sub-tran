@@ -1,8 +1,10 @@
 import { ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
-import { apiClient } from '@/api/client';
+import { apiClient, isMockRuntime } from '@/api/client';
 import type {
+  CoreErrorPayload,
   CostUpdatedEvent,
+  NodeStatus,
   NodeStatusEvent,
   ProofreadDocDto,
   StepDetailView,
@@ -12,10 +14,17 @@ import type {
   UpdateTaskSnapshotRequest,
 } from '@/bindings';
 
+export interface LiveNodeState {
+  status: NodeStatus;
+  progress?: number | null;
+  error?: CoreErrorPayload | null;
+}
+
 export const useTaskStore = defineStore('task', () => {
   const activeTaskId = ref<string | null>(null);
   const activeTaskDetail = ref<TaskDetailDto | null>(null);
   const selectedNodeId = ref<string | null>(null);
+  const liveNodeStates = ref<Record<string, LiveNodeState>>({});
 
   // Kept shallow so 10,000+ cue entries never incur Vue deep reactive proxy overhead
   const activeStepDetail = shallowRef<StepDetailView | null>(null);
@@ -25,10 +34,34 @@ export const useTaskStore = defineStore('task', () => {
 
   let taskLoadEpoch = 0;
   let stepLoadSeq = 0;
+  let liveNodeSeq = 0;
+  let liveNodeUpdatedAtSeq: Record<string, number> = {};
+  let taskProgressSeq = 0;
+
+  function pruneLiveNodeStatesAfter(thresholdSeq: number): void {
+    if (liveNodeSeq <= thresholdSeq) {
+      liveNodeStates.value = {};
+      liveNodeUpdatedAtSeq = {};
+      return;
+    }
+    const retained: Record<string, LiveNodeState> = {};
+    const retainedSeqs: Record<string, number> = {};
+    for (const [nodeId, seq] of Object.entries(liveNodeUpdatedAtSeq)) {
+      const state = liveNodeStates.value[nodeId];
+      if (seq > thresholdSeq && state) {
+        retained[nodeId] = state;
+        retainedSeqs[nodeId] = seq;
+      }
+    }
+    liveNodeStates.value = retained;
+    liveNodeUpdatedAtSeq = retainedSeqs;
+  }
 
   function clear(): void {
     taskLoadEpoch++;
     stepLoadSeq++;
+    liveNodeStates.value = {};
+    liveNodeUpdatedAtSeq = {};
     activeTaskId.value = null;
     activeTaskDetail.value = null;
     activeStepDetail.value = null;
@@ -42,6 +75,8 @@ export const useTaskStore = defineStore('task', () => {
     const epoch = ++taskLoadEpoch;
     stepLoadSeq++;
     // Immediately drop previous task state before fetching the next one
+    liveNodeStates.value = {};
+    liveNodeUpdatedAtSeq = {};
     activeProofreadDoc.value = null;
     activeTaskDetail.value = null;
     activeStepDetail.value = null;
@@ -79,6 +114,7 @@ export const useTaskStore = defineStore('task', () => {
       return;
     }
     const epoch = ++taskLoadEpoch;
+    const refreshStartLiveSeq = liveNodeSeq;
     const [detail, proofread] = await Promise.all([
       apiClient.getTaskDetail(taskId),
       apiClient.getProofread(taskId),
@@ -88,6 +124,7 @@ export const useTaskStore = defineStore('task', () => {
     }
     activeTaskDetail.value = detail;
     activeProofreadDoc.value = proofread;
+    pruneLiveNodeStatesAfter(refreshStartLiveSeq);
   }
 
   async function selectStep(nodeId: string | null): Promise<void> {
@@ -153,7 +190,7 @@ export const useTaskStore = defineStore('task', () => {
       return false;
     }
     const cancelled = await apiClient.pauseTask(taskId);
-    if (cancelled && activeTaskId.value === taskId) {
+    if (cancelled && activeTaskId.value === taskId && isMockRuntime()) {
       await refreshActiveTask();
     }
     return cancelled;
@@ -167,13 +204,41 @@ export const useTaskStore = defineStore('task', () => {
     if (!taskId) {
       return;
     }
+    const startLiveSeq = liveNodeSeq;
+    const startProgressSeq = taskProgressSeq;
     await apiClient.rerunFromStep(taskId, stepIndex, allowOverwriteProofread);
     if (activeTaskId.value !== taskId) {
       return;
     }
-    await refreshActiveTask();
-    if (activeTaskId.value === taskId && selectedNodeId.value) {
-      await selectStep(selectedNodeId.value);
+    if (isMockRuntime()) {
+      await refreshActiveTask();
+      if (activeTaskId.value === taskId && selectedNodeId.value) {
+        await selectStep(selectedNodeId.value);
+      }
+      return;
+    }
+
+    pruneLiveNodeStatesAfter(startLiveSeq);
+    if (taskProgressSeq === startProgressSeq && activeTaskDetail.value?.task.id === taskId) {
+      const detail = activeTaskDetail.value;
+      const startIdx = stepIndex ?? detail.invalidated_from ?? 0;
+      const preservedIds = new Set(
+        detail.task.workflow_snapshot.nodes.slice(0, startIdx).map((n) => n.id),
+      );
+      activeTaskDetail.value = {
+        ...detail,
+        task: {
+          ...detail.task,
+          status: 'running',
+          error_summary: null,
+        },
+        node_runs: detail.node_runs.filter((r) => preservedIds.has(r.node_id)),
+        has_manual_proofread_edits: false,
+        invalidated_from: null,
+      };
+      if (selectedNodeId.value && !preservedIds.has(selectedNodeId.value)) {
+        activeStepDetail.value = null;
+      }
     }
   }
 
@@ -181,6 +246,7 @@ export const useTaskStore = defineStore('task', () => {
     if (activeTaskId.value !== ev.task_id || activeTaskDetail.value?.task.id !== ev.task_id) {
       return;
     }
+    taskProgressSeq++;
     activeTaskDetail.value = {
       ...activeTaskDetail.value,
       task: {
@@ -188,7 +254,13 @@ export const useTaskStore = defineStore('task', () => {
         status: ev.status,
       },
     };
-    if (ev.awaiting_review || ev.status === 'completed' || ev.status === 'failed') {
+    if (
+      ev.awaiting_review ||
+      ev.status === 'completed' ||
+      ev.status === 'failed' ||
+      ev.status === 'cancelled' ||
+      ev.status === 'paused'
+    ) {
       await refreshActiveTask();
     }
   }
@@ -197,6 +269,16 @@ export const useTaskStore = defineStore('task', () => {
     if (activeTaskId.value !== ev.task_id || activeTaskDetail.value?.task.id !== ev.task_id) {
       return;
     }
+    const nextSeq = ++liveNodeSeq;
+    liveNodeUpdatedAtSeq[ev.node_id] = nextSeq;
+    liveNodeStates.value = {
+      ...liveNodeStates.value,
+      [ev.node_id]: {
+        status: ev.status,
+        progress: ev.progress,
+        error: ev.error,
+      },
+    };
     if (ev.record) {
       const existing = activeTaskDetail.value.node_runs;
       const idx = existing.findIndex((r) => r.node_id === ev.node_id);
@@ -232,6 +314,7 @@ export const useTaskStore = defineStore('task', () => {
     activeTaskDetail,
     activeStepDetail,
     selectedNodeId,
+    liveNodeStates,
     activeProofreadDoc,
     loadingTask,
     loadingStep,

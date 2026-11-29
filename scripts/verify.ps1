@@ -89,7 +89,7 @@ try {
     }
 
     function Invoke-Phase3 {
-        Invoke-GateStep "G3-1 specta bindings" { & cargo test -p mini-sub-tran-app export_typescript_bindings }
+        Invoke-GateStep "G3-1 specta & app tests" { & cargo test -p mini-sub-tran-app }
         Invoke-GateStep "pnpm typecheck" { & pnpm.cmd typecheck }
         Invoke-GateStep "pnpm test:unit" { & pnpm.cmd test:unit }
         Invoke-GateStep "pnpm test:e2e" { & pnpm.cmd test:e2e }

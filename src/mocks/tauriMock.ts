@@ -1349,19 +1349,19 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
 
     let lastEmittedFinal = false;
 
-    const markPaused = () => {
-      task.status = 'paused';
+    const markCancelled = () => {
+      task.status = 'cancelled';
       task.updated_at = nowIso();
       emit(taskProgressListeners, {
         task_id: task.id,
-        status: 'paused',
+        status: 'cancelled',
         awaiting_review: false,
       });
     };
 
     for (let i = startIndex; i < nodes.length; i++) {
       if (taskState.cancelled) {
-        markPaused();
+        markCancelled();
         return;
       }
 
@@ -1421,7 +1421,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       }
 
       if (taskState.cancelled) {
-        markPaused();
+        markCancelled();
         return;
       }
 
@@ -1484,7 +1484,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
     }
 
     if (taskState.cancelled) {
-      markPaused();
+      markCancelled();
       return;
     }
 
@@ -1829,7 +1829,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         return false;
       }
       state.cancelled = true;
-      state.task.status = 'paused';
+      state.task.status = 'cancelled';
       state.task.updated_at = nowIso();
       return true;
     },

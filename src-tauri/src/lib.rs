@@ -4,6 +4,7 @@ pub mod state;
 
 use mini_sub_core::EventSink;
 use state::AppState;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -105,6 +106,12 @@ fn show_or_recreate_main_window(app: &AppHandle) {
     }
 }
 
+fn resolve_cache_root(app_cache_dir: Option<PathBuf>) -> PathBuf {
+    app_cache_dir
+        .unwrap_or_else(|| std::env::temp_dir().join("mini-sub-tran-cache"))
+        .join("tasks")
+}
+
 /// Boots the Tauri 2 desktop shell, system tray lifecycle, and background `JobScheduler`.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -117,11 +124,7 @@ pub fn run() {
         .invoke_handler(invoke_handler)
         .setup(move |app| {
             let app_data_dir = app.path().app_data_dir()?;
-            let cache_root = app
-                .path()
-                .app_cache_dir()
-                .unwrap_or_else(|_| app_data_dir.clone())
-                .join("tasks");
+            let cache_root = resolve_cache_root(app.path().app_cache_dir().ok());
 
             let handle = app.handle().clone();
             let emit: EventSink = Arc::new(move |ev| {
@@ -452,9 +455,52 @@ mod tests {
         let scope = conf["app"]["security"]["assetProtocol"]["scope"]
             .as_array()
             .expect("assetProtocol.scope array");
-        assert!(scope.iter().any(|v| v == "$APPDATA/**"));
-        assert!(scope.iter().any(|v| v == "$CACHE/**"));
-        assert!(scope.iter().any(|v| v == "$TEMP/**"));
+        assert!(!scope.iter().any(|v| v == "$APPDATA/**"));
+        assert!(!scope.iter().any(|v| v == "$CACHE/**"));
+        assert!(!scope.iter().any(|v| v == "$TEMP/**"));
+        assert!(
+            !scope
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| s.starts_with("$APPDATA")
+                    || s.starts_with("$CACHE")
+                    || s.starts_with("$TEMP")),
+            "assetProtocol.scope must not expose $APPDATA, $CACHE, or $TEMP"
+        );
+        assert!(scope.iter().any(|v| v == "$APPCACHE/tasks/*/previews/**"));
+
+        let preview_pat = tauri::scope::fs::Pattern::new("/appcache/tasks/*/previews/**").unwrap();
+        assert!(preview_pat.matches_path(Path::new("/appcache/tasks/task-1/previews/frame_0.jpg")));
+        assert!(!preview_pat.matches_path(Path::new("/appcache/tasks/task-1/proofread.json")));
+        assert!(!preview_pat.matches_path(Path::new("/appcache/tasks/task-1/steps/asr.json")));
+
+        let fallback_cache = resolve_cache_root(None);
+        assert_eq!(
+            fallback_cache,
+            std::env::temp_dir()
+                .join("mini-sub-tran-cache")
+                .join("tasks")
+        );
+
+        let cap_str = include_str!("../capabilities/default.json");
+        let cap: serde_json::Value = serde_json::from_str(cap_str).unwrap();
+        assert!(
+            cap.get("remote").is_none(),
+            "capabilities/default.json must not define remote.urls"
+        );
+        let perms = cap["permissions"]
+            .as_array()
+            .expect("capabilities/default.json permissions array");
+        assert!(perms.iter().any(|v| v == "core:default"));
+        assert!(perms.iter().any(|v| v == "dialog:default"));
+        assert!(!perms.iter().any(|v| v == "shell:default"));
+        assert!(
+            !perms
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|p| p.starts_with("shell:")),
+            "capabilities/default.json must not grant unused shell permissions"
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let state = AppState::init(
