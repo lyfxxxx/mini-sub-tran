@@ -1,0 +1,125 @@
+{
+  "version": "1.0.0",
+  "assets": [
+    {
+      "id": "whisper-cli-darwin-arm64-metal",
+      "kind": "whisper_cli",
+      "platform": "darwin",
+      "arch": "arm64",
+      "backend": "metal",
+      "url": "https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/whisper-cli-darwin-arm64-metal.tar.gz",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f01",
+      "size_bytes": 18432000
+    },
+    {
+      "id": "whisper-cli-darwin-x64-cpu",
+      "kind": "whisper_cli",
+      "platform": "darwin",
+      "arch": "x64",
+      "backend": "cpu",
+      "url": "https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/whisper-cli-darwin-x64-cpu.tar.gz",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f02",
+      "size_bytes": 14250000
+    },
+    {
+      "id": "whisper-cli-windows-x64-vulkan",
+      "kind": "whisper_cli",
+      "platform": "windows",
+      "arch": "x64",
+      "backend": "vulkan",
+      "url": "https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/whisper-cli-windows-x64-vulkan.zip",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f03",
+      "size_bytes": 21500000
+    },
+    {
+      "id": "whisper-cli-windows-x64-cpu",
+      "kind": "whisper_cli",
+      "platform": "windows",
+      "arch": "x64",
+      "backend": "cpu",
+      "url": "https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/whisper-cli-windows-x64-cpu.zip",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f04",
+      "size_bytes": 12800000
+    },
+    {
+      "id": "whisper-cli-linux-x64-vulkan",
+      "kind": "whisper_cli",
+      "platform": "linux",
+      "arch": "x64",
+      "backend": "vulkan",
+      "url": "https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/whisper-cli-linux-x64-vulkan.tar.gz",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f05",
+      "size_bytes": 19600000
+    },
+    {
+      "id": "whisper-cli-linux-x64-cpu",
+      "kind": "whisper_cli",
+      "platform": "linux",
+      "arch": "x64",
+      "backend": "cpu",
+      "url": "https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/whisper-cli-linux-x64-cpu.tar.gz",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f06",
+      "size_bytes": 11900000
+    },
+    {
+      "id": "ffmpeg-darwin-arm64-static",
+      "kind": "ffmpeg",
+      "platform": "darwin",
+      "arch": "arm64",
+      "backend": "static",
+      "url": "https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/ffmpeg-darwin-arm64-static.tar.gz",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f07",
+      "size_bytes": 46200000
+    },
+    {
+      "id": "ffmpeg-darwin-x64-static",
+      "kind": "ffmpeg",
+      "platform": "darwin",
+      "arch": "x64",
+      "backend": "static",
+      "url": "https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/ffmpeg-darwin-x64-static.tar.gz",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f08",
+      "size_bytes": 48900000
+    },
+    {
+      "id": "ffmpeg-windows-x64-static",
+      "kind": "ffmpeg",
+      "platform": "windows",
+      "arch": "x64",
+      "backend": "static",
+      "url": "https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/ffmpeg-windows-x64-static.zip",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f09",
+      "size_bytes": 54100000
+    },
+    {
+      "id": "ffmpeg-linux-x64-static",
+      "kind": "ffmpeg",
+      "platform": "linux",
+      "arch": "x64",
+      "backend": "static",
+      "url": "https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/ffmpeg-linux-x64-static.tar.gz",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f10",
+      "size_bytes": 51800000
+    },
+    {
+      "id": "ggml-base-q5_0",
+      "kind": "whisper_model",
+      "platform": "all",
+      "arch": "all",
+      "backend": "all",
+      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_0.bin",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f11",
+      "size_bytes": 59746816
+    },
+    {
+      "id": "ggml-large-v3-turbo-q5_0",
+      "kind": "whisper_model",
+      "platform": "all",
+      "arch": "all",
+      "backend": "all",
+      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f12",
+      "size_bytes": 574041195
+    }
+  ]
+}

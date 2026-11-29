@@ -243,4 +243,102 @@ mod tests {
             .find_asset(AssetKind::WhisperCli, "windows", "x64", "metal")
             .is_none());
     }
+
+    #[test]
+    fn example_manifest_deserializes_and_covers_all_required_targets() {
+        let raw = include_str!("../../../../assets/manifest.example.json");
+        let manifest: AssetManifest =
+            serde_json::from_str(raw).expect("assets/manifest.example.json should deserialize");
+
+        assert!(!manifest.version.trim().is_empty());
+        assert!(!manifest.assets.is_empty());
+
+        let mut seen_ids = std::collections::HashSet::new();
+        for entry in &manifest.assets {
+            assert!(!entry.id.trim().is_empty());
+            assert!(
+                seen_ids.insert(entry.id.as_str()),
+                "duplicate asset id {}",
+                entry.id
+            );
+            assert!(
+                entry.url.starts_with("https://"),
+                "asset {} url must start with https://",
+                entry.id
+            );
+            assert_eq!(
+                entry.sha256.len(),
+                64,
+                "invalid sha256 len for {}",
+                entry.id
+            );
+            assert!(
+                entry
+                    .sha256
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "sha256 must be lowercase hex for {}",
+                entry.id
+            );
+            assert!(
+                entry.size_bytes > 0,
+                "size_bytes must be > 0 for {}",
+                entry.id
+            );
+        }
+
+        for (platform, arch, backend) in [
+            ("darwin", "arm64", "metal"),
+            ("darwin", "x64", "cpu"),
+            ("windows", "x64", "vulkan"),
+            ("windows", "x64", "cpu"),
+            ("linux", "x64", "vulkan"),
+            ("linux", "x64", "cpu"),
+        ] {
+            assert!(
+                manifest
+                    .find_asset(AssetKind::WhisperCli, platform, arch, backend)
+                    .is_some(),
+                "missing whisper_cli target {platform}-{arch}-{backend}"
+            );
+        }
+
+        for (platform, arch) in [
+            ("darwin", "arm64"),
+            ("darwin", "x64"),
+            ("windows", "x64"),
+            ("linux", "x64"),
+        ] {
+            assert!(
+                manifest
+                    .find_asset(AssetKind::Ffmpeg, platform, arch, "static")
+                    .is_some(),
+                "missing ffmpeg target {platform}-{arch}-static"
+            );
+        }
+
+        let hf_model = manifest
+            .assets
+            .iter()
+            .find(|entry| {
+                entry.kind == AssetKind::WhisperModel
+                    && entry.url.starts_with("https://huggingface.co/")
+            })
+            .expect("expected at least one whisper_model entry hosted on huggingface.co");
+
+        let mirrors = MirrorConfig {
+            github_mirror_prefix: Some("https://ghproxy.example/".to_string()),
+            hf_mirror_base: Some("https://hf-mirror.com".to_string()),
+            proxy_url: None,
+        };
+        assert!(resolve_asset_url(&hf_model.url, &mirrors).starts_with("https://hf-mirror.com/"));
+
+        let win_vulkan = manifest
+            .find_asset(AssetKind::WhisperCli, "windows", "x64", "vulkan")
+            .unwrap();
+        assert_eq!(
+            resolve_asset_url(&win_vulkan.url, &mirrors),
+            format!("https://ghproxy.example/{}", win_vulkan.url)
+        );
+    }
 }
