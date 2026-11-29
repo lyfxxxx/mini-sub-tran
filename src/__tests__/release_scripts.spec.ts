@@ -89,11 +89,18 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
       expect(whisperTargets.has(required), `missing whisper_cli target ${required}`).toBe(true);
     }
 
-    const ffmpegPlatforms = new Set(
-      parsed.assets.filter((a) => a.kind === 'ffmpeg').map((a) => a.platform),
+    const ffmpegTargets = new Set(
+      parsed.assets
+        .filter((a) => a.kind === 'ffmpeg')
+        .map((a) => `${a.platform}-${a.arch}-${a.backend}`),
     );
-    for (const platform of ['darwin', 'windows', 'linux']) {
-      expect(ffmpegPlatforms.has(platform), `missing ffmpeg platform ${platform}`).toBe(true);
+    for (const target of [
+      'darwin-arm64-static',
+      'darwin-x64-static',
+      'windows-x64-static',
+      'linux-x64-static',
+    ]) {
+      expect(ffmpegTargets.has(target), `missing ffmpeg target ${target}`).toBe(true);
     }
 
     expect(
@@ -137,7 +144,19 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
     fs.writeFileSync(missingFfmpegPath, JSON.stringify(missingFfmpegWin, null, 2));
     const missingFfmpegRes = runNodeScript(VERIFY_MANIFEST_SCRIPT, [missingFfmpegPath]);
     expect(missingFfmpegRes.status).toBe(1);
-    expect(missingFfmpegRes.stderr).toMatch(/ffmpeg.*windows/i);
+    expect(missingFfmpegRes.stderr).toMatch(/ffmpeg.*windows-x64-static/i);
+
+    const missingFfmpegDarwinX64: ManifestDocument = {
+      ...base,
+      assets: base.assets.filter(
+        (a) => !(a.kind === 'ffmpeg' && a.platform === 'darwin' && a.arch === 'x64'),
+      ),
+    };
+    const missingDarwinX64Path = path.join(dir, 'missing-ffmpeg-darwin-x64.json');
+    fs.writeFileSync(missingDarwinX64Path, JSON.stringify(missingFfmpegDarwinX64, null, 2));
+    const missingDarwinX64Res = runNodeScript(VERIFY_MANIFEST_SCRIPT, [missingDarwinX64Path]);
+    expect(missingDarwinX64Res.status).toBe(1);
+    expect(missingDarwinX64Res.stderr).toMatch(/darwin-x64-static/i);
 
     const duplicateId: ManifestDocument = {
       ...base,
@@ -250,6 +269,15 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
         filename: 'ffmpeg-darwin-arm64-static.tar.gz',
       },
       {
+        id: 'ffmpeg-darwin-x64-static',
+        kind: 'ffmpeg',
+        platform: 'darwin',
+        arch: 'x64',
+        backend: 'static',
+        url: 'https://github.com/mini-sub-tran/mini-sub-tran/releases/download/v1/ffmpeg-darwin-x64-static.tar.gz',
+        filename: 'ffmpeg-darwin-x64-static.tar.gz',
+      },
+      {
         id: 'ffmpeg-windows-x64-static',
         kind: 'ffmpeg',
         platform: 'windows',
@@ -268,13 +296,13 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
         filename: 'ffmpeg-linux-x64-static.tar.gz',
       },
       {
-        id: 'ggml-base-q5_0',
+        id: 'ggml-base-q5_1',
         kind: 'whisper_model',
         platform: 'all',
         arch: 'all',
         backend: 'all',
-        url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_0.bin',
-        filename: 'ggml-base-q5_0.bin',
+        url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin',
+        filename: 'ggml-base-q5_1.bin',
       },
     ];
 

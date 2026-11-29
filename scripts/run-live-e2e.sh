@@ -82,7 +82,8 @@ if [ -f "$ENV_FILE" ]; then
       fi
     fi
 
-    if [ -z "${!key:-}" ]; then
+    existing_val="$(printenv "$key" 2>/dev/null || true)"
+    if [ -z "$existing_val" ]; then
       export "$key=$val"
     fi
   done < "$ENV_FILE"
@@ -90,7 +91,8 @@ fi
 
 MISSING_VARS=()
 for var_name in LIVE_LLM_BASE_URL LIVE_LLM_API_KEY LIVE_LLM_MODEL; do
-  if [ -z "${!var_name:-}" ]; then
+  existing_val="$(printenv "$var_name" 2>/dev/null || true)"
+  if [ -z "$existing_val" ]; then
     MISSING_VARS+=("$var_name")
   fi
 done

@@ -102,22 +102,22 @@
       "size_bytes": 51800000
     },
     {
-      "id": "ggml-base-q5_0",
+      "id": "ggml-base-q5_1",
       "kind": "whisper_model",
       "platform": "all",
       "arch": "all",
       "backend": "all",
-      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_0.bin",
+      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
       "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f11",
       "size_bytes": 59746816
     },
     {
-      "id": "ggml-large-v3-turbo-q5_0",
+      "id": "ggml-large-v3-turbo-q8_0",
       "kind": "whisper_model",
       "platform": "all",
       "arch": "all",
       "backend": "all",
-      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin",
       "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f12",
       "size_bytes": 574041195
     }

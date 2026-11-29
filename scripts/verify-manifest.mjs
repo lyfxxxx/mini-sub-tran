@@ -21,7 +21,12 @@ const REQUIRED_WHISPER_CLI_TARGETS = [
   'linux-x64-cpu',
 ];
 
-const REQUIRED_FFMPEG_PLATFORMS = ['darwin', 'windows', 'linux'];
+const REQUIRED_FFMPEG_TARGETS = [
+  'darwin-arm64-static',
+  'darwin-x64-static',
+  'windows-x64-static',
+  'linux-x64-static',
+];
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -257,12 +262,14 @@ export async function verifyManifest(manifest, options = {}) {
     }
   }
 
-  const ffmpegPlatforms = new Set(
-    validEntries.filter((e) => e.kind === 'ffmpeg').map((e) => e.platform),
+  const ffmpegTargets = new Set(
+    validEntries
+      .filter((e) => e.kind === 'ffmpeg')
+      .map((e) => `${e.platform}-${e.arch}-${e.backend}`),
   );
-  for (const platform of REQUIRED_FFMPEG_PLATFORMS) {
-    if (!ffmpegPlatforms.has(platform)) {
-      errors.push(`Missing required ffmpeg platform '${platform}'`);
+  for (const target of REQUIRED_FFMPEG_TARGETS) {
+    if (!ffmpegTargets.has(target)) {
+      errors.push(`Missing required ffmpeg target '${target}'`);
     }
   }
 

@@ -15,10 +15,11 @@ Cross-platform desktop AI subtitle extraction, proofreading, translation, stylin
 
 ## Lightweight Distribution & China Network Support
 
-Desktop installers stay **<= 25 MB** (enforced by `scripts/check-bundle-size.mjs`) because external `FFmpeg` / `ffprobe` and `whisper-cli` binaries are **not** embedded in `src-tauri` (`externalBin` is omitted). You can either:
+Desktop installers stay **<= 25 MB** (enforced by `scripts/check-bundle-size.mjs`) because external `FFmpeg` / `ffprobe` and `whisper-cli` binaries are **not** embedded in `src-tauri` (`externalBin` is omitted). On Linux, release workflows ship `.deb` packages (`<= 25 MB` lightweight target; building `.AppImage` locally bundles WebKitGTK/GTK/ICU at ~80+ MB). You can either:
 
-1. Point `mini-sub-tran` to existing local `ffmpeg`, `ffprobe`, `whisper-cli`, and Whisper `.bin` model files in **Models & Engines**, or
-2. Download prebuilt external assets from self-hosted GitHub Releases (`release-assets.yml`) and Hugging Face models in-app with SHA-256 verification and HTTP `Range` resume.
+1. Point `mini-sub-tran` to existing local `ffmpeg`, `ffprobe`, `whisper-cli`, and Whisper `.bin` model files via **Models & Engines → Import Local File**, or
+2. Download prebuilt external assets from self-hosted GitHub Releases (`assets-v*` from `release-assets.yml`) or Hugging Face Whisper models with SHA-256 verification and HTTP `Range` resume.
+   - Note: Self-hosted `assets-v*` `.tar.gz` / `.zip` archives package standalone `ffmpeg`/`ffprobe` or `whisper-cli` binaries. Until in-app archive auto-extraction is wired in a follow-up, unpack downloaded `.tar.gz`/`.zip` archives manually and register the extracted binary files via **Models & Engines → Import Local File** (Whisper `.bin` models can be imported directly without unpacking).
 
 For users in mainland China or behind corporate firewalls, **Models & Engines** supports:
 - **GitHub Mirror Prefix** (`github_mirror_prefix`) for GitHub Release binary archives.
@@ -50,11 +51,11 @@ xattr -cr /path/to/ffmpeg /path/to/ffprobe /path/to/whisper-cli
 - **Rust**: stable toolchain with `rustfmt` and `clippy`
 - **Node.js & pnpm**: Node.js `22+` and `pnpm` `10+`
 - **FFmpeg & ffprobe**: available on `PATH` and built with `libx264` and `libass` (`ass` filter)
-- **Linux system packages (Ubuntu 24.04)**:
+- **Linux system packages (Ubuntu 22.04 / 24.04)**:
   ```sh
   sudo apt-get update && sudo apt-get install -y --no-install-recommends \
     libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-    patchelf libssl-dev build-essential ffmpeg
+    patchelf libssl-dev build-essential fonts-noto-cjk ffmpeg
   ```
 
 ### Commands
@@ -104,9 +105,9 @@ Offline CI verification uses `MockHttpServer`, `fake-whisper`, and `VITE_MOCK_TA
 
 ## CI/CD Workflows
 
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Runs `./scripts/verify.sh all` / `scripts/verify.ps1 -Phase all` across `ubuntu-24.04`, `macos-15`, and `windows-latest` on pushes/PRs to `main`.
-- [`.github/workflows/release-assets.yml`](.github/workflows/release-assets.yml): Builds cross-platform `whisper-cli` (Metal / Vulkan / CPU with zero-Vulkan CPU dependency verification), packages static GPLv2+ `FFmpeg` (`libx264` + `libass`), validates `manifest.json` via `verify-manifest.mjs --check-files`, and attaches GPLv2+ license documentation.
-- [`.github/workflows/release-app.yml`](.github/workflows/release-app.yml): Runs the 3-OS `ci.yml` verification gates first, builds Tauri 2 installers (`windows-x64`, `macos-arm64`, `macos-x64`, `linux-x64`), enforces the `<= 25 MB` `G4-3` size gate and zero-bundled-binary checks, and attaches `LICENSES/GPL-2.0.txt` + `LICENSES/THIRD_PARTY_LICENSES.md` when publishing `v*` tag releases.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Runs `./scripts/verify.sh all` / `scripts/verify.ps1 -Phase all` across `ubuntu-24.04` (with `fonts-noto-cjk`), `macos-15`, and `windows-latest` on pushes/PRs to `main`.
+- [`.github/workflows/release-assets.yml`](.github/workflows/release-assets.yml): Builds cross-platform `whisper-cli` (Metal / Vulkan / CPU with `-DGGML_OPENMP=OFF` and zero-Vulkan CPU dependency verification), natively verifies `darwin-x64` on `macos-15-intel`, packages static GPLv2+ `FFmpeg` (`libx264` + `libass`) with resolved FFmpeg versions and upstream source URLs, validates `manifest.json` via `verify-manifest.mjs --check-files`, and attaches `LICENSES/GPL-2.0.txt`, `LICENSES/THIRD_PARTY_LICENSES.md`, and `.github/workflows/release-assets.yml`.
+- [`.github/workflows/release-app.yml`](.github/workflows/release-app.yml): Runs the 3-OS `ci.yml` verification gates first, builds Tauri 2 installers (`windows-x64`, `macos-arm64`, `macos-x64`, and `linux-x64` `.deb` on `ubuntu-22.04` for `glibc 2.35` compatibility), enforces the `<= 25 MB` `G4-3` size gate and zero-bundled-binary checks, and attaches `LICENSES/GPL-2.0.txt` + `LICENSES/THIRD_PARTY_LICENSES.md` when publishing `v*` tag releases.
 
 ## Licensing
 

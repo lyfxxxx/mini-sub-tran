@@ -62,7 +62,7 @@ jobs:
               -DWHISPER_SDL2=OFF
           - id: whisper-cli-darwin-x64-cpu
             target: darwin-x64-cpu
-            os: macos-15
+            os: macos-15-intel
             platform: darwin
             arch: x64
             backend: cpu
@@ -92,6 +92,7 @@ jobs:
               -DBUILD_SHARED_LIBS=OFF
               -DGGML_NATIVE=OFF
               -DGGML_VULKAN=ON
+              -DGGML_OPENMP=OFF
               -DWHISPER_BUILD_EXAMPLES=ON
               -DWHISPER_BUILD_TESTS=OFF
               -DWHISPER_BUILD_SERVER=OFF
@@ -108,6 +109,7 @@ jobs:
               -DBUILD_SHARED_LIBS=OFF
               -DGGML_NATIVE=OFF
               -DGGML_VULKAN=OFF
+              -DGGML_OPENMP=OFF
               -DWHISPER_BUILD_EXAMPLES=ON
               -DWHISPER_BUILD_TESTS=OFF
               -DWHISPER_BUILD_SERVER=OFF
@@ -125,6 +127,7 @@ jobs:
               -DBUILD_SHARED_LIBS=OFF
               -DGGML_NATIVE=OFF
               -DGGML_VULKAN=ON
+              -DGGML_OPENMP=OFF
               -DWHISPER_BUILD_EXAMPLES=ON
               -DWHISPER_BUILD_TESTS=OFF
               -DWHISPER_BUILD_SERVER=OFF
@@ -142,6 +145,7 @@ jobs:
               -DBUILD_SHARED_LIBS=OFF
               -DGGML_NATIVE=OFF
               -DGGML_VULKAN=OFF
+              -DGGML_OPENMP=OFF
               -DWHISPER_BUILD_EXAMPLES=ON
               -DWHISPER_BUILD_TESTS=OFF
               -DWHISPER_BUILD_SERVER=OFF
@@ -256,22 +260,15 @@ jobs:
               exit 1
             fi
 
-            if [ "${{ matrix.arch }}" = "arm64" ]; then
-              out/stage/whisper-cli --help >/dev/null
-            else
-              if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-                sudo softwareupdate --install-rosetta --agree-to-license || true
-              fi
-              if arch -x86_64 /usr/bin/true 2>/dev/null; then
-                arch -x86_64 out/stage/whisper-cli --help >/dev/null
-              else
-                echo "::warning::Rosetta 2 unavailable on runner; skipping x86_64 whisper-cli runtime smoke check"
-              fi
-            fi
+            out/stage/whisper-cli --help >/dev/null
           else
             file out/stage/whisper-cli
             LDD_OUT="$(ldd out/stage/whisper-cli 2>&1)"
             echo "$LDD_OUT"
+            if printf '%s\n' "$LDD_OUT" | grep -qi "libgomp"; then
+              echo "[FAIL] Unexpected OpenMP (libgomp) dynamic dependency detected in linux whisper-cli!" >&2
+              exit 1
+            fi
             if [ "${{ matrix.backend }}" = "cpu" ]; then
               if printf '%s\n' "$LDD_OUT" | grep -qi "vulkan"; then
                 echo "[FAIL] Forbidden Vulkan dynamic dependency detected in linux-x64-cpu!" >&2
@@ -324,6 +321,10 @@ jobs:
           Write-Host $depsOutput
           if ($LASTEXITCODE -ne 0) {
             throw "dumpbin /dependents failed with exit code $LASTEXITCODE"
+          }
+          if ($depsOutput -match '(?i)vcomp') {
+            Write-Error "[FAIL] Unexpected OpenMP (VCOMP) dynamic dependency detected in Windows whisper-cli!"
+            exit 1
           }
           if ("${{ matrix.backend }}" -eq "cpu" -and ($depsOutput -match '(?i)vulkan')) {
             Write-Error "[FAIL] Forbidden Vulkan dynamic dependency detected in windows-x64-cpu!"
@@ -420,7 +421,7 @@ jobs:
             backend: static
             archive_ext: tar.gz
           - id: ffmpeg-darwin-x64-static
-            os: macos-15
+            os: macos-15-intel
             platform: darwin
             arch: x64
             backend: static
@@ -454,16 +455,19 @@ jobs:
             FFPROBE_URL="https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip"
           fi
 
+          USED_FFMPEG_URL="$FFMPEG_URL"
           if ! curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.zip "$FFMPEG_URL" || \
              ! curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffprobe.zip "$FFPROBE_URL"; then
             if [ "${{ matrix.arch }}" = "x64" ]; then
               echo "Primary macOS x64 FFmpeg mirror failed; falling back to evermeet.cx"
-              curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.zip "https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip"
+              USED_FFMPEG_URL="https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip"
+              curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.zip "$USED_FFMPEG_URL"
               curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffprobe.zip "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip"
             else
               exit 1
             fi
           fi
+          printf '%s\n' "$USED_FFMPEG_URL" > out/ffmpeg-source-url.txt
 
           unzip -q -o tmp_dl/ffmpeg.zip -d tmp_dl/ffmpeg
           unzip -q -o tmp_dl/ffprobe.zip -d tmp_dl/ffprobe
@@ -500,33 +504,12 @@ jobs:
             fi
           done
 
-          ROSETTA_OK=0
-          if [ "${{ matrix.arch }}" = "x64" ]; then
-            if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-              sudo softwareupdate --install-rosetta --agree-to-license || true
-            fi
-            if arch -x86_64 /usr/bin/true 2>/dev/null; then
-              ROSETTA_OK=1
-            else
-              echo "::warning::Rosetta 2 unavailable on runner; skipping x86_64 FFmpeg runtime smoke check"
-            fi
-          fi
-
-          if [ "${{ matrix.arch }}" = "arm64" ] || [ "$ROSETTA_OK" = "1" ]; then
-            run_ffmpeg_bin() {
-              if [ "${{ matrix.arch }}" = "x64" ]; then
-                arch -x86_64 "$@"
-              else
-                "$@"
-              fi
-            }
-            run_ffmpeg_bin out/stage/ffmpeg -version
-            run_ffmpeg_bin out/stage/ffprobe -version
-            ENCODERS_OUT="$(run_ffmpeg_bin out/stage/ffmpeg -hide_banner -encoders)"
-            FILTERS_OUT="$(run_ffmpeg_bin out/stage/ffmpeg -hide_banner -filters)"
-            printf '%s\n' "$ENCODERS_OUT" | grep -w "libx264"
-            printf '%s\n' "$FILTERS_OUT" | grep -E '(^|[[:space:]])ass([[:space:]]|$)'
-          fi
+          out/stage/ffmpeg -version
+          out/stage/ffprobe -version
+          ENCODERS_OUT="$(out/stage/ffmpeg -hide_banner -encoders)"
+          FILTERS_OUT="$(out/stage/ffmpeg -hide_banner -filters)"
+          printf '%s\n' "$ENCODERS_OUT" | grep -w "libx264"
+          printf '%s\n' "$FILTERS_OUT" | grep -E '(^|[[:space:]])ass([[:space:]]|$)'
           rm -rf tmp_dl
 
       - name: Download and verify static FFmpeg/ffprobe (Linux)
@@ -539,13 +522,17 @@ jobs:
           FALLBACK_BTBN_MASTER="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
           FALLBACK_JVS="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
 
+          USED_FFMPEG_URL="$PRIMARY_URL"
           if ! curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.tar.xz "$PRIMARY_URL"; then
             echo "::warning::Primary BtbN 7.1 Linux FFmpeg download failed; trying BtbN master build"
+            USED_FFMPEG_URL="$FALLBACK_BTBN_MASTER"
             if ! curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.tar.xz "$FALLBACK_BTBN_MASTER"; then
               echo "::warning::BtbN master Linux FFmpeg download failed; falling back to johnvansickle.com"
+              USED_FFMPEG_URL="$FALLBACK_JVS"
               curl -fsSL --retry 3 --retry-delay 5 -o tmp_dl/ffmpeg.tar.xz "$FALLBACK_JVS"
             fi
           fi
+          printf '%s\n' "$USED_FFMPEG_URL" > out/ffmpeg-source-url.txt
           tar -xf tmp_dl/ffmpeg.tar.xz -C tmp_dl/extract
 
           FIND_FFMPEG="$(find tmp_dl/extract -type f -name 'ffmpeg')"
@@ -590,14 +577,17 @@ jobs:
           $primaryUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl.zip"
           $fallbackUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
           $zipPath = "tmp_dl\ffmpeg.zip"
+          $usedUrl = $primaryUrl
 
           try {
             Invoke-WebRequest -Uri $primaryUrl -OutFile $zipPath -UseBasicParsing
           }
           catch {
             Write-Warning "Primary BtbN Windows FFmpeg download failed ($($_.Exception.Message)); falling back to gyan.dev"
+            $usedUrl = $fallbackUrl
             Invoke-WebRequest -Uri $fallbackUrl -OutFile $zipPath -UseBasicParsing
           }
+          $usedUrl | Set-Content -Path "out\ffmpeg-source-url.txt" -Encoding utf8NoBOM
 
           Expand-Archive -Path $zipPath -DestinationPath "tmp_dl\extract" -Force
           $ffmpegExe = Get-ChildItem -Path "tmp_dl\extract" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1 -ExpandProperty FullName
@@ -636,6 +626,22 @@ jobs:
           FILENAME="${{ matrix.id }}.${{ matrix.archive_ext }}"
           ARCHIVE_PATH="out/${FILENAME}"
 
+          FFMPEG_VERSION_OUT="$(out/stage/ffmpeg -version)"
+          FFMPEG_VERSION="${FFMPEG_VERSION_OUT%%$'\n'*}"
+          FFMPEG_VERSION="${FFMPEG_VERSION%$'\r'}"
+          if [ -z "$FFMPEG_VERSION" ]; then
+            echo "Failed to capture FFmpeg version first line" >&2
+            exit 1
+          fi
+          FFMPEG_SOURCE_URL=""
+          if [ -f out/ffmpeg-source-url.txt ]; then
+            FFMPEG_SOURCE_URL="$(tr -d '\r\n' < out/ffmpeg-source-url.txt)"
+          fi
+          FFMPEG_VERSION_JSON="${FFMPEG_VERSION//\\/\\\\}"
+          FFMPEG_VERSION_JSON="${FFMPEG_VERSION_JSON//\"/\\\"}"
+          FFMPEG_SOURCE_URL_JSON="${FFMPEG_SOURCE_URL//\\/\\\\}"
+          FFMPEG_SOURCE_URL_JSON="${FFMPEG_SOURCE_URL_JSON//\"/\\\"}"
+
           tar -C out/stage -czf "$ARCHIVE_PATH" ffmpeg ffprobe
           TAR_LIST="$(tar -tzvf "$ARCHIVE_PATH")"
           echo "$TAR_LIST"
@@ -656,13 +662,15 @@ jobs:
             "platform": "${{ matrix.platform }}",
             "arch": "${{ matrix.arch }}",
             "backend": "${{ matrix.backend }}",
+            "ffmpeg_version": "${FFMPEG_VERSION_JSON}",
+            "source_url": "${FFMPEG_SOURCE_URL_JSON}",
             "filename": "${FILENAME}",
             "sha256": "${SHA256}",
             "size_bytes": ${SIZE_BYTES}
           }
           EOF
           cat out/asset.json
-          rm -rf out/stage
+          rm -rf out/stage out/ffmpeg-source-url.txt
 
       - name: Package FFmpeg archive and write asset metadata (Windows)
         if: matrix.platform == 'windows'
@@ -672,23 +680,39 @@ jobs:
           $filename = "${{ matrix.id }}.${{ matrix.archive_ext }}"
           $archivePath = "out\$filename"
 
+          $ffmpegVersionLines = & "out\stage\ffmpeg.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ffmpegVersion = ($ffmpegVersionLines | Select-Object -First 1).ToString().Trim()
+          if ([string]::IsNullOrWhiteSpace($ffmpegVersion)) {
+            throw "Failed to capture FFmpeg version first line"
+          }
+          $ffmpegSourceUrl = ""
+          if (Test-Path "out\ffmpeg-source-url.txt") {
+            $ffmpegSourceUrl = (Get-Content -Path "out\ffmpeg-source-url.txt" -Raw).Trim()
+          }
+
           Compress-Archive -Path "out\stage\*" -DestinationPath $archivePath -CompressionLevel Optimal -Force
           $sha256 = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
           $sizeBytes = [int64](Get-Item -Path $archivePath).Length
 
           $meta = [ordered]@{
-            id         = "${{ matrix.id }}"
-            kind       = "ffmpeg"
-            platform   = "${{ matrix.platform }}"
-            arch       = "${{ matrix.arch }}"
-            backend    = "${{ matrix.backend }}"
-            filename   = $filename
-            sha256     = $sha256
-            size_bytes = $sizeBytes
+            id             = "${{ matrix.id }}"
+            kind           = "ffmpeg"
+            platform       = "${{ matrix.platform }}"
+            arch           = "${{ matrix.arch }}"
+            backend        = "${{ matrix.backend }}"
+            ffmpeg_version = $ffmpegVersion
+            source_url     = $ffmpegSourceUrl
+            filename       = $filename
+            sha256         = $sha256
+            size_bytes     = $sizeBytes
           }
           $meta | ConvertTo-Json -Depth 4 | Set-Content -Path "out\asset.json" -Encoding utf8NoBOM
           Get-Content "out\asset.json"
           Remove-Item -Path "out\stage" -Recurse -Force
+          if (Test-Path "out\ffmpeg-source-url.txt") {
+            Remove-Item -Path "out\ffmpeg-source-url.txt" -Force
+          }
 
       - name: Upload FFmpeg artifact
         uses: actions/upload-artifact@v4
@@ -793,6 +817,7 @@ jobs:
           const whisperTag = process.env.WHISPER_CPP_TAG;
 
           const discovered = new Map();
+          const ffmpegMeta = new Map();
           function findAssetMetas(dir) {
             const results = [];
             for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -839,6 +864,17 @@ jobs:
                 throw new Error(`Size mismatch for ${meta.id}: meta=${meta.size_bytes} actual=${actualSize}`);
               }
 
+              if (meta.kind === 'ffmpeg') {
+                const ffmpegVersion = typeof meta.ffmpeg_version === 'string' ? meta.ffmpeg_version.trim() : '';
+                if (!ffmpegVersion) {
+                  throw new Error(`Missing ffmpeg_version metadata in asset.json for ${meta.id}`);
+                }
+                ffmpegMeta.set(meta.id, {
+                  ffmpegVersion,
+                  sourceUrl: typeof meta.source_url === 'string' ? meta.source_url.trim() : '',
+                });
+              }
+
               const archiveDest = path.join(releaseDir, meta.filename);
               fs.copyFileSync(archiveSrc, archiveDest);
 
@@ -876,6 +912,22 @@ jobs:
               'utf8',
             );
 
+            const ffmpegDetails = [];
+            const upstreamTarballs = new Set();
+            for (const asset of assets) {
+              if (asset.kind !== 'ffmpeg') continue;
+              const info = ffmpegMeta.get(asset.id);
+              const verMatch = info.ffmpegVersion.match(/^ffmpeg\s+version\s+n?(\d+\.\d+(?:\.\d+)?)/i);
+              if (verMatch) {
+                upstreamTarballs.add(`https://ffmpeg.org/releases/ffmpeg-${verMatch[1]}.tar.xz`);
+              }
+              const srcSuffix = info.sourceUrl ? ` (archive source: <${info.sourceUrl}>)` : '';
+              ffmpegDetails.push(`  - \`${asset.id}\`: \`${info.ffmpegVersion}\`${srcSuffix}`);
+            }
+            const upstreamTarballLines = Array.from(upstreamTarballs)
+              .sort()
+              .map((u) => `  - FFmpeg release tarball: <${u}>`);
+
             const rows = assets.map(
               (a) => `| \`${a.id}\` | \`${a.kind}\` | \`${a.platform}-${a.arch}\` | \`${a.backend}\` | ${a.size_bytes} | \`${a.sha256}\` |`,
             );
@@ -885,7 +937,13 @@ jobs:
               `- **Manifest Version:** \`${version}\``,
               `- **whisper.cpp Ref:** \`${whisperTag}\` (<https://github.com/ggml-org/whisper.cpp>)`,
               '- **FFmpeg:** Static GPLv2+ builds (`libx264` + `libass`)',
-              '- **Licenses Attached:** `GPL-2.0.txt` and `THIRD_PARTY_LICENSES.md`',
+              ...ffmpegDetails,
+              '- **Upstream GPLv2+ Source Archives & Build Workflow:**',
+              ...upstreamTarballLines,
+              '  - FFmpeg official releases & Git: <https://ffmpeg.org/releases/> , <https://git.ffmpeg.org/ffmpeg.git>',
+              '  - x264 (`libx264`): <https://code.videolan.org/videolan/x264>',
+              '  - libass: <https://github.com/libass/libass>',
+              '- **Compliance Files Attached:** `GPL-2.0.txt`, `THIRD_PARTY_LICENSES.md`, and `release-assets.yml` (`.github/workflows/release-assets.yml`)',
               '',
               '| Asset ID | Kind | Target | Backend | Size (bytes) | SHA-256 |',
               '| :--- | :--- | :--- | :--- | ---: | :--- |',
@@ -922,3 +980,4 @@ jobs:
             release-dir/*
             LICENSES/GPL-2.0.txt
             LICENSES/THIRD_PARTY_LICENSES.md
+            .github/workflows/release-assets.yml

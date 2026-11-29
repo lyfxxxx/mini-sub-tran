@@ -73,6 +73,7 @@ jobs:
             patchelf \
             libssl-dev \
             build-essential \
+            fonts-noto-cjk \
             ffmpeg
           command -v ffmpeg
           command -v ffprobe

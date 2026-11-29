@@ -159,7 +159,7 @@ struct LiveEnvConfig {
 impl LiveEnvConfig {
     fn load() -> Self {
         let file_vars = read_env_file_map(&repo_root().join(".env.live.local"));
-        let get_var = |name: &str| -> Option<String> {
+        Self::from_lookup(|name| {
             std::env::var(name)
                 .ok()
                 .map(|v| v.trim().to_string())
@@ -170,6 +170,17 @@ impl LiveEnvConfig {
                         .cloned()
                         .filter(|v| !v.trim().is_empty())
                 })
+        })
+    }
+
+    fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let get_var = |name: &str| -> Option<String> {
+            lookup(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
         };
 
         let llm_base_url = get_var("LIVE_LLM_BASE_URL").expect(
@@ -211,10 +222,12 @@ impl LiveEnvConfig {
 
         let eval_langs_raw =
             get_var("LIVE_EVAL_LANGS").unwrap_or_else(|| REQUIRED_DIRECTIONS.join(","));
+        let mut seen_eval_langs = HashSet::new();
         let eval_langs: Vec<String> = eval_langs_raw
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .filter(|s| seen_eval_langs.insert((*s).to_string()))
             .map(ToString::to_string)
             .collect();
         assert!(
@@ -279,6 +292,17 @@ impl LiveEnvConfig {
                 }
             },
         };
+
+        if matches!(
+            asr_override,
+            LiveAsrOverride::Cloud { .. } | LiveAsrOverride::LocalWhisper { .. }
+        ) && video_path.is_none()
+        {
+            panic!(
+                "LIVE_VIDEO_PATH is required when {} ASR is configured: the synthetic fallback video only contains a 440 Hz sine tone without speech",
+                asr_override.label()
+            );
+        }
 
         Self {
             llm_base_url,
@@ -1103,15 +1127,19 @@ fn append_judge_markdown(out: &mut String, j: &JudgeComparisonResult) {
 }
 
 fn assert_no_secrets_leaked(text: &str, cfg: &LiveEnvConfig, context_label: &str) {
-    assert!(
-        !text.contains(cfg.llm_api_key.trim()),
-        "SECURITY FAILURE: raw LIVE_LLM_API_KEY leaked in {context_label}"
-    );
-    if let Some(asr_key) = cfg.asr_override.secret_key() {
-        assert!(
-            !text.contains(asr_key.trim()),
-            "SECURITY FAILURE: raw LIVE_ASR_API_KEY leaked in {context_label}"
-        );
+    for (env_name, raw_opt) in [
+        ("LIVE_LLM_API_KEY", Some(cfg.llm_api_key.as_str())),
+        ("LIVE_ASR_API_KEY", cfg.asr_override.secret_key()),
+    ] {
+        if let Some(raw_key) = raw_opt {
+            let key = raw_key.trim();
+            if key.len() >= 8 {
+                assert!(
+                    !text.contains(key),
+                    "SECURITY FAILURE: raw {env_name} leaked in {context_label}"
+                );
+            }
+        }
     }
 }
 
@@ -1322,6 +1350,159 @@ fn judge_json_parser_handles_fences_null_notes_and_surrounding_prose() {
     let parsed_b = parse_judge_pair_json(prose_wrapped_raw);
     assert_eq!(parsed_b.candidate_a.notes.as_deref(), Some("ok"));
     assert_eq!(parsed_b.candidate_b.notes.as_deref(), Some("great"));
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<String>() {
+        return s.clone();
+    }
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        return (*s).to_string();
+    }
+    String::new()
+}
+
+#[test]
+fn live_env_config_deduplicates_eval_langs_preserving_order() {
+    let vars: HashMap<&str, String> = HashMap::from([
+        (
+            "LIVE_LLM_BASE_URL",
+            "https://api.example.com/v1".to_string(),
+        ),
+        ("LIVE_LLM_API_KEY", "sk-test-key-12345".to_string()),
+        ("LIVE_LLM_MODEL", "gpt-4o-mini".to_string()),
+        (
+            "LIVE_EVAL_LANGS",
+            " en-zh , ja-zh , en-zh , zh-en , ja-zh , , en-es ".to_string(),
+        ),
+    ]);
+    let cfg = LiveEnvConfig::from_lookup(|name| vars.get(name).cloned());
+    assert_eq!(cfg.eval_langs, vec!["en-zh", "ja-zh", "zh-en", "en-es"]);
+}
+
+#[test]
+fn live_env_config_requires_live_video_path_for_cloud_and_local_asr() {
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let fake_video = tmp.path().join("sample.mp4");
+    let fake_whisper = tmp.path().join("whisper-cli");
+    let fake_model = tmp.path().join("ggml-base-q5_1.bin");
+    fs::write(&fake_video, b"video").unwrap();
+    fs::write(&fake_whisper, b"bin").unwrap();
+    fs::write(&fake_model, b"model").unwrap();
+
+    let cloud_without_video: HashMap<&str, String> = HashMap::from([
+        (
+            "LIVE_LLM_BASE_URL",
+            "https://api.example.com/v1".to_string(),
+        ),
+        ("LIVE_LLM_API_KEY", "sk-test-key-12345".to_string()),
+        ("LIVE_LLM_MODEL", "gpt-4o-mini".to_string()),
+        (
+            "LIVE_ASR_BASE_URL",
+            "https://asr.example.com/v1".to_string(),
+        ),
+        ("LIVE_ASR_API_KEY", "sk-asr-key-12345".to_string()),
+        ("LIVE_ASR_MODEL", "whisper-1".to_string()),
+    ]);
+    let err_cloud = std::panic::catch_unwind(|| {
+        LiveEnvConfig::from_lookup(|name| cloud_without_video.get(name).cloned())
+    })
+    .expect_err("cloud ASR without LIVE_VIDEO_PATH must fail fast");
+    let msg_cloud = panic_message(err_cloud);
+    assert!(
+        msg_cloud.contains("LIVE_VIDEO_PATH") && msg_cloud.contains("440 Hz"),
+        "unexpected panic message for cloud ASR: {msg_cloud}"
+    );
+
+    let local_without_video: HashMap<&str, String> = HashMap::from([
+        (
+            "LIVE_LLM_BASE_URL",
+            "https://api.example.com/v1".to_string(),
+        ),
+        ("LIVE_LLM_API_KEY", "sk-test-key-12345".to_string()),
+        ("LIVE_LLM_MODEL", "gpt-4o-mini".to_string()),
+        (
+            "LIVE_WHISPER_BIN",
+            fake_whisper.to_string_lossy().into_owned(),
+        ),
+        (
+            "LIVE_WHISPER_MODEL",
+            fake_model.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let err_local = std::panic::catch_unwind(|| {
+        LiveEnvConfig::from_lookup(|name| local_without_video.get(name).cloned())
+    })
+    .expect_err("local whisper without LIVE_VIDEO_PATH must fail fast");
+    let msg_local = panic_message(err_local);
+    assert!(
+        msg_local.contains("LIVE_VIDEO_PATH") && msg_local.contains("440 Hz"),
+        "unexpected panic message for local whisper: {msg_local}"
+    );
+
+    let mut cloud_with_video = cloud_without_video;
+    cloud_with_video.insert("LIVE_VIDEO_PATH", fake_video.to_string_lossy().into_owned());
+    let ok_cloud = LiveEnvConfig::from_lookup(|name| cloud_with_video.get(name).cloned());
+    assert_eq!(ok_cloud.asr_override.label(), "cloud_asr");
+    assert_eq!(ok_cloud.video_path.as_deref(), Some(fake_video.as_path()));
+
+    let mut local_with_video = local_without_video;
+    local_with_video.insert("LIVE_VIDEO_PATH", fake_video.to_string_lossy().into_owned());
+    let ok_local = LiveEnvConfig::from_lookup(|name| local_with_video.get(name).cloned());
+    assert_eq!(ok_local.asr_override.label(), "local_whisper");
+    assert_eq!(ok_local.video_path.as_deref(), Some(fake_video.as_path()));
+}
+
+#[test]
+fn assert_no_secrets_leaked_ignores_short_dummy_keys_and_catches_real_keys() {
+    let base_cfg = LiveEnvConfig {
+        llm_base_url: "http://127.0.0.1:11434/v1".to_string(),
+        llm_api_key: "none".to_string(),
+        llm_model: "qwen2.5".to_string(),
+        llm_pricing: None,
+        proxy_url: None,
+        eval_langs: vec!["en-zh".to_string()],
+        enable_llm_judge: false,
+        video_path: None,
+        asr_override: LiveAsrOverride::Cloud {
+            base_url: "http://127.0.0.1:9000/v1".to_string(),
+            api_key: "123".to_string(),
+            model: "whisper-1".to_string(),
+        },
+    };
+    assert_no_secrets_leaked(
+        "Summary: none of the 123 cues failed with ollama placeholder",
+        &base_cfg,
+        "dummy key prose",
+    );
+
+    let mut real_llm_cfg = base_cfg.clone();
+    real_llm_cfg.llm_api_key = "sk-live-secret-987654".to_string();
+    let llm_leak_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_no_secrets_leaked(
+            "error header Authorization: Bearer sk-live-secret-987654",
+            &real_llm_cfg,
+            "llm leak check",
+        );
+    }))
+    .expect_err("real LLM API key >= 8 chars must trigger leak failure");
+    assert!(panic_message(llm_leak_err).contains("LIVE_LLM_API_KEY"));
+
+    let mut real_asr_cfg = base_cfg;
+    real_asr_cfg.asr_override = LiveAsrOverride::Cloud {
+        base_url: "https://asr.example.com/v1".to_string(),
+        api_key: "asr-secret-token-888".to_string(),
+        model: "whisper-1".to_string(),
+    };
+    let asr_leak_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_no_secrets_leaked(
+            "debug: asr-secret-token-888",
+            &real_asr_cfg,
+            "asr leak check",
+        );
+    }))
+    .expect_err("real ASR API key >= 8 chars must trigger leak failure");
+    assert!(panic_message(asr_leak_err).contains("LIVE_ASR_API_KEY"));
 }
 
 #[tokio::test]
