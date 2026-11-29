@@ -103,7 +103,7 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
     ).toBe(true);
   });
 
-  it('verify-manifest rejects missing required target, missing ffmpeg platform, duplicate id, or invalid sha256', () => {
+  it('verify-manifest rejects missing required target, missing ffmpeg platform, duplicate id, trailing-slash url, bad flags, or invalid sha256', () => {
     const base = JSON.parse(fs.readFileSync(EXAMPLE_MANIFEST_PATH, 'utf8')) as ManifestDocument;
     const dir = createTempDir('manifest-invalid-');
 
@@ -116,7 +116,8 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
     const missingTargetPath = path.join(dir, 'missing-target.json');
     fs.writeFileSync(missingTargetPath, JSON.stringify(missingLinuxCpu, null, 2));
     const missingTargetRes = runNodeScript(VERIFY_MANIFEST_SCRIPT, [missingTargetPath]);
-    expect(missingTargetRes.status).not.toBe(0);
+    expect(missingTargetRes.status).toBe(1);
+    expect(missingTargetRes.stderr).toMatch(/linux-x64-cpu/);
 
     const badShaManifest: ManifestDocument = {
       ...base,
@@ -125,7 +126,8 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
     const badShaPath = path.join(dir, 'bad-sha.json');
     fs.writeFileSync(badShaPath, JSON.stringify(badShaManifest, null, 2));
     const badShaRes = runNodeScript(VERIFY_MANIFEST_SCRIPT, [badShaPath]);
-    expect(badShaRes.status).not.toBe(0);
+    expect(badShaRes.status).toBe(1);
+    expect(badShaRes.stderr).toMatch(/sha256/i);
 
     const missingFfmpegWin: ManifestDocument = {
       ...base,
@@ -134,7 +136,8 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
     const missingFfmpegPath = path.join(dir, 'missing-ffmpeg.json');
     fs.writeFileSync(missingFfmpegPath, JSON.stringify(missingFfmpegWin, null, 2));
     const missingFfmpegRes = runNodeScript(VERIFY_MANIFEST_SCRIPT, [missingFfmpegPath]);
-    expect(missingFfmpegRes.status).not.toBe(0);
+    expect(missingFfmpegRes.status).toBe(1);
+    expect(missingFfmpegRes.stderr).toMatch(/ffmpeg.*windows/i);
 
     const duplicateId: ManifestDocument = {
       ...base,
@@ -143,7 +146,30 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
     const duplicateIdPath = path.join(dir, 'dup-id.json');
     fs.writeFileSync(duplicateIdPath, JSON.stringify(duplicateId, null, 2));
     const duplicateIdRes = runNodeScript(VERIFY_MANIFEST_SCRIPT, [duplicateIdPath]);
-    expect(duplicateIdRes.status).not.toBe(0);
+    expect(duplicateIdRes.status).toBe(1);
+    expect(duplicateIdRes.stderr).toMatch(/Duplicate asset id/i);
+
+    const trailingSlashUrl: ManifestDocument = {
+      ...base,
+      assets: base.assets.map((a, idx) =>
+        idx === 0
+          ? { ...a, url: 'https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/' }
+          : a,
+      ),
+    };
+    const trailingSlashPath = path.join(dir, 'trailing-slash.json');
+    fs.writeFileSync(trailingSlashPath, JSON.stringify(trailingSlashUrl, null, 2));
+    const trailingSlashRes = runNodeScript(VERIFY_MANIFEST_SCRIPT, [trailingSlashPath]);
+    expect(trailingSlashRes.status).toBe(1);
+    expect(trailingSlashRes.stderr).toMatch(/basename|malformed/i);
+
+    const badFlagRes = runNodeScript(VERIFY_MANIFEST_SCRIPT, [
+      EXAMPLE_MANIFEST_PATH,
+      '--check-files',
+      '-x',
+    ]);
+    expect(badFlagRes.status).toBe(1);
+    expect(badFlagRes.stderr).toMatch(/--check-files requires a directory/i);
   });
 
   it('verify-manifest --check-files verifies file presence, byte size, and sha256 checksums', () => {
@@ -284,8 +310,8 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
       '--check-files',
       filesDir,
     ]);
-    expect(mismatchRes.status).not.toBe(0);
-    expect(mismatchRes.stderr + mismatchRes.stdout).toMatch(/sha256|checksum|mismatch/i);
+    expect(mismatchRes.status).toBe(1);
+    expect(mismatchRes.stderr).toMatch(/sha256|checksum|mismatch/i);
   });
 
   it('verify-manifest resolveAssetUrl matches Rust China mirror rewriting rules', () => {
@@ -298,6 +324,8 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
       const ghObj = 'https://objects.githubusercontent.com/github-production-release-asset/123/ffmpeg.zip';
       const hf = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_0.bin';
 
+      assert.equal(resolveAssetUrl(gh, null), gh);
+      assert.equal(resolveAssetUrl(hf, undefined), hf);
       assert.equal(
         resolveAssetUrl(gh, { githubMirrorPrefix: 'https://ghproxy.example/' }),
         'https://ghproxy.example/' + gh,
@@ -326,26 +354,46 @@ describe('release gates: verify-manifest.mjs and check-bundle-size.mjs', () => {
     expect(res.status, `stderr: ${res.stderr}\nstdout: ${res.stdout}`).toBe(0);
   });
 
-  it('check-bundle-size rejects artifact larger than max-mb limit and passes under limit', () => {
+  it('check-bundle-size enforces max-mb limit across msi/exe/dmg/AppImage/deb and rejects invalid inputs', () => {
     const overDir = createTempDir('bundle-over-');
     createSparseFile(path.join(overDir, 'msi', 'mini-sub-tran_0.1.0_x64_en-US.msi'), 26 * 1024 * 1024);
 
     const overRes = runNodeScript(CHECK_BUNDLE_SIZE_SCRIPT, [overDir, '--max-mb', '25']);
-    expect(overRes.status).not.toBe(0);
+    expect(overRes.status).toBe(1);
+    expect(overRes.stderr).toMatch(/exceed/i);
+
+    const overUnixDir = createTempDir('bundle-over-unix-');
+    createSparseFile(path.join(overUnixDir, 'appimage', 'mini-sub-tran_0.1.0_amd64.AppImage'), 27 * 1024 * 1024);
+    const overAppImageRes = runNodeScript(CHECK_BUNDLE_SIZE_SCRIPT, [overUnixDir, '--max-mb', '25']);
+    expect(overAppImageRes.status).toBe(1);
+    expect(overAppImageRes.stderr).toMatch(/exceed/i);
 
     const okDir = createTempDir('bundle-ok-');
     createSparseFile(path.join(okDir, 'msi', 'mini-sub-tran_0.1.0_x64_en-US.msi'), 12 * 1024 * 1024);
     createSparseFile(path.join(okDir, 'nsis', 'mini-sub-tran_0.1.0_x64-setup.exe'), 14 * 1024 * 1024);
+    createSparseFile(path.join(okDir, 'dmg', 'mini-sub-tran_0.1.0_aarch64.dmg'), 13 * 1024 * 1024);
+    createSparseFile(path.join(okDir, 'appimage', 'mini-sub-tran_0.1.0_amd64.AppImage'), 15 * 1024 * 1024);
+    createSparseFile(path.join(okDir, 'deb', 'mini-sub-tran_0.1.0_amd64.deb'), 11 * 1024 * 1024);
     // Helper files (.sig / .json) larger than max-mb must be ignored
     createSparseFile(path.join(okDir, 'msi', 'mini-sub-tran.msi.sig'), 40 * 1024 * 1024);
     fs.writeFileSync(path.join(okDir, 'latest.json'), '{"version":"0.1.0"}');
 
     const okRes = runNodeScript(CHECK_BUNDLE_SIZE_SCRIPT, [okDir, '--max-mb', '25']);
     expect(okRes.status, `stderr: ${okRes.stderr}\nstdout: ${okRes.stdout}`).toBe(0);
+    expect(okRes.stdout).toContain('.AppImage');
+    expect(okRes.stdout).toContain('.dmg');
 
     // Empty directory (zero installers) must fail
     const emptyDir = createTempDir('bundle-empty-');
     const emptyRes = runNodeScript(CHECK_BUNDLE_SIZE_SCRIPT, [emptyDir, '--max-mb', '25']);
-    expect(emptyRes.status).not.toBe(0);
+    expect(emptyRes.status).toBe(1);
+    expect(emptyRes.stderr).toMatch(/No installer artifacts/i);
+
+    // Invalid --max-mb values must fail cleanly
+    for (const badMax of ['0', '-5', 'abc']) {
+      const badMaxRes = runNodeScript(CHECK_BUNDLE_SIZE_SCRIPT, [okDir, '--max-mb', badMax]);
+      expect(badMaxRes.status).toBe(1);
+      expect(badMaxRes.stderr).toMatch(/--max-mb must be a positive number/i);
+    }
   });
 });

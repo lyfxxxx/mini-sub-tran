@@ -37,7 +37,6 @@ External static FFmpeg builds used with `mini-sub-tran` require GPLv2+ `libx264`
 ./configure \
   --prefix=/opt/ffmpeg-static \
   --enable-gpl \
-  --enable-version3 \
   --enable-static \
   --disable-shared \
   --disable-debug \
@@ -116,5 +115,6 @@ SOFTWARE.
 | **Vue 3** & **Pinia** | UI Framework & State | `MIT` | <https://github.com/vuejs/core> |
 | **TanStack Virtual** | Virtualized Subtitle Table | `MIT` | <https://github.com/TanStack/virtual> |
 | **Lucide Icons** (`lucide-vue-next`) | UI Vector Icons | `ISC` | <https://github.com/lucide-icons/lucide> |
-| **Tokio / Reqwest / Serde / Sha2** | Rust Async, HTTP, Serialization | `MIT` OR `Apache-2.0` | <https://crates.io/> |
+| **Tokio** | Rust Async Runtime | `MIT` | <https://github.com/tokio-rs/tokio> |
+| **Reqwest / Serde / Sha2** | Rust HTTP, Serialization & Hashing | `MIT` OR `Apache-2.0` | <https://crates.io/> |
 | **rusqlite** (`bundled` SQLite) | Local Task & Config Persistence | `MIT` (SQLite: Public Domain) | <https://github.com/rusqlite/rusqlite> |

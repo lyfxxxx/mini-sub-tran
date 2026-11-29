@@ -38,11 +38,12 @@ function nonEmptyTrimmed(raw) {
  * matching `crates/core/src/downloader/manifest.rs::resolve_asset_url`.
  */
 export function resolveAssetUrl(originalUrl, mirrors = {}) {
+  const safeMirrors = mirrors ?? {};
   const trimmedUrl = typeof originalUrl === 'string' ? originalUrl.trim() : '';
   const githubPrefix = nonEmptyTrimmed(
-    mirrors.githubMirrorPrefix ?? mirrors.github_mirror_prefix,
+    safeMirrors.githubMirrorPrefix ?? safeMirrors.github_mirror_prefix,
   );
-  const hfBase = nonEmptyTrimmed(mirrors.hfMirrorBase ?? mirrors.hf_mirror_base);
+  const hfBase = nonEmptyTrimmed(safeMirrors.hfMirrorBase ?? safeMirrors.hf_mirror_base);
 
   if (
     trimmedUrl.startsWith(GITHUB_WEB_PREFIX) ||
@@ -82,7 +83,7 @@ function extractUrlBasename(urlString) {
   } catch {
     return null;
   }
-  if (parsed.protocol !== 'https:') {
+  if (parsed.protocol !== 'https:' || parsed.pathname.endsWith('/')) {
     return null;
   }
   const base = path.posix.basename(parsed.pathname);
@@ -312,7 +313,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--check-files') {
       const next = argv[i + 1];
-      if (!next || next.startsWith('--')) {
+      if (!next || next.startsWith('-')) {
         throw new Error('--check-files requires a directory argument');
       }
       checkFilesDir = next;
