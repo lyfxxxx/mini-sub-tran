@@ -134,7 +134,7 @@ impl PipelineNode {
             llm_config: Some(LlmNodeConfig {
                 io_mode: TransformIoMode::SourceToSource,
                 strategy: ExecutionStrategy::SinglePass,
-                prompt_template: "Fix obvious ASR homophone typos, punctuation, and capitalization errors in the source subtitles while preserving exact cue meaning. {{context}}".to_string(),
+                prompt_template: "Fix obvious ASR homophone typos, punctuation, and capitalization errors in the source subtitles while preserving exact cue meaning. Keep the text in its original language and never translate it. Also correct real-word homophones that are clearly wrong in context (for example an everyday word standing in for the intended technical term). {{context}}".to_string(),
                 model_override_id: None,
                 temperature: 0.1,
                 batch_size: 20,

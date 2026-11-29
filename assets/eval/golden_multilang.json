@@ -101,7 +101,7 @@
       "description": "Japanese colloquial dialogue and idioms with glossary terms and homophone typos to Simplified Chinese",
       "source_language": "ja",
       "target_language": "zh-CN",
-      "global_context": "Two developers chatting casually during a Tokyo trip. Fix Japanese homophone ASR errors and preserve these exact glossary terms in Simplified Chinese subtitles: FFmpeg=FFmpeg, GitHub=GitHub, 新幹線=新干线, 秋葉原=秋叶原.",
+      "global_context": "Two developers chatting casually during a Tokyo trip. Fix Japanese homophone ASR errors in the Japanese source text (do not translate it during proofreading) and keep these exact terms verbatim in both Japanese proofreading and Simplified Chinese subtitles: FFmpeg=FFmpeg, GitHub=GitHub, 新幹線=新干线, 秋葉原=秋叶原.",
       "required_glossary": [
         "FFmpeg",
         "GitHub",
