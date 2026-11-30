@@ -17,3 +17,6 @@
 .DS_Store
 Thumbs.db
 *.log
+
+# Agent workspace data (local memory/logs, not part of the app)
+/.workbuddy/

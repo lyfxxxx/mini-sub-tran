@@ -191,9 +191,18 @@ async function retryBatchTask(taskId: string): Promise<void> {
   }
 }
 
+const styleApplies = computed(
+  () => selectedTarget.value !== 'srt' && selectedTarget.value !== 'soft_sub_mp4',
+);
+
 function buildExportTarget(): ExportTargetKind {
   if (selectedTarget.value === 'ass' || selectedTarget.value === 'srt') {
-    return { kind: 'subtitle_file', format: selectedTarget.value };
+    return {
+      kind: 'subtitle_file',
+      format: selectedTarget.value,
+      style_template_id: selectedStyleId.value || null,
+      style_override: null,
+    };
   }
   return {
     kind: 'video_synthesis',
@@ -456,7 +465,7 @@ async function submitBatchExport(): Promise<void> {
         </div>
 
         <div class="space-y-3">
-          <label class="block space-y-1.5">
+          <label v-if="styleApplies" class="block space-y-1.5">
             <span class="text-xs font-medium text-ink-secondary">{{ t('batch.styleTemplate') }}</span>
             <select
               v-model="selectedStyleId"
@@ -472,6 +481,9 @@ async function submitBatchExport(): Promise<void> {
               </option>
             </select>
           </label>
+          <p v-else class="text-[11px] leading-relaxed text-ink-muted" data-testid="batch-export-style-hint">
+            {{ t('batch.styleIgnoredHint') }}
+          </p>
 
           <label class="block space-y-1.5">
             <span class="text-xs font-medium text-ink-secondary">{{ t('batch.exportMode') }}</span>

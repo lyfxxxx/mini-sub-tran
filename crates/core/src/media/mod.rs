@@ -42,7 +42,7 @@ pub(crate) fn configure_tokio_command(cmd: &mut tokio::process::Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
-fn resolve_binary_in_path_env(
+pub(crate) fn resolve_binary_in_path_env(
     binary_name: &str,
     path_var: Option<&OsStr>,
     pathext_var: Option<&OsStr>,

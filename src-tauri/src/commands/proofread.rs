@@ -31,6 +31,9 @@ pub struct ProofreadDocDto {
 pub enum ExportTargetKind {
     SubtitleFile {
         format: ExportFormat,
+        /// Style chosen in the export dialog; falls back to the task style when omitted.
+        style_template_id: Option<String>,
+        style_override: Option<SubtitleStyleTemplate>,
     },
     VideoSynthesis {
         mode: SynthesisMode,
@@ -318,11 +321,22 @@ pub async fn queue_export_jobs(
         let is_explicit = explicit_out.is_some();
 
         let (raw_output_path, suffix_ext, kind) = match req.target {
-            ExportTargetKind::SubtitleFile { format } => {
+            ExportTargetKind::SubtitleFile {
+                format,
+                style_template_id,
+                style_override,
+            } => {
                 let ext = match format {
                     ExportFormat::Srt => "srt",
                     ExportFormat::Ass => "ass",
                 };
+                let style = resolve_style_template(
+                    &state.db,
+                    style_override,
+                    style_template_id.as_deref(),
+                    task.style_template_id.as_deref(),
+                )
+                .map_err(to_payload)?;
                 let out = resolve_export_output_path(
                     &task,
                     explicit_out,
@@ -331,7 +345,7 @@ pub async fn queue_export_jobs(
                     ext,
                 )
                 .map_err(to_payload)?;
-                (out, ext, ExportJobKind::SubtitleFile(format))
+                (out, ext, ExportJobKind::SubtitleFile { format, style })
             }
             ExportTargetKind::VideoSynthesis {
                 mode,

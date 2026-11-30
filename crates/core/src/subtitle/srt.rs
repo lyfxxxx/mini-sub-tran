@@ -66,6 +66,12 @@ fn format_srt_cue_body(cue: &SubtitleCue, order: BilingualOrder) -> String {
         .map(normalize_srt_lines)
         .filter(|s| !s.is_empty());
 
+    // Untranslated cues (names, numbers, or a broken translation node) must not be printed twice.
+    let target = match (target, source.is_empty()) {
+        (Some(t), false) if same_cue_text(&t, &source) => None,
+        (t, _) => t,
+    };
+
     match order {
         BilingualOrder::TargetTop => match (target, source.is_empty()) {
             (Some(t), false) => format!("{t}\n{source}"),
@@ -82,6 +88,16 @@ fn format_srt_cue_body(cue: &SubtitleCue, order: BilingualOrder) -> String {
         BilingualOrder::TargetOnly => target.unwrap_or_default(),
         BilingualOrder::SourceOnly => source,
     }
+}
+
+fn same_cue_text(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| {
+        raw.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 fn normalize_srt_lines(raw: &str) -> String {

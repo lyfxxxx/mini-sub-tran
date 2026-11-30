@@ -462,7 +462,7 @@ export type ExportProgressEvent = { job_id: string; task_id: string; progress: n
 /**
  * Target format/mode for a background export or video synthesis job.
  */
-export type ExportTargetKind = { kind: "subtitle_file"; format: ExportFormat } | { kind: "video_synthesis"; mode: SynthesisMode; style_template_id: string | null; style_override: SubtitleStyleTemplate | null }
+export type ExportTargetKind = { kind: "subtitle_file"; format: ExportFormat; style_template_id: string | null; style_override: SubtitleStyleTemplate | null } | { kind: "video_synthesis"; mode: SynthesisMode; style_template_id: string | null; style_override: SubtitleStyleTemplate | null }
 /**
  * Supported H.264 video encoders ordered by hardware preference, plus test injection.
  */

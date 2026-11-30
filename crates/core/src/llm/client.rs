@@ -159,6 +159,12 @@ impl LlmClient {
 
         let url = self.endpoint_url();
         let mut include_response_format = true;
+        // DeepSeek-compatible gateways think by default, which turns a 20-token answer into
+        // hundreds of billed reasoning tokens. Send the explicit switch unless the provider was
+        // configured for it, and downgrade once if the endpoint rejects the field.
+        let user_configured_thinking = self.supports_thinking_param;
+        let mut include_thinking_param =
+            user_configured_thinking || model_thinks_by_default(&self.model_id);
         let mut transient_attempts = 0u32;
         let mut total_retries = 0u32;
 
@@ -171,7 +177,7 @@ impl LlmClient {
                 &self.model_id,
                 &messages,
                 temperature,
-                self.supports_thinking_param,
+                include_thinking_param,
                 thinking_enabled,
                 include_response_format,
             );
@@ -230,8 +236,21 @@ impl LlmClient {
                 return Ok((content, usage, total_retries));
             }
 
+            let unsupported_field_status =
+                status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY;
+
+            if include_thinking_param
+                && !user_configured_thinking
+                && unsupported_field_status
+                && resp_body.to_ascii_lowercase().contains("thinking")
+            {
+                include_thinking_param = false;
+                total_retries += 1;
+                continue;
+            }
+
             if include_response_format
-                && (status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY)
+                && unsupported_field_status
                 && resp_body.to_ascii_lowercase().contains("response_format")
             {
                 include_response_format = false;
@@ -473,7 +492,7 @@ impl LlmClient {
             }
 
             let expected_ids: Vec<u32> = batch_cues.iter().map(|c| c.id).collect();
-            let messages = match draft_texts {
+            let mut messages = match draft_texts {
                 Some(drafts) => build_reflection_refine_messages(
                     node,
                     global_context,
@@ -491,8 +510,13 @@ impl LlmClient {
                 ),
             };
 
+            // A source-to-source node gets one corrective retry so a model that starts translating
+            // can be pulled back before the corrupt batch cascades into the export.
+            let needs_language_guard = matches!(node.io_mode, TransformIoMode::SourceToSource);
             let max_attempts = if batch_cues.len() == 1 {
                 1 + SINGLE_CUE_MAX_RETRIES
+            } else if needs_language_guard {
+                2
             } else {
                 1
             };
@@ -524,7 +548,20 @@ impl LlmClient {
                 acc_retries += http_retries;
 
                 match parse_and_validate_alignment(&raw_content, &expected_ids) {
-                    Ok(map) => return Ok((map, acc_usage, 1, acc_retries)),
+                    Ok(map) => {
+                        if needs_language_guard {
+                            if let Some(reason) = detect_source_language_drift(batch_cues, &map) {
+                                if attempt + 1 >= max_attempts {
+                                    // Retrying or splitting cannot fix a wholesale language swap.
+                                    return Err(CoreError::LlmAlignmentFailed(reason));
+                                }
+                                acc_retries += 1;
+                                append_language_guard_hint(&mut messages, &reason);
+                                continue;
+                            }
+                        }
+                        return Ok((map, acc_usage, 1, acc_retries));
+                    }
                     Err(err @ CoreError::LlmAlignmentFailed(_)) => {
                         last_align_err = Some(err);
                     }
@@ -587,6 +624,97 @@ impl LlmClient {
             }))
         })
     }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ScriptProfile {
+    latin: usize,
+    cjk: usize,
+    kana: usize,
+    hangul: usize,
+}
+
+fn script_profile(text: &str) -> ScriptProfile {
+    let mut p = ScriptProfile::default();
+    for ch in text.chars() {
+        match ch {
+            '\u{3040}'..='\u{30FF}' => {
+                p.kana += 1;
+                p.cjk += 1;
+            }
+            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}' => {
+                p.cjk += 1
+            }
+            '\u{AC00}'..='\u{D7AF}' => p.hangul += 1,
+            c if c.is_alphabetic() => p.latin += 1,
+            _ => {}
+        }
+    }
+    p
+}
+
+/// Flags a source-to-source batch whose transcript came back in a different script, which is how a
+/// model "helpfully" translating the source shows up. Thresholds are deliberately coarse so normal
+/// code-switching or a few untranslated terms never trips the guard.
+fn detect_source_language_drift(
+    inputs: &[SubtitleCue],
+    outputs: &HashMap<u32, String>,
+) -> Option<String> {
+    let mut src = ScriptProfile::default();
+    let mut out = ScriptProfile::default();
+    for cue in inputs {
+        let s = script_profile(&cue.source_text);
+        src.latin += s.latin;
+        src.cjk += s.cjk;
+        src.kana += s.kana;
+        src.hangul += s.hangul;
+        if let Some(text) = outputs.get(&cue.id) {
+            let o = script_profile(text);
+            out.latin += o.latin;
+            out.cjk += o.cjk;
+            out.kana += o.kana;
+            out.hangul += o.hangul;
+        }
+    }
+
+    if src.kana > 0 && out.kana == 0 && out.cjk >= 20 {
+        return Some(
+            "source_to_source output dropped Japanese kana and looks translated; keep the source language"
+                .to_string(),
+        );
+    }
+    if src.hangul > 0 && out.hangul == 0 && out.cjk >= 20 {
+        return Some(
+            "source_to_source output dropped Hangul and looks translated; keep the source language"
+                .to_string(),
+        );
+    }
+    if src.latin >= 40
+        && src.cjk + src.kana + src.hangul == 0
+        && out.cjk + out.hangul >= 20
+        && (out.cjk + out.hangul) * 5 >= out.latin * 2
+    {
+        return Some(
+            "source_to_source output switched from a Latin-script source to CJK; keep the source language and never translate"
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn append_language_guard_hint(messages: &mut [ChatMessage], reason: &str) {
+    if let Some(user) = messages.iter_mut().find(|m| m.role == "user") {
+        user.content.push_str("\n\n[Retry feedback] ");
+        user.content.push_str(reason);
+        user.content.push_str(". Return every cue in its original source language with the same ids.");
+    }
+}
+
+/// Models that reason unless explicitly told not to. DeepSeek-V3.2 and its rebranded API aliases
+/// default to thinking mode, so `thinking: {type: "disabled"}` has to be sent even when the
+/// provider config never opted into thinking parameters.
+fn model_thinks_by_default(model_id: &str) -> bool {
+    model_id.trim().to_ascii_lowercase().contains("deepseek")
 }
 
 pub(crate) fn build_chat_request_body(
@@ -873,6 +1001,71 @@ mod tests {
         let (_, no_cache_usage) = parse_chat_completion_response(no_cache_body).unwrap();
         assert_eq!(no_cache_usage.cached_tokens, None);
         assert_eq!(no_cache_usage.reasoning_tokens, None);
+    }
+
+    #[test]
+    fn language_drift_guard_flags_translated_source_but_not_code_switching() {
+        let cue = |id: u32, text: &str| SubtitleCue {
+            id,
+            start_ms: 0,
+            end_ms: 1000,
+            source_text: text.to_string(),
+            target_text: None,
+            words: None,
+        };
+
+        // English source answered in Chinese: flagged.
+        let inputs = vec![
+            cue(1, "Welcome to today's cluster talk about Kubernetes."),
+            cue(2, "We collect metrics with Prometheus every second."),
+        ];
+        let mut out = HashMap::new();
+        out.insert(1, "欢迎参加今天的 Kubernetes 集群主题演讲。".to_string());
+        out.insert(2, "我们每秒用 Prometheus 采集指标。".to_string());
+        assert!(detect_source_language_drift(&inputs, &out).is_some());
+
+        // Same-language rewrite with a couple of technical terms: not flagged.
+        let mut ok = HashMap::new();
+        ok.insert(1, "Welcome to today's Kubernetes cluster talk.".to_string());
+        ok.insert(2, "We collect metrics with Prometheus every second.".to_string());
+        assert!(detect_source_language_drift(&inputs, &ok).is_none());
+
+        // Japanese source that lost all kana (translated to Chinese): flagged.
+        let ja = vec![
+            cue(1, "昨日の朝、新幹線で東京に着いたよ。"),
+            cue(2, "午後から秋葉原でパーツを見に行こう。"),
+        ];
+        let mut ja_out = HashMap::new();
+        ja_out.insert(1, "昨天早上，我坐新干线到了东京。".to_string());
+        ja_out.insert(2, "下午去秋叶原看看配件吧。".to_string());
+        assert!(detect_source_language_drift(&ja, &ja_out).is_some());
+
+        // Chinese source staying Chinese: not flagged.
+        let zh = vec![cue(1, "本教程演示如何用 Rust 打造轻量字幕工具。")];
+        let mut zh_out = HashMap::new();
+        zh_out.insert(1, "本教程演示如何用 Rust 打造轻量字幕工具。".to_string());
+        assert!(detect_source_language_drift(&zh, &zh_out).is_none());
+    }
+
+    #[test]
+    fn deepseek_models_disable_thinking_even_without_provider_opt_in() {
+        assert!(model_thinks_by_default("deepseek-flash"));
+        assert!(model_thinks_by_default(" DeepSeek-V3.2 "));
+        assert!(!model_thinks_by_default("gpt-4o-mini"));
+
+        let msgs = vec![ChatMessage {
+            role: "system".to_string(),
+            content: "hi".to_string(),
+        }];
+        let body = build_chat_request_body(
+            "deepseek-flash",
+            &msgs,
+            0.1,
+            model_thinks_by_default("deepseek-flash"),
+            false,
+            true,
+        );
+        assert_eq!(body["thinking"]["type"], "disabled");
     }
 
     #[test]

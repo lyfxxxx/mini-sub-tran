@@ -102,6 +102,7 @@
       "soft_sub_mp4": "Soft-Sub MP4 (mov_text)",
       "hard_sub_mp4": "Hard-Sub MP4 (Burn-in)"
     },
+    "styleIgnoredHint": "This format carries no styling: SRT and soft-sub MP4 use the player's default font. Pick ASS, soft-sub MKV, or burned-in video to keep the template.",
     "exportQueued": "Queued {count} export job(s)",
     "submitExport": "Queue Batch Export",
     "openTask": "Inspect",
@@ -272,7 +273,8 @@
     "cacheSavings": "Saved {amount}",
     "stepBreakdown": "Step Breakdown",
     "estimatedTokensLabel": "Est. Tokens",
-    "noData": "No cost estimate yet"
+    "noData": "No cost estimate yet",
+    "unconfiguredHint": "Some steps have no unit price. Pick a model for those steps under Models & Engines, or set a Provider as the global default (a single enabled Provider is used automatically)."
   },
   "presets": {
     "title": "Workflow Presets",
@@ -390,6 +392,15 @@
     "ffmpegStatus": "FFmpeg Status",
     "ffprobeStatus": "FFprobe Status",
     "whisperStatus": "Whisper CLI Status",
+    "whisperModelStatus": "Whisper Model Status",
+    "whisperModelFile": "Active model file",
+    "whisperMissingHint": "No usable whisper-cli or model file found. Use \"Choose file…\" to select whisper-cli.exe (GPU build preferred; CPU fallback optional).",
+    "binaryMissingHint": "whisper-cli not detected. Use \"Choose file…\" on the left to select whisper-cli.exe (GPU build preferred) — no need to type a path.",
+    "modelMissingHint": "Whisper model not detected. Use \"Choose file…\" on the right to select a ggml-*.bin model.",
+    "goToEngines": "Download / Import",
+    "chooseFile": "Choose file…",
+    "cpuFallback": "CPU fallback",
+    "cpuFallbackHint": "Optional: a CPU-only whisper-cli used when the GPU run fails",
     "available": "Available",
     "missing": "Missing",
     "downloadAsset": "Download",

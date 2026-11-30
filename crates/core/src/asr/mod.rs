@@ -1,9 +1,13 @@
 pub mod cloud;
 pub mod local;
+pub mod resolve;
 pub mod trait_def;
 
 pub use cloud::CloudAsrClient;
 pub use local::LocalWhisperEngine;
+pub use resolve::{
+    find_model_by_name, infer_model_name_from_file, resolve_whisper_assets, ResolvedWhisperAssets,
+};
 pub use trait_def::{noop_progress, AsrEngine, AsrOutput, ProgressCallback, TimestampGranularity};
 
 use crate::error::{CoreError, CoreResult};

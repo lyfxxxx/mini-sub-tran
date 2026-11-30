@@ -33,7 +33,12 @@ pub const DEFAULT_CLOUD_CONCURRENCY: u32 = 3;
 #[serde(rename_all = "snake_case", tag = "kind")]
 #[allow(clippy::large_enum_variant)]
 pub enum ExportJobKind {
-    SubtitleFile(ExportFormat),
+    SubtitleFile {
+        format: ExportFormat,
+        /// Resolved at queue time so a style picked in the export dialog is honored even when it
+        /// differs from the task's saved default.
+        style: SubtitleStyleTemplate,
+    },
     VideoSynthesis {
         mode: SynthesisMode,
         style: SubtitleStyleTemplate,
@@ -416,13 +421,12 @@ async fn execute_export_job_inner(
     let doc = load_export_subtitle_doc(runner, &task)?;
 
     match &job.kind {
-        ExportJobKind::SubtitleFile(format) => {
-            let style = resolve_task_style(runner.db(), &task)?;
+        ExportJobKind::SubtitleFile { format, style } => {
             let content = match format {
                 ExportFormat::Srt => serialize_srt(&doc, style.bilingual_order),
                 ExportFormat::Ass => {
                     let (res_x, res_y) = resolve_play_res(&task, &settings).await;
-                    serialize_ass(&doc, &style, res_x, res_y)
+                    serialize_ass(&doc, style, res_x, res_y)
                 }
             };
 
@@ -587,18 +591,6 @@ fn load_export_subtitle_doc(
     )))
 }
 
-fn resolve_task_style(db: &AppDatabase, task: &TaskRecord) -> CoreResult<SubtitleStyleTemplate> {
-    let templates = db.list_style_templates()?;
-    if let Some(style_id) = task.style_template_id.as_deref() {
-        if let Some(found) = templates.iter().find(|t| t.id == style_id) {
-            return Ok(found.clone());
-        }
-    }
-    Ok(templates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| SubtitleStyleTemplate::builtin_templates()[0].clone()))
-}
 
 async fn resolve_play_res(task: &TaskRecord, settings: &crate::models::AppSettings) -> (u32, u32) {
     if let Some(ref probe) = task.media_probe {
@@ -646,6 +638,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exported_ass_uses_the_style_chosen_at_queue_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let mut task = TaskRecord::new_from_preset("t-style", "clip.mp4", &preset);
+        task.status = TaskStatus::AwaitingReview;
+        db.create_task(&task).unwrap();
+        cache
+            .write_proofread("t-style", &SubtitleDocument::sample_two_cues(), true)
+            .unwrap();
+
+        let scheduler = JobScheduler::from_deps(
+            db,
+            cache,
+            secrets,
+            DEFAULT_CLOUD_CONCURRENCY,
+            noop_event_sink(),
+        );
+
+        // Pick a template that differs from the task default, then tweak its font size.
+        let mut style = SubtitleStyleTemplate::builtin_templates()[1].clone();
+        style.primary.font_size = 64;
+        let out = tmp.path().join("styled.ass");
+        let handles = scheduler
+            .submit_export_jobs(vec![ExportJob {
+                job_id: "j-styled".into(),
+                task_id: "t-style".into(),
+                output_path: out.clone(),
+                kind: ExportJobKind::SubtitleFile {
+                    format: ExportFormat::Ass,
+                    style: style.clone(),
+                },
+            }])
+            .unwrap();
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+
+        let ass = fs::read_to_string(&out).unwrap();
+        assert!(
+            ass.contains("Style: Primary,Microsoft YaHei,64,"),
+            "exported ASS ignored the requested style: {ass}"
+        );
+        // #FACC15 -> ASS &HBBGGRR
+        assert!(ass.contains("&H0015CCFA"));
+    }
+
+    #[tokio::test]
     async fn scheduler_exports_srt_and_ass_from_proofread_and_guards_manual_edits() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Arc::new(AppDatabase::open_in_memory().unwrap());
@@ -682,13 +724,13 @@ mod tests {
                     job_id: "j-srt".into(),
                     task_id: "t-exp".into(),
                     output_path: srt_out.clone(),
-                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                    kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
                 },
                 ExportJob {
                     job_id: "j-ass".into(),
                     task_id: "t-exp".into(),
                     output_path: ass_out.clone(),
-                    kind: ExportJobKind::SubtitleFile(ExportFormat::Ass),
+                    kind: ExportJobKind::SubtitleFile { format: ExportFormat::Ass, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
                 },
             ])
             .unwrap();
@@ -774,13 +816,13 @@ mod tests {
                     job_id: "j-race-srt".into(),
                     task_id: "t-exp-race".into(),
                     output_path: srt_out,
-                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                    kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
                 },
                 ExportJob {
                     job_id: "j-race-ass".into(),
                     task_id: "t-exp-race".into(),
                     output_path: ass_out,
-                    kind: ExportJobKind::SubtitleFile(ExportFormat::Ass),
+                    kind: ExportJobKind::SubtitleFile { format: ExportFormat::Ass, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
                 },
             ])
             .unwrap();
@@ -1000,7 +1042,7 @@ mod tests {
                     job_id: bad_job_id.into(),
                     task_id: "t-excl-exp".into(),
                     output_path: tmp.path().join("bad.srt"),
-                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                    kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
                 }])
                 .unwrap_err();
             assert!(
@@ -1017,13 +1059,13 @@ mod tests {
                     job_id: "dup-j".into(),
                     task_id: "t-excl-exp".into(),
                     output_path: tmp.path().join("dup1.srt"),
-                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                    kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
                 },
                 ExportJob {
                     job_id: "dup-j".into(),
                     task_id: "t-excl-exp".into(),
                     output_path: tmp.path().join("dup2.srt"),
-                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                    kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
                 },
             ])
             .unwrap_err();
@@ -1038,7 +1080,7 @@ mod tests {
                 job_id: "../evil".into(),
                 task_id: "t-excl-exp".into(),
                 output_path: tmp.path().join("inner_bad.srt"),
-                kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
             },
             &CancellationToken::new(),
             &noop_event_sink(),
@@ -1053,7 +1095,7 @@ mod tests {
                 job_id: "active-exp-1".into(),
                 task_id: "t-excl-exp".into(),
                 output_path: tmp.path().join("active.srt"),
-                kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
             }])
             .unwrap();
         {
@@ -1085,7 +1127,7 @@ mod tests {
                 job_id: "active-exp-1".into(),
                 task_id: "t-excl-exp".into(),
                 output_path: tmp.path().join("collide.srt"),
-                kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
             }])
             .unwrap_err();
         assert!(matches!(collide_err, CoreError::InvalidWorkflow(_)));
@@ -1120,13 +1162,13 @@ mod tests {
                     job_id: "j-idle-never".into(),
                     task_id: "t-excl-idle".into(),
                     output_path: blocked_idle_out.clone(),
-                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                    kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
                 },
                 ExportJob {
                     job_id: "j-run-blocked".into(),
                     task_id: "t-excl-run".into(),
                     output_path: tmp.path().join("blocked_run.srt"),
-                    kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+                    kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: SubtitleStyleTemplate::builtin_templates()[0].clone() },
                 },
             ])
             .unwrap_err();

@@ -30,7 +30,12 @@ impl AppState {
         let cache = Arc::new(TaskCacheStore::new(cache_root.clone()));
         let secrets: Arc<dyn SecretStore> =
             Arc::new(FileSecretStore::new(app_data_dir.join("secrets.json")));
-        let settings = db.load_settings()?;
+        let mut settings = db.load_settings()?;
+        // Self-heal whisper-cli / model paths from the managed assets dir and `PATH`
+        // so a fresh install is usable without manually re-importing the same files.
+        if crate::commands::assets::heal_local_asr(&mut settings, &assets_dir) {
+            db.save_settings(&settings)?;
+        }
         let scheduler = JobScheduler::from_deps(
             Arc::clone(&db),
             Arc::clone(&cache),

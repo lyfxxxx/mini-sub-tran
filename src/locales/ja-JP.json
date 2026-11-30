@@ -102,6 +102,7 @@
       "soft_sub_mp4": "ソフト字幕 MP4 (mov_text)",
       "hard_sub_mp4": "ハード字幕焼付 MP4"
     },
+    "styleIgnoredHint": "この形式はスタイルを持ちません。SRT とソフトサブ MP4 はプレーヤーの既定フォントで表示されます。スタイルを反映するには ASS・ソフトサブ MKV・焼き込み動画を選んでください。",
     "exportQueued": "{count} 件のエクスポートをキューに追加しました",
     "submitExport": "バックグラウンド出力に追加",
     "openTask": "詳細を見る",
@@ -272,7 +273,8 @@
     "cacheSavings": "節約 {amount}",
     "stepBreakdown": "ステップ別内訳",
     "estimatedTokensLabel": "推定トークン",
-    "noData": "コスト推定はまだありません"
+    "noData": "コスト推定はまだありません",
+    "unconfiguredHint": "単価が未設定のステップがあります。「モデルとエンジン」でモデルを選択するか、Provider をグローバル既定に設定してください（有効な Provider が 1 つだけの場合は自動で既定になります）。"
   },
   "presets": {
     "title": "ワークフローテンプレート",
@@ -390,6 +392,15 @@
     "ffmpegStatus": "FFmpeg 状態",
     "ffprobeStatus": "FFprobe 状態",
     "whisperStatus": "Whisper CLI 状態",
+    "whisperModelStatus": "Whisper モデル状態",
+    "whisperModelFile": "使用中のモデルファイル",
+    "whisperMissingHint": "利用可能な whisper-cli またはモデルファイルが見つかりません。「ファイルを選択…」で whisper-cli.exe を指定してください（GPU 版推奨、CPU フォールバックは任意）。",
+    "binaryMissingHint": "whisper-cli が見つかりません。左の「ファイルを選択…」で whisper-cli.exe（GPU 版推奨）を指定してください。パスの手入力は不要です。",
+    "modelMissingHint": "Whisper モデルが見つかりません。右の「ファイルを選択…」で ggml-*.bin を指定してください。",
+    "goToEngines": "ダウンロード／インポート",
+    "chooseFile": "ファイルを選択…",
+    "cpuFallback": "CPU フォールバック",
+    "cpuFallbackHint": "任意：GPU 実行が失敗したときに使う CPU 版 whisper-cli",
     "available": "利用可能",
     "missing": "未検出",
     "downloadAsset": "ダウンロード",

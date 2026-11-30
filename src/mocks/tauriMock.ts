@@ -77,6 +77,17 @@ function fileBasename(filePath: string): string {
   return parts.at(-1) || filePath;
 }
 
+/** Mirrors the backend normalization: `ggml-small-q5_1.bin` -> `small`. */
+function normalizeWhisperModelName(fileName: string): string {
+  const key = fileName
+    .replace(/\.bin$/i, '')
+    .trim()
+    .toLowerCase()
+    .replace(/_/g, '-')
+    .replace(/^ggml-/, '');
+  return key.replace(/-q\d+(-\d+)?$/, '');
+}
+
 function defaultBuiltinNodes(): Record<string, PipelineNode> {
   return {
     extract_audio: {
@@ -2152,7 +2163,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         settings.local_asr.cpu_whisper_bin_path = trimmed;
       } else if (normalized.includes('model')) {
         settings.local_asr.model_path = trimmed;
-        settings.local_asr.model_name = fileBasename(trimmed).replace(/\.bin$/i, '');
+        settings.local_asr.model_name = normalizeWhisperModelName(fileBasename(trimmed));
       } else {
         throw invalidWorkflow(`unknown asset_kind: ${assetKind}`);
       }

@@ -89,7 +89,14 @@ impl LocalWhisperEngine {
                 }
                 (Some(single), None) | (None, Some(single)) => {
                     let label = infer_backend_label(&single);
-                    (None, single, Some(label))
+                    if label == "cpu" {
+                        // Explicitly a CPU build: never try it on the accelerated path.
+                        (None, single, Some(label))
+                    } else {
+                        // A GPU-capable build (CUDA / Vulkan / Metal) selects its device at
+                        // runtime, so a single binary must be tried as the accelerated one.
+                        (Some(single.clone()), single, Some(label))
+                    }
                 }
                 (None, None) => {
                     return Err(CoreError::InvalidWorkflow(
@@ -137,9 +144,13 @@ impl LocalWhisperEngine {
                         (doc, gran, lang, label)
                     }
                     Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-                    Err(_vulkan_err) => {
+                    Err(accel_err) => {
                         if cancel.is_cancelled() {
                             return Err(CoreError::Cancelled);
+                        }
+                        // Nothing to fall back to when both slots point at the same binary.
+                        if self.cpu_bin == *accel_bin {
+                            return Err(accel_err);
                         }
                         let (doc, gran, lang) = self
                             .run_single_binary(
@@ -382,12 +393,25 @@ fn maybe_emit_progress(line: &str, last_progress: &mut f32, on_progress: &Progre
 }
 
 fn infer_backend_label(bin_path: &Path) -> String {
-    let name = bin_path
+    // `bin\cuda\whisper-cli.exe` and `bin\cpu\whisper-cli.exe` share a file name,
+    // so inspect the immediate parent directory as well.
+    let mut name = bin_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if name.contains("vulkan") {
+    if let Some(parent) = bin_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        name.push('/');
+        name.push_str(&parent.to_ascii_lowercase());
+    }
+
+    if name.contains("cuda") {
+        "cuda".to_string()
+    } else if name.contains("vulkan") {
         "vulkan".to_string()
     } else if name.contains("metal") {
         "metal".to_string()
@@ -396,7 +420,7 @@ fn infer_backend_label(bin_path: &Path) -> String {
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "metal".to_string()
     } else {
-        "vulkan".to_string()
+        "gpu".to_string()
     }
 }
 
@@ -830,5 +854,54 @@ mod tests {
             Some(PathBuf::from("/bin/whisper-vulkan"))
         );
         assert_eq!(auto_engine.cpu_bin, PathBuf::from("/bin/whisper-cpu"));
+    }
+
+    #[test]
+    fn single_gpu_binary_is_tried_on_the_accelerated_path() {
+        let mut cfg = LocalAsrConfig {
+            whisper_bin_path: Some("/opt/whisper/bin/cuda/whisper-cli.exe".into()),
+            cpu_whisper_bin_path: None,
+            model_path: Some("/models/ggml-large-v3.bin".into()),
+            model_name: "large-v3".into(),
+            backend: LocalAsrBackend::Auto,
+            threads: 4,
+        };
+
+        let engine = LocalWhisperEngine::from_config(&cfg).unwrap();
+        assert_eq!(
+            engine.vulkan_bin,
+            Some(PathBuf::from("/opt/whisper/bin/cuda/whisper-cli.exe"))
+        );
+        assert_eq!(engine.cpu_bin, PathBuf::from("/opt/whisper/bin/cuda/whisper-cli.exe"));
+        assert_eq!(engine.backend_label.as_deref(), Some("cuda"));
+
+        // A binary that lives under a `cpu` directory must not be treated as accelerated.
+        cfg.whisper_bin_path = Some("/opt/whisper/bin/cpu/whisper-cli.exe".into());
+        let cpu_engine = LocalWhisperEngine::from_config(&cfg).unwrap();
+        assert_eq!(cpu_engine.vulkan_bin, None);
+        assert_eq!(cpu_engine.backend_label.as_deref(), Some("cpu"));
+    }
+
+    #[test]
+    fn infer_backend_label_reads_file_name_and_parent_directory() {
+        assert_eq!(
+            infer_backend_label(Path::new("/w/bin/cuda/whisper-cli.exe")),
+            "cuda"
+        );
+        assert_eq!(
+            infer_backend_label(Path::new("/w/bin/cpu/whisper-cli.exe")),
+            "cpu"
+        );
+        assert_eq!(
+            infer_backend_label(Path::new("/w/bin/whisper-cli-vulkan")),
+            "vulkan"
+        );
+        assert_eq!(infer_backend_label(Path::new("/w/bin/whisper-cli")), {
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                "metal".to_string()
+            } else {
+                "gpu".to_string()
+            }
+        });
     }
 }

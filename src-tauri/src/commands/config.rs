@@ -374,6 +374,9 @@ pub async fn save_settings(
     mut settings: AppSettings,
 ) -> Result<(), CoreErrorPayload> {
     settings.cloud_concurrency = settings.cloud_concurrency.max(1);
+    // Reconcile the selected Whisper model name with the models actually on disk so
+    // switching the dropdown immediately points `model_path` at a real file.
+    super::assets::heal_local_asr(&mut settings, &state.assets_dir);
     state.db.save_settings(&settings).map_err(to_payload)
 }
 

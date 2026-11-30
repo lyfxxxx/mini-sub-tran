@@ -482,8 +482,28 @@ const WHISPER_MODEL_FILES: Record<string, string> = {
   base: 'ggml-base-q5_1.bin',
   small: 'ggml-small-q5_1.bin',
   medium: 'ggml-medium-q5_0.bin',
+  'large-v3': 'ggml-large-v3-q5_0.bin',
   'large-v3-turbo': 'ggml-large-v3-turbo-q8_0.bin',
 };
+
+const WHISPER_MODEL_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'tiny', label: 'tiny (q5_1)' },
+  { value: 'base', label: 'base (q5_1)' },
+  { value: 'small', label: 'small (q5_1)' },
+  { value: 'medium', label: 'medium (q5_0)' },
+  { value: 'large-v3', label: 'large-v3 (q5_0)' },
+  { value: 'large-v3-turbo', label: 'large-v3-turbo (q8_0)' },
+];
+
+// Keep an imported/custom model name selectable instead of rendering an empty dropdown.
+const localModelOptions = computed(() => {
+  const options = [...WHISPER_MODEL_OPTIONS];
+  const current = localModelName.value;
+  if (current && !options.some((o) => o.value === current)) {
+    options.push({ value: current, label: current });
+  }
+  return options;
+});
 
 function whisperModelFileName(modelName: string): string {
   return WHISPER_MODEL_FILES[modelName] ?? `ggml-${modelName}.bin`;
@@ -527,6 +547,58 @@ async function saveLocalWhisperConfig(): Promise<void> {
         threads: Math.max(1, localThreads.value || 1),
       },
     });
+    // The backend reconciles the chosen model name with files already on disk,
+    // so reload settings + status to show the resolved binary/model paths.
+    await Promise.all([configStore.loadSettings(), configStore.refreshEngineStatus()]);
+    localSavedNotice.value = t('models.localWhisperSaved');
+  } catch (err) {
+    appStore.setError(err);
+  }
+}
+
+const whisperBinaryAvailable = computed(() => {
+  const status = configStore.engineStatus;
+  return Boolean(status && (status.whisper_bin_available || status.cpu_whisper_bin_available));
+});
+
+const whisperBinaryPath = computed(() => {
+  const status = configStore.engineStatus;
+  return status?.whisper_bin_path ?? status?.cpu_whisper_bin_path ?? null;
+});
+
+const whisperModelAvailable = computed(() =>
+  Boolean(configStore.engineStatus?.whisper_model_available),
+);
+
+const whisperModelPath = computed(() => configStore.engineStatus?.whisper_model_path ?? null);
+
+// Only complain about what is actually missing — the model is often already configured.
+const localWhisperMissingHint = computed(() => {
+  if (whisperBinaryAvailable.value && !whisperModelAvailable.value) {
+    return t('models.modelMissingHint');
+  }
+  if (!whisperBinaryAvailable.value && whisperModelAvailable.value) {
+    return t('models.binaryMissingHint');
+  }
+  return t('models.whisperMissingHint');
+});
+
+/** Registers a local whisper-cli binary or `ggml-*.bin` model from the file picker. */
+async function pickLocalAsrAsset(
+  kind: 'whisper_cli' | 'whisper_cpu_cli' | 'whisper_model',
+): Promise<void> {
+  if (isMockRuntime()) {
+    return;
+  }
+  localSavedNotice.value = null;
+  appStore.clearError();
+  try {
+    const picked = await openFileDialog({ multiple: false });
+    if (typeof picked !== 'string' || !picked) {
+      return;
+    }
+    await apiClient.importLocalAsset(kind, picked);
+    await Promise.all([configStore.loadSettings(), configStore.refreshEngineStatus()]);
     localSavedNotice.value = t('models.localWhisperSaved');
   } catch (err) {
     appStore.setError(err);
@@ -1158,11 +1230,9 @@ async function importManualAsset(): Promise<void> {
             data-testid="local-whisper-model-select"
             class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm text-ink"
           >
-            <option value="tiny">tiny (q5_1)</option>
-            <option value="base">base (q5_1)</option>
-            <option value="small">small (q5_1)</option>
-            <option value="medium">medium (q5_0)</option>
-            <option value="large-v3-turbo">large-v3-turbo (q8_0)</option>
+            <option v-for="opt in localModelOptions" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
           </select>
         </label>
 
@@ -1187,6 +1257,94 @@ async function importManualAsset(): Promise<void> {
             class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm tabular-nums text-ink"
           />
         </label>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <div class="p-3 rounded-[10px] bg-surface-muted/60 border border-hairline space-y-1">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-ink">{{ t('models.whisperStatus') }}</span>
+            <span
+              data-testid="local-whisper-binary-badge"
+              class="px-2 py-0.5 rounded-full font-medium"
+              :class="
+                whisperBinaryAvailable
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              "
+            >
+              {{ whisperBinaryAvailable ? t('models.available') : t('models.missing') }}
+            </span>
+          </div>
+          <div class="text-ink-muted truncate" :title="whisperBinaryPath ?? ''">
+            {{ whisperBinaryPath || '—' }}
+          </div>
+          <div v-if="!isMockRuntime()" class="flex flex-wrap gap-1.5 pt-0.5">
+            <button
+              type="button"
+              data-testid="local-whisper-binary-pick"
+              class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline bg-surface text-[11px] font-medium text-ink hover:border-hairline-strong"
+              @click="pickLocalAsrAsset('whisper_cli')"
+            >
+              <FolderOpen class="w-3 h-3" />
+              <span>{{ t('models.chooseFile') }}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="local-whisper-cpu-binary-pick"
+              class="px-2 py-1 rounded-[8px] border border-hairline text-[11px] text-ink-secondary hover:bg-surface"
+              :title="t('models.cpuFallbackHint')"
+              @click="pickLocalAsrAsset('whisper_cpu_cli')"
+            >
+              {{ t('models.cpuFallback') }}
+            </button>
+          </div>
+        </div>
+
+        <div class="p-3 rounded-[10px] bg-surface-muted/60 border border-hairline space-y-1">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-ink">{{ t('models.whisperModelStatus') }}</span>
+            <span
+              data-testid="local-whisper-model-badge"
+              class="px-2 py-0.5 rounded-full font-medium"
+              :class="
+                whisperModelAvailable
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              "
+            >
+              {{ whisperModelAvailable ? t('models.available') : t('models.missing') }}
+            </span>
+          </div>
+          <div class="text-ink-muted truncate" :title="whisperModelPath ?? ''">
+            {{ whisperModelPath || '—' }}
+          </div>
+          <div v-if="!isMockRuntime()" class="pt-0.5">
+            <button
+              type="button"
+              data-testid="local-whisper-model-pick"
+              class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline bg-surface text-[11px] font-medium text-ink hover:border-hairline-strong"
+              @click="pickLocalAsrAsset('whisper_model')"
+            >
+              <FolderOpen class="w-3 h-3" />
+              <span>{{ t('models.chooseFile') }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-if="!whisperBinaryAvailable || !whisperModelAvailable"
+        data-testid="local-whisper-missing-hint"
+        class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-[10px] bg-amber-500/15 text-xs text-amber-800 dark:text-amber-200"
+      >
+        <span>{{ localWhisperMissingHint }}</span>
+        <button
+          type="button"
+          class="px-2.5 py-1.5 rounded-[8px] border border-amber-500/40 font-medium hover:bg-amber-500/10"
+          @click="activeTab = 'engines'"
+        >
+          {{ t('models.goToEngines') }}
+        </button>
       </div>
 
       <div
@@ -1227,7 +1385,10 @@ async function importManualAsset(): Promise<void> {
           </button>
         </div>
 
-        <div v-if="configStore.engineStatus" class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+        <div
+          v-if="configStore.engineStatus"
+          class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs"
+        >
           <div class="p-3 rounded-[10px] bg-surface-muted/60 border border-hairline space-y-1">
             <div class="flex items-center justify-between">
               <span class="font-medium text-ink">{{ t('models.ffmpegStatus') }}</span>
@@ -1280,20 +1441,35 @@ async function importManualAsset(): Promise<void> {
               <span
                 class="px-2 py-0.5 rounded-full font-medium"
                 :class="
-                  configStore.engineStatus.whisper_bin_available
+                  whisperBinaryAvailable
                     ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                     : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                 "
               >
-                {{
-                  configStore.engineStatus.whisper_bin_available
-                    ? t('models.available')
-                    : t('models.missing')
-                }}
+                {{ whisperBinaryAvailable ? t('models.available') : t('models.missing') }}
               </span>
             </div>
-            <div class="text-ink-muted truncate">
-              {{ configStore.engineStatus.whisper_bin_path || '—' }}
+            <div class="text-ink-muted truncate" :title="whisperBinaryPath ?? ''">
+              {{ whisperBinaryPath || '—' }}
+            </div>
+          </div>
+
+          <div class="p-3 rounded-[10px] bg-surface-muted/60 border border-hairline space-y-1">
+            <div class="flex items-center justify-between">
+              <span class="font-medium text-ink">{{ t('models.whisperModelStatus') }}</span>
+              <span
+                class="px-2 py-0.5 rounded-full font-medium"
+                :class="
+                  whisperModelAvailable
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                "
+              >
+                {{ whisperModelAvailable ? t('models.available') : t('models.missing') }}
+              </span>
+            </div>
+            <div class="text-ink-muted truncate" :title="whisperModelPath ?? ''">
+              {{ whisperModelPath || '—' }}
             </div>
           </div>
         </div>

@@ -1141,6 +1141,10 @@ impl PipelineRunner {
             });
         };
 
+        // Per-batch split decisions live next to the step caches so a cancelled or failed run can
+        // resume without re-billing the batches that already succeeded.
+        let split_cache_dir = self.cache.task_dir(&task.id).join("llm_batches");
+
         let (out_doc, node_status, telemetry_opt, log_summary) = match node.kind {
             NodeKind::SmartSplit => {
                 match run_smart_split(
@@ -1149,6 +1153,7 @@ impl PipelineRunner {
                     &client,
                     task.global_context.as_deref(),
                     &task.target_language,
+                    Some(split_cache_dir.as_path()),
                     cancel.clone(),
                     progress_cb,
                 )

@@ -11,6 +11,16 @@ const PRE_RUN_TOKENS_PER_MIN_MIN: f64 = 180.0;
 const PRE_RUN_TOKENS_PER_MIN_MAX: f64 = 260.0;
 const PRE_RUN_AVG_CUES_PER_MIN: f64 = 12.0;
 const STATIC_SYSTEM_PREFIX_TOKENS: f64 = 350.0;
+/// Smart split sends the word stream as one separator-delimited string, which costs the plain
+/// transcript tokens plus roughly one separator token per word (~1.7x of the text token estimate
+/// for both CJK and space-delimited scripts).
+const SPLIT_STREAM_TOKEN_FACTOR: f64 = 1.7;
+const SPLIT_WORDS_PER_BATCH: f64 = 600.0;
+/// Average content tokens per produced subtitle line, used to size the break-only output.
+const SPLIT_TOKENS_PER_LINE: f64 = 15.0;
+/// `{"counts":[n,n,...]}` costs ~6-8 tokens per line including punctuation and spacing.
+const SPLIT_LINE_JSON_TOKENS: f64 = 8.0;
+const SPLIT_RETRY_FACTOR: f64 = 1.15;
 const REFLECTION_MULTIPLIER: f64 = 2.2;
 const THINKING_OUTPUT_MULTIPLIER: f64 = 1.25;
 const TOKENS_PER_MILLION: f64 = 1_000_000.0;
@@ -149,11 +159,24 @@ impl PricingContext {
         let default_provider = settings
             .default_llm_provider_id
             .as_deref()
-            .and_then(|id| llm_providers.iter().find(|p| p.id == id && p.enabled));
-        let resolved_model_id = settings
-            .default_llm_model_id
-            .clone()
-            .or_else(|| default_provider.and_then(|p| p.default_model_id.clone()));
+            .and_then(|id| llm_providers.iter().find(|p| p.id == id && p.enabled))
+            .or_else(|| {
+                // A single enabled provider is unambiguous: use it instead of making the
+                // user hit "set as default" before estimates show any money.
+                let mut enabled = llm_providers.iter().filter(|p| p.enabled);
+                match (enabled.next(), enabled.next()) {
+                    (Some(only), None) => Some(only),
+                    _ => None,
+                }
+            });
+        let resolved_model_id = settings.default_llm_model_id.clone().or_else(|| {
+            default_provider.and_then(|p| {
+                p.default_model_id.clone().or_else(|| {
+                    // Provider with exactly one model: that model is the obvious default.
+                    (p.models.len() == 1).then(|| p.models[0].id.clone())
+                })
+            })
+        });
 
         if let Some(model_id) = resolved_model_id {
             if let Some(model) = default_provider
@@ -619,6 +642,11 @@ fn estimate_llm_pre_run_step(
     let minutes = duration_ms as f64 / MS_PER_MINUTE;
     let content_min = minutes * PRE_RUN_TOKENS_PER_MIN_MIN;
     let content_max = minutes * PRE_RUN_TOKENS_PER_MIN_MAX;
+
+    if matches!(node.kind, NodeKind::SmartSplit) {
+        return estimate_smart_split_step(node, cfg, content_min, content_max, pricing_ctx);
+    }
+
     let estimated_cues = (minutes * PRE_RUN_AVG_CUES_PER_MIN).max(1.0);
     let batch_size = cfg.batch_size.max(1) as f64;
     let batches = (estimated_cues / batch_size).ceil().max(1.0);
@@ -651,6 +679,11 @@ fn estimate_llm_post_asr_step(
     let base_tokens = estimate_document_content_tokens(doc, cfg.io_mode) as f64;
     let content_min = base_tokens * 0.9;
     let content_max = (base_tokens * 1.15).max(content_min);
+
+    if matches!(node.kind, NodeKind::SmartSplit) {
+        return estimate_smart_split_step(node, cfg, content_min, content_max, pricing_ctx);
+    }
+
     let batches = doc.cues.len().div_ceil(cfg.batch_size.max(1) as usize) as f64;
 
     estimate_llm_step_from_tokens(
@@ -664,6 +697,40 @@ fn estimate_llm_post_asr_step(
     )
 }
 
+/// Estimates a smart split step: prompt carries the whole word stream plus one system prefix per
+/// batch, while the completion only carries per-line break counts instead of the transcript text.
+fn estimate_smart_split_step(
+    node: &PipelineNode,
+    cfg: &LlmNodeConfig,
+    content_min: f64,
+    content_max: f64,
+    pricing_ctx: &PricingContext,
+) -> StepCostSummary {
+    let batches_min = (content_min / SPLIT_WORDS_PER_BATCH).ceil().max(1.0);
+    let batches_max = (content_max / SPLIT_WORDS_PER_BATCH).ceil().max(1.0);
+    let lines_min = (content_min / SPLIT_TOKENS_PER_LINE).ceil().max(1.0);
+    let lines_max = (content_max / SPLIT_TOKENS_PER_LINE).ceil().max(1.0);
+
+    let prompt_min = (content_min * SPLIT_STREAM_TOKEN_FACTOR
+        + batches_min * STATIC_SYSTEM_PREFIX_TOKENS)
+        * SPLIT_RETRY_FACTOR;
+    let prompt_max = (content_max * SPLIT_STREAM_TOKEN_FACTOR
+        + batches_max * STATIC_SYSTEM_PREFIX_TOKENS)
+        * SPLIT_RETRY_FACTOR;
+    let completion_min = lines_min * SPLIT_LINE_JSON_TOKENS;
+    let completion_max = lines_max * SPLIT_LINE_JSON_TOKENS * SPLIT_RETRY_FACTOR;
+
+    estimate_llm_step_from_volumes(
+        node,
+        cfg,
+        prompt_min,
+        prompt_max.max(prompt_min),
+        completion_min,
+        completion_max.max(completion_min),
+        pricing_ctx,
+    )
+}
+
 fn estimate_llm_step_from_tokens(
     node: &PipelineNode,
     cfg: &LlmNodeConfig,
@@ -673,8 +740,6 @@ fn estimate_llm_step_from_tokens(
     io_input_factor: f64,
     pricing_ctx: &PricingContext,
 ) -> StepCostSummary {
-    let (pricing, is_local_free) =
-        pricing_ctx.resolve_llm_pricing(cfg.model_override_id.as_deref());
     let reflection_factor = match cfg.strategy {
         ExecutionStrategy::SinglePass => 1.0,
         ExecutionStrategy::TwoPassReflection => REFLECTION_MULTIPLIER,
@@ -690,6 +755,29 @@ fn estimate_llm_step_from_tokens(
     let prompt_max = (content_tokens_max * io_input_factor + prefix_tokens) * reflection_factor;
     let completion_min = content_tokens_min * thinking_factor * reflection_factor;
     let completion_max = content_tokens_max * thinking_factor * reflection_factor;
+
+    estimate_llm_step_from_volumes(
+        node,
+        cfg,
+        prompt_min,
+        prompt_max,
+        completion_min,
+        completion_max,
+        pricing_ctx,
+    )
+}
+
+fn estimate_llm_step_from_volumes(
+    node: &PipelineNode,
+    cfg: &LlmNodeConfig,
+    prompt_min: f64,
+    prompt_max: f64,
+    completion_min: f64,
+    completion_max: f64,
+    pricing_ctx: &PricingContext,
+) -> StepCostSummary {
+    let (pricing, is_local_free) =
+        pricing_ctx.resolve_llm_pricing(cfg.model_override_id.as_deref());
 
     let est_tokens_min = (prompt_min + completion_min).round() as u64;
     let est_tokens_max = ((prompt_max + completion_max).round() as u64).max(est_tokens_min);
@@ -908,7 +996,7 @@ impl CurrencyAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::LlmModelConfig;
+    use crate::models::{LlmModelConfig, SubtitleCue};
 
     fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
@@ -1258,6 +1346,90 @@ mod tests {
     }
 
     #[test]
+    fn single_enabled_provider_becomes_default_without_explicit_selection() {
+        let settings = AppSettings::default();
+        assert!(settings.default_llm_provider_id.is_none());
+        assert!(settings.default_llm_model_id.is_none());
+
+        let provider = LlmProviderConfig {
+            id: "llm-1".to_string(),
+            name: "DeepSeek".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key_secret_ref: "llm_llm-1".to_string(),
+            default_model_id: Some("deepseek-flash".to_string()),
+            enabled: true,
+            models: vec![LlmModelConfig {
+                id: "deepseek-flash".to_string(),
+                display_name: "deepseek-flash".to_string(),
+                supports_thinking: false,
+                pricing: Some(ModelPricing {
+                    input_per_million: 1.0,
+                    cached_input_per_million: Some(0.02),
+                    output_per_million: 4.0,
+                    currency: Currency::Cny,
+                }),
+                is_local_free: false,
+            }],
+        };
+
+        let ctx = PricingContext::from_settings_and_providers(
+            &settings,
+            std::slice::from_ref(&provider),
+            &[],
+        );
+        assert_eq!(ctx.default_model_id.as_deref(), Some("deepseek-flash"));
+        assert!(ctx.default_pricing.is_some());
+
+        let wf = WorkflowSnapshot::with_nodes(vec![
+            PipelineNode::asr_default(),
+            PipelineNode::default_translate(),
+        ]);
+        let est = estimate_pre_run(10 * 60_000, &wf, &ctx);
+        assert!(!est.has_unconfigured_pricing);
+        assert_eq!(est.totals_by_currency.len(), 1);
+        assert_eq!(est.totals_by_currency[0].currency, Currency::Cny);
+        assert!(est.totals_by_currency[0].estimated_min > 0.0);
+    }
+
+    #[test]
+    fn multiple_enabled_providers_without_default_stay_unconfigured() {
+        let settings = AppSettings::default();
+        let provider = |id: &str, model: &str| LlmProviderConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            api_key_secret_ref: String::new(),
+            default_model_id: Some(model.to_string()),
+            enabled: true,
+            models: vec![LlmModelConfig {
+                id: model.to_string(),
+                display_name: model.to_string(),
+                supports_thinking: false,
+                pricing: Some(ModelPricing {
+                    input_per_million: 1.0,
+                    cached_input_per_million: None,
+                    output_per_million: 2.0,
+                    currency: Currency::Usd,
+                }),
+                is_local_free: false,
+            }],
+        };
+
+        let ctx = PricingContext::from_settings_and_providers(
+            &settings,
+            &[provider("a", "m-a"), provider("b", "m-b")],
+            &[],
+        );
+        assert!(ctx.default_model_id.is_none());
+        assert!(ctx.default_pricing.is_none());
+
+        let wf = WorkflowSnapshot::with_nodes(vec![PipelineNode::default_translate()]);
+        let est = estimate_pre_run(10 * 60_000, &wf, &ctx);
+        assert!(est.has_unconfigured_pricing);
+        assert!(est.totals_by_currency.is_empty());
+    }
+
+    #[test]
     fn pricing_context_resolves_overrides_from_providers_and_marks_unknown_unconfigured() {
         let settings = AppSettings {
             active_asr_mode: AsrMode::Cloud,
@@ -1346,5 +1518,98 @@ mod tests {
         assert_eq!(est.steps[1].price_state, PriceState::LocalFree);
         assert_eq!(est.steps[2].price_state, PriceState::Unconfigured);
         assert!(est.steps[2].estimated_tokens_min.unwrap() > 0);
+    }
+
+    fn cjk_doc(cues: usize, chars_per_cue: usize) -> SubtitleDocument {
+        SubtitleDocument {
+            language: Some("zh".to_string()),
+            has_word_timestamps: true,
+            cues: (1..=cues as u32)
+                .map(|id| SubtitleCue {
+                    id,
+                    start_ms: (id as u64 - 1) * 3000,
+                    end_ms: id as u64 * 3000,
+                    source_text: "字".repeat(chars_per_cue),
+                    target_text: None,
+                    words: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn smart_split_estimate_models_stream_input_and_break_only_output() {
+        let pricing = ModelPricing {
+            input_per_million: 1.0,
+            cached_input_per_million: Some(0.02),
+            output_per_million: 4.0,
+            currency: Currency::Cny,
+        };
+        let ctx = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
+            Some("deepseek-flash".to_string()),
+            Some(pricing.clone()),
+            false,
+        );
+        let doc = cjk_doc(200, 60);
+        let content = estimate_document_content_tokens(&doc, TransformIoMode::SourceToSource) as f64;
+
+        let split_wf = WorkflowSnapshot::with_nodes(vec![PipelineNode::smart_split_default()]);
+        let split_est = refine_post_asr(&doc, &split_wf, &[], &ctx);
+        let split_cost = match split_est.steps[0].price_state {
+            PriceState::EstimatedRange { min, .. } => min,
+            other => panic!("expected EstimatedRange, got {other:?}"),
+        };
+
+        // Pin the shape: stream-sized prompt plus per-line break counts, not a full text echo.
+        let batches = (content * 0.9 / SPLIT_WORDS_PER_BATCH).ceil().max(1.0);
+        let prompt_min = (content * 0.9 * SPLIT_STREAM_TOKEN_FACTOR
+            + batches * STATIC_SYSTEM_PREFIX_TOKENS)
+            * SPLIT_RETRY_FACTOR;
+        let completion_min = (content * 0.9 / SPLIT_TOKENS_PER_LINE).ceil().max(1.0)
+            * SPLIT_LINE_JSON_TOKENS;
+        let expected_min = (prompt_min + completion_min * pricing.output_per_million)
+            / TOKENS_PER_MILLION;
+        assert!(
+            approx_eq(split_cost, expected_min, 1e-9),
+            "split estimate drifted from the break-only model: {split_cost} vs {expected_min}"
+        );
+
+        // Echoing the transcript back (the previous protocol) would cost far more.
+        let legacy_prompt = content * 0.9 * 4.2 + 2450.0;
+        let legacy_cost =
+            (legacy_prompt + completion_min * 10.0 * pricing.output_per_million) / TOKENS_PER_MILLION;
+        assert!(split_cost < legacy_cost * 0.6);
+
+        // And it must no longer be the priciest node next to a translation over the same text.
+        let translate_wf = WorkflowSnapshot::with_nodes(vec![PipelineNode::default_translate()]);
+        let translate_est = refine_post_asr(&doc, &translate_wf, &[], &ctx);
+        let translate_cost = match translate_est.steps[0].price_state {
+            PriceState::EstimatedRange { min, .. } => min,
+            other => panic!("expected EstimatedRange, got {other:?}"),
+        };
+        assert!(
+            split_cost < translate_cost,
+            "smart split ({split_cost}) should be cheaper than translate ({translate_cost})"
+        );
+    }
+
+    #[test]
+    fn smart_split_pre_run_estimate_stays_finite_without_media_probe() {
+        let ctx = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
+            Some("deepseek-flash".to_string()),
+            Some(ModelPricing {
+                input_per_million: 1.0,
+                cached_input_per_million: Some(0.02),
+                output_per_million: 4.0,
+                currency: Currency::Cny,
+            }),
+            false,
+        );
+        let wf = WorkflowSnapshot::with_nodes(vec![PipelineNode::smart_split_default()]);
+        let ten = estimate_pre_run(10 * 60_000, &wf, &ctx);
+        let zero = estimate_pre_run(0, &wf, &ctx);
+        assert!(!ten.has_unconfigured_pricing);
+        assert!(ten.totals_by_currency[0].estimated_min > 0.0);
+        assert_eq!(zero.steps[0].estimated_tokens_min, Some(0));
     }
 }

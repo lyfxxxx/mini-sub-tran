@@ -240,6 +240,7 @@ async fn smart_split_remaps_word_timestamps_and_skips_when_words_missing() {
         &client,
         Some("Rust"),
         "zh-CN",
+        None,
         CancellationToken::new(),
         |_| {},
     )
@@ -293,6 +294,7 @@ async fn smart_split_remaps_word_timestamps_and_skips_when_words_missing() {
         &client,
         None,
         "zh-CN",
+        None,
         CancellationToken::new(),
         |_| {},
     )
@@ -314,6 +316,7 @@ async fn smart_split_remaps_word_timestamps_and_skips_when_words_missing() {
         &client,
         None,
         "zh-CN",
+        None,
         CancellationToken::new(),
         |_| {},
     )
@@ -718,4 +721,242 @@ async fn two_pass_reflection_runs_draft_and_refine_accumulating_usage_and_redact
     )
     .unwrap();
     assert_eq!(parsed.get(&1).map(String::as_str), Some("A"));
+}
+
+fn five_word_doc() -> SubtitleDocument {
+    let words = vec![
+        WordTimestamp {
+            word: "Hello".into(),
+            start_ms: 1000,
+            end_ms: 1400,
+        },
+        WordTimestamp {
+            word: "world,".into(),
+            start_ms: 1450,
+            end_ms: 1900,
+        },
+        WordTimestamp {
+            word: "welcome".into(),
+            start_ms: 1950,
+            end_ms: 2450,
+        },
+        WordTimestamp {
+            word: "to".into(),
+            start_ms: 2500,
+            end_ms: 2700,
+        },
+        WordTimestamp {
+            word: "Rust".into(),
+            start_ms: 2750,
+            end_ms: 3300,
+        },
+    ];
+    SubtitleDocument {
+        language: Some("en".to_string()),
+        has_word_timestamps: true,
+        cues: vec![SubtitleCue {
+            id: 1,
+            start_ms: 1000,
+            end_ms: 3300,
+            source_text: "Hello world, welcome to Rust".to_string(),
+            target_text: None,
+            words: Some(words),
+        }],
+    }
+}
+
+fn counts_response(content: &str) -> MockLlmResponse {
+    MockLlmResponse::JsonContent {
+        content: content.to_string(),
+        usage: Some(MockLlmUsage {
+            prompt_tokens: 120,
+            completion_tokens: 8,
+            ..Default::default()
+        }),
+    }
+}
+
+#[tokio::test]
+async fn smart_split_requests_break_counts_only_and_retries_with_feedback() {
+    let server = MockHttpServer::start().await;
+    server.register_llm_sequence(
+        "/counts/chat/completions",
+        vec![counts_response(r#"{"counts":[1,1]}"#), counts_response(r#"{"counts":[3,2]}"#)],
+    );
+
+    let client = LlmClient::new(
+        server.url("/counts"),
+        "sk-counts".to_string(),
+        "gpt-4o-mini".to_string(),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let doc = five_word_doc();
+    let mut node = PipelineNode::smart_split_default().llm_config.unwrap();
+    node.max_line_chars = Some(30);
+
+    let (out_doc, outcome, telemetry) = run_smart_split(
+        &doc,
+        &node,
+        &client,
+        None,
+        "zh-CN",
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome, SmartSplitOutcome::Applied);
+    assert_eq!(out_doc.cues.len(), 2);
+    assert_eq!(out_doc.cues[0].source_text, "Hello world, welcome");
+    assert_eq!(out_doc.cues[0].start_ms, 1000);
+    assert_eq!(out_doc.cues[0].end_ms, 2450);
+    assert_eq!(out_doc.cues[1].source_text, "to Rust");
+    assert_eq!(out_doc.cues[1].start_ms, 2500);
+    assert_eq!(out_doc.cues[1].end_ms, 3300);
+
+    let telemetry = telemetry.expect("expected split telemetry");
+    assert!(telemetry.retries >= 1, "expected one corrective retry");
+
+    let requests = server.recorded_llm_requests("/counts/chat/completions");
+    assert_eq!(requests.len(), 2);
+
+    let payload = requests[0].body_json["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(payload.contains("\"token_count\":5"));
+    assert!(payload.contains("\"stream\":\"Hello|world,|welcome|to|Rust\""));
+    assert!(!payload.contains("transcript"), "duplicate transcript payload returned");
+    assert!(!payload.contains("\"words\""), "per-word JSON array returned");
+    assert!(!payload.contains("[Retry feedback]"));
+
+    let retry_payload = requests[1].body_json["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(retry_payload.contains("[Retry feedback]"));
+    assert!(retry_payload.contains("summed to 2"));
+
+    // The corrective hint must not touch the static prefix, otherwise prompt caching breaks.
+    assert_eq!(
+        requests[0].body_json["messages"][0]["content"],
+        requests[1].body_json["messages"][0]["content"]
+    );
+}
+
+#[tokio::test]
+async fn smart_split_reuses_batch_cache_and_skips_llm_on_rerun() {
+    let server = MockHttpServer::start().await;
+    server.register_llm("/cache/chat/completions", counts_response(r#"{"counts":[2,3]}"#));
+
+    let client = LlmClient::new(
+        server.url("/cache"),
+        "sk-cache".to_string(),
+        "gpt-4o-mini".to_string(),
+        false,
+        None,
+    )
+    .unwrap();
+    let doc = five_word_doc();
+    let mut node = PipelineNode::smart_split_default().llm_config.unwrap();
+    node.max_line_chars = Some(30);
+    let cache_dir = tempfile::tempdir().unwrap();
+
+    let (first, _, first_tel) = run_smart_split(
+        &doc,
+        &node,
+        &client,
+        None,
+        "zh-CN",
+        Some(cache_dir.path()),
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.cues.len(), 2);
+    assert!(first_tel.unwrap().usage.prompt_tokens > 0);
+    assert_eq!(
+        server.recorded_llm_requests("/cache/chat/completions").len(),
+        1
+    );
+
+    let (second, _, second_tel) = run_smart_split(
+        &doc,
+        &node,
+        &client,
+        None,
+        "zh-CN",
+        Some(cache_dir.path()),
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(first, second);
+    let second_tel = second_tel.expect("cached run still reports telemetry");
+    assert_eq!(second_tel.usage.prompt_tokens, 0);
+    assert_eq!(
+        server.recorded_llm_requests("/cache/chat/completions").len(),
+        1,
+        "cached run must not call the LLM again"
+    );
+}
+
+#[tokio::test]
+async fn deepseek_gateway_downgrades_unsupported_thinking_field_once() {
+    let server = MockHttpServer::start().await;
+    server.register_llm_sequence(
+        "/ds/chat/completions",
+        vec![
+            MockLlmResponse::StatusError {
+                status: StatusCode::BAD_REQUEST,
+                body: r#"{"error":{"message":"Unrecognized request argument supplied: thinking"}}"#
+                    .to_string(),
+                retry_after_secs: None,
+            },
+            MockLlmResponse::JsonContent {
+                content: r#"{"ok":true}"#.to_string(),
+                usage: Some(MockLlmUsage {
+                    prompt_tokens: 30,
+                    completion_tokens: 4,
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+
+    let client = LlmClient::new(
+        server.url("/ds"),
+        "sk-ds".to_string(),
+        "deepseek-flash".to_string(),
+        false,
+        None,
+    )
+    .unwrap();
+    let (content, _usage) = client
+        .chat_json(
+            vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+            }],
+            0.1,
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(content, r#"{"ok":true}"#);
+
+    let requests = server.recorded_llm_requests("/ds/chat/completions");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body_json["thinking"]["type"], "disabled");
+    assert!(
+        requests[1].body_json.get("thinking").is_none(),
+        "rejected thinking field must be dropped on retry"
+    );
 }

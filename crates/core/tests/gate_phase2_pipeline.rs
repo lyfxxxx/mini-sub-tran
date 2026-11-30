@@ -527,18 +527,18 @@ async fn g2_4_full_pipeline_cache_hit_and_cascade_rerun_with_proofread_guard() {
         let user_json: Value =
             serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
 
-        if user_json.get("words").is_some() {
+        if let Some(token_count) = user_json.get("token_count").and_then(Value::as_u64) {
+            let total = token_count as usize;
+            let counts = if total >= 4 {
+                vec![total / 2, total - total / 2]
+            } else {
+                vec![total.max(1)]
+            };
             return MockLlmResponse::JsonContent {
-                content: json!({
-                    "lines": [
-                        "Hello world, welcome to Rust.",
-                        "Let us build fast subtitles."
-                    ]
-                })
-                .to_string(),
+                content: json!({ "counts": counts }).to_string(),
                 usage: Some(MockLlmUsage {
                     prompt_tokens: 120,
-                    completion_tokens: 30,
+                    completion_tokens: 6,
                     openai_cached_tokens: Some(60),
                     ..Default::default()
                 }),
@@ -1279,7 +1279,7 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
         job_id: "exp-srt".to_string(),
         task_id: "sched-t1".to_string(),
         output_path: tmp.path().join("out.srt"),
-        kind: ExportJobKind::SubtitleFile(ExportFormat::Srt),
+        kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: mini_sub_core::SubtitleStyleTemplate::builtin_templates()[0].clone() },
     };
     let srt_handles = scheduler.submit_export_jobs(vec![srt_job.clone()]).unwrap();
     for h in srt_handles {

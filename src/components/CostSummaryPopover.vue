@@ -190,6 +190,14 @@ function formatStepTokens(step: StepCostSummary): string | null {
         </div>
 
         <p v-else class="text-xs text-ink-muted">{{ t('cost.noData') }}</p>
+
+        <p
+          v-if="summary?.has_unconfigured_pricing"
+          data-testid="cost-unconfigured-hint"
+          class="text-[11px] leading-relaxed text-amber-700 dark:text-amber-300"
+        >
+          {{ t('cost.unconfiguredHint') }}
+        </p>
       </div>
 
       <button

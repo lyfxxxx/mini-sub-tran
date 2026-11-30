@@ -3,20 +3,35 @@ use super::client::{accumulate_usage, LlmClient, NodeExecutionTelemetry};
 use super::prompt::{append_global_context_block, interpolate_prompt_template, ChatMessage};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{LlmNodeConfig, SubtitleCue, SubtitleDocument, TokenUsage, WordTimestamp};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 type SplitExecResult = (Vec<SubtitleCue>, TokenUsage, u32, u32);
 type SplitExecFuture<'a> = Pin<Box<dyn Future<Output = CoreResult<SplitExecResult>> + Send + 'a>>;
 
 const DEFAULT_MAX_LINE_CHARS: u32 = 42;
-const MIN_WORDS_PER_BATCH: usize = 40;
-const MAX_WORDS_PER_BATCH: usize = 240;
-const SINGLE_BATCH_ALIGNMENT_RETRIES: u32 = 2;
+const MIN_WORDS_PER_BATCH: usize = 60;
+const MAX_WORDS_PER_BATCH: usize = 600;
+/// `LlmNodeConfig::batch_size` is expressed in subtitle cues; the split node works on words,
+/// so each configured unit is mapped to this many words before clamping.
+const WORDS_PER_BATCH_UNIT: usize = 20;
+const SPLIT_MAX_ATTEMPTS: u32 = 2;
+const MIN_WORDS_FOR_RECURSIVE_SPLIT: usize = 12;
+/// Multiple of `max_line_chars` above which a *single-line* answer counts as a refusal to segment.
+/// Slightly over-long lines are fine: `split_oversized_cues` enforces the limit locally for free.
+const LINE_LENGTH_REJECTION_FACTOR: usize = 4;
+const TOKEN_STREAM_SEPARATOR: char = '|';
+const TOKEN_STREAM_SAFE_SEPARATOR: char = '¦';
 
 /// Outcome of the built-in semantic re-segmentation (`SmartSplit`) node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,12 +43,19 @@ pub enum SmartSplitOutcome {
 
 /// Re-segments a word-timestamped `SubtitleDocument` into natural subtitle lines
 /// respecting `node.max_line_chars` and remapping exact `[first_word.start_ms, last_word.end_ms]`.
+///
+/// The LLM only reports break positions (`{"counts":[...]}`), never the transcript text, so output
+/// tokens stay proportional to the number of lines instead of the number of words, and the produced
+/// text is byte-identical to the ASR words. `cache_dir` (optional) stores per-batch break decisions
+/// so a cancelled or failed run never re-bills the batches that already succeeded.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_smart_split(
     doc: &SubtitleDocument,
     node: &LlmNodeConfig,
     client: &LlmClient,
     global_context: Option<&str>,
     target_lang: &str,
+    cache_dir: Option<&Path>,
     cancel: CancellationToken,
     on_progress: impl Fn(f32) + Send + Sync,
 ) -> CoreResult<(
@@ -78,40 +100,92 @@ pub async fn run_smart_split(
 
     let system_prompt =
         build_smart_split_system_prompt(node, global_context, target_lang, max_line_chars);
-    let max_batch_words =
-        (node.batch_size.max(1) as usize * 10).clamp(MIN_WORDS_PER_BATCH, MAX_WORDS_PER_BATCH);
+    let max_batch_words = (node.batch_size.max(1) as usize * WORDS_PER_BATCH_UNIT)
+        .clamp(MIN_WORDS_PER_BATCH, MAX_WORDS_PER_BATCH);
     let word_batches = partition_words_at_boundaries(&flat_words, max_batch_words);
     let total_batches = word_batches.len().max(1);
+
+    let cache = SplitBatchCache::new(cache_dir);
+    let semaphore = Arc::new(Semaphore::new(node.concurrency.max(1) as usize));
+    let completed = AtomicUsize::new(0);
+    let mut futures = FuturesUnordered::new();
+    let mut results: Vec<(usize, Vec<SubtitleCue>, TokenUsage, u32, u32)> =
+        Vec::with_capacity(word_batches.len());
+
+    for (idx, words) in word_batches.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let cache_key = cache.key(client.model_id(), &system_prompt, words);
+        if let Some(counts) = cache.load(&cache_key) {
+            if let Ok(cues) = map_counts_to_word_cues(words, &counts, 1, max_line_chars) {
+                results.push((idx, cues, TokenUsage::default(), 0, 0));
+                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                on_progress(((done as f32) / (total_batches as f32)).min(0.99));
+                continue;
+            }
+        }
+
+        let sem = Arc::clone(&semaphore);
+        let cache_for_task = cache.clone();
+        let cache_key_for_task = cache_key;
+        let prompt_ref = &system_prompt;
+        let cancel_ref = &cancel;
+        let progress_ref = &on_progress;
+        let completed_ref = &completed;
+
+        futures.push(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|_| CoreError::Other("smart split semaphore closed".to_string()))?;
+            let res = split_words_recursive(
+                words,
+                1,
+                max_line_chars,
+                prompt_ref,
+                node,
+                client,
+                cancel_ref,
+            )
+            .await;
+            if let Ok((cues, _, _, _)) = &res {
+                let counts: Vec<usize> = cues
+                    .iter()
+                    .map(|c| c.words.as_ref().map(Vec::len).unwrap_or(0))
+                    .collect();
+                cache_for_task.store(&cache_key_for_task, &counts);
+                let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                progress_ref(((done as f32) / (total_batches as f32)).min(0.99));
+            }
+            let (cues, usage, batches, retries) = res?;
+            Ok::<_, CoreError>((idx, cues, usage, batches, retries))
+        });
+    }
+
+    while let Some(item) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+        item = futures.next() => item,
+    } {
+        let (idx, cues, usage, batches, retries) = item?;
+        results.push((idx, cues, usage, batches, retries));
+    }
+
+    results.sort_by_key(|r| r.0);
 
     let mut all_cues: Vec<SubtitleCue> = Vec::new();
     let mut total_usage = TokenUsage::default();
     let mut executed_batches = 0u32;
     let mut total_retries = 0u32;
-
-    for (idx, word_slice) in word_batches.iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
-        let next_id = (all_cues.len() + 1) as u32;
-        let (mut cues, usage, batches, retries) = split_words_recursive(
-            word_slice,
-            next_id,
-            max_line_chars,
-            &system_prompt,
-            node,
-            client,
-            &cancel,
-        )
-        .await?;
+    for (_, mut cues, usage, batches, retries) in results {
         all_cues.append(&mut cues);
         accumulate_usage(&mut total_usage, &usage);
         executed_batches += batches;
         total_retries += retries;
-
-        let ratio = ((idx + 1) as f32) / (total_batches as f32);
-        on_progress(ratio.min(0.99));
     }
 
+    let mut all_cues = split_oversized_cues(all_cues, max_line_chars);
     enforce_strict_monotonic_word_cues(&mut all_cues);
     for (idx, cue) in all_cues.iter_mut().enumerate() {
         cue.id = (idx + 1) as u32;
@@ -141,14 +215,27 @@ fn build_smart_split_system_prompt(
     target_lang: &str,
     max_line_chars: u32,
 ) -> String {
+    // This block is intentionally static per node: identical bytes across every batch keep the
+    // server-side prompt cache warm, and the worked examples double as protocol documentation.
     let mut prompt = format!(
         "You are a subtitle line-segmentation engine.\n\
-         Segment the input word stream into natural, readable subtitle lines along punctuation and semantic boundaries.\n\
+         Input: ONE token stream of a transcript. Tokens keep their original order and are separated by '{sep}'.\n\
+         Task: decide where subtitle line breaks go, following punctuation, clause boundaries and audible pauses.\n\
          Rules:\n\
-         - Target maximum line length: {max_line_chars} characters per line.\n\
-         - Preserve EVERY input word verbatim and in exact original order; never omit, add, translate, or rewrite words.\n\
-         - Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary):\n\
-           {{\"lines\":[\"<subtitle line 1>\",\"<subtitle line 2>\"]}}"
+         - Maximum line length: {max_line_chars} characters per line. Count every character, including CJK characters and spaces.\n\
+         - A line longer than {max_line_chars} characters is INVALID, even if it is one sentence. Split it again at its weakest internal boundary.\n\
+         - Never break in the middle of a phrase, a name, a number, or a fixed collocation.\n\
+         - Prefer breaking after clause-final punctuation and after a clear pause.\n\
+         - Return ONLY valid JSON with the token count of each line, in order (no markdown fences, no commentary):\n\
+           {{\"counts\":[<tokens in line 1>,<tokens in line 2>, ...]}}\n\
+         - Every token belongs to exactly one line; the counts MUST sum to token_count.\n\
+         - Do NOT echo the transcript text. You are only choosing break positions.\n\
+         Worked examples:\n\
+         - token_count=8, target 20 chars -> {{\"counts\":[5,3]}}\n\
+         - token_count=14, target 14 chars -> {{\"counts\":[4,5,5]}}\n\
+         - token_count=6, target 40 chars -> {{\"counts\":[6]}}\n\
+         If the stream is already short enough for one line, return a single count equal to token_count.",
+        sep = TOKEN_STREAM_SEPARATOR
     );
 
     let (interpolated, already_inlined) =
@@ -166,12 +253,10 @@ fn build_smart_split_messages(
     words: &[WordTimestamp],
     max_line_chars: u32,
 ) -> Vec<ChatMessage> {
-    let word_list: Vec<&str> = words.iter().map(|w| w.word.as_str()).collect();
-    let transcript = join_words_for_prompt(&word_list);
     let user_json = json!({
+        "token_count": words.len(),
         "max_line_chars": max_line_chars,
-        "transcript": transcript,
-        "words": word_list,
+        "stream": build_token_stream(words),
     })
     .to_string();
 
@@ -185,6 +270,38 @@ fn build_smart_split_messages(
             content: user_json,
         },
     ]
+}
+
+/// Renders the word stream as a single separator-delimited line, which costs roughly half the
+/// input tokens of a JSON string array while staying easy for the model to count.
+fn build_token_stream(words: &[WordTimestamp]) -> String {
+    let mut out = String::with_capacity(words.len() * 4);
+    for (idx, word) in words.iter().enumerate() {
+        if idx > 0 {
+            out.push(TOKEN_STREAM_SEPARATOR);
+        }
+        if word.word.is_empty() {
+            out.push('-');
+        } else {
+            for ch in word.word.chars() {
+                if ch == TOKEN_STREAM_SEPARATOR {
+                    out.push(TOKEN_STREAM_SAFE_SEPARATOR);
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn append_retry_hint(messages: &mut [ChatMessage], hint: &str) {
+    if let Some(user) = messages.iter_mut().find(|m| m.role == "user") {
+        user.content.push_str("\n\n[Retry feedback] ");
+        user.content.push_str(hint);
+        user.content
+            .push_str(" Recount and return the corrected counts with the exact same token count.");
+    }
 }
 
 fn join_words_for_prompt(words: &[&str]) -> String {
@@ -270,20 +387,18 @@ fn split_words_recursive<'a>(
             return Err(CoreError::Cancelled);
         }
 
-        let messages = build_smart_split_messages(system_prompt, words, max_line_chars);
-        let max_attempts = if words.len() < 12 {
-            1 + SINGLE_BATCH_ALIGNMENT_RETRIES
-        } else {
-            1
-        };
+        let mut messages = build_smart_split_messages(system_prompt, words, max_line_chars);
 
         let mut acc_usage = TokenUsage::default();
         let mut acc_retries = 0u32;
         let mut last_err: Option<CoreError> = None;
 
-        for attempt in 0..max_attempts {
+        for attempt in 0..SPLIT_MAX_ATTEMPTS {
             if attempt > 0 {
                 acc_retries += 1;
+                if let Some(CoreError::LlmAlignmentFailed(hint)) = last_err.as_ref() {
+                    append_retry_hint(&mut messages, hint);
+                }
             }
             let (raw_content, call_usage, http_retries) = client
                 .chat_json_tracked(
@@ -296,8 +411,8 @@ fn split_words_recursive<'a>(
             accumulate_usage(&mut acc_usage, &call_usage);
             acc_retries += http_retries;
 
-            match parse_smart_split_lines(&raw_content)
-                .and_then(|lines| map_lines_to_word_cues(words, &lines, first_cue_id))
+            match parse_smart_split_payload(&raw_content)
+                .and_then(|payload| payload_to_word_cues(words, payload, first_cue_id, max_line_chars))
             {
                 Ok(cues) => return Ok((cues, acc_usage, 1, acc_retries)),
                 Err(err @ CoreError::LlmAlignmentFailed(_)) => {
@@ -307,7 +422,7 @@ fn split_words_recursive<'a>(
             }
         }
 
-        if words.len() >= 12 {
+        if words.len() >= MIN_WORDS_FOR_RECURSIVE_SPLIT {
             acc_retries += 1;
             let mid = find_preferred_word_split(words, words.len() / 3, (words.len() * 2) / 3)
                 .unwrap_or(words.len() / 2);
@@ -351,12 +466,149 @@ fn split_words_recursive<'a>(
     })
 }
 
-pub(crate) fn parse_smart_split_lines(raw_response: &str) -> CoreResult<Vec<String>> {
+/// Parsed smart-split answer. `Counts` is the preferred break-only protocol; `Lines` keeps
+/// compatibility with models that still echo full lines.
+pub(crate) enum SmartSplitPayload {
+    Counts(Vec<usize>),
+    Lines(Vec<String>),
+}
+
+pub(crate) fn parse_smart_split_payload(raw_response: &str) -> CoreResult<SmartSplitPayload> {
     let value = extract_json_value(raw_response).map_err(CoreError::LlmAlignmentFailed)?;
     let obj = value.as_object().ok_or_else(|| {
         CoreError::LlmAlignmentFailed("expected JSON object from smart split".to_string())
     })?;
 
+    if let Some(arr) = obj.get("counts").and_then(Value::as_array) {
+        let counts = arr
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| {
+                v.as_u64()
+                    .filter(|n| *n > 0)
+                    .map(|n| n as usize)
+                    .ok_or_else(|| {
+                        CoreError::LlmAlignmentFailed(format!(
+                            "smart split count at index {idx} is missing or not a positive integer"
+                        ))
+                    })
+            })
+            .collect::<CoreResult<Vec<usize>>>()?;
+        return Ok(SmartSplitPayload::Counts(counts));
+    }
+
+    if let Some(arr) = obj.get("ends").and_then(Value::as_array) {
+        let mut prev = 0usize;
+        let mut counts = Vec::with_capacity(arr.len());
+        for (idx, v) in arr.iter().enumerate() {
+            let end = v
+                .as_u64()
+                .map(|n| n as usize)
+                .ok_or_else(|| {
+                    CoreError::LlmAlignmentFailed(format!(
+                        "smart split end at index {idx} is not an integer"
+                    ))
+                })?;
+            if end <= prev {
+                return Err(CoreError::LlmAlignmentFailed(format!(
+                    "smart split ends must strictly increase, got {end} after {prev}"
+                )));
+            }
+            counts.push(end - prev);
+            prev = end;
+        }
+        return Ok(SmartSplitPayload::Counts(counts));
+    }
+
+    parse_smart_split_lines_from_object(obj).map(SmartSplitPayload::Lines)
+}
+
+fn payload_to_word_cues(
+    words: &[WordTimestamp],
+    payload: SmartSplitPayload,
+    first_cue_id: u32,
+    max_line_chars: u32,
+) -> CoreResult<Vec<SubtitleCue>> {
+    match payload {
+        SmartSplitPayload::Counts(counts) => {
+            map_counts_to_word_cues(words, &counts, first_cue_id, max_line_chars)
+        }
+        SmartSplitPayload::Lines(lines) => {
+            map_lines_to_word_cues(words, &lines, first_cue_id)
+        }
+    }
+}
+
+/// Builds cues from per-line token counts. Because the text is taken from the ASR words rather
+/// than from the model, a valid count vector can never corrupt or reorder the transcript.
+pub(crate) fn map_counts_to_word_cues(
+    words: &[WordTimestamp],
+    counts: &[usize],
+    first_cue_id: u32,
+    max_line_chars: u32,
+) -> CoreResult<Vec<SubtitleCue>> {
+    if words.is_empty() || counts.is_empty() || counts.contains(&0) {
+        return Err(CoreError::LlmAlignmentFailed(
+            "smart split returned empty counts or a zero-length line".to_string(),
+        ));
+    }
+
+    let total: usize = counts.iter().sum();
+    if total != words.len() {
+        return Err(CoreError::LlmAlignmentFailed(format!(
+            "smart split counts summed to {total}, expected {}",
+            words.len()
+        )));
+    }
+
+    // Oversized lines are handled locally by `split_oversized_cues`, so the only answer worth
+    // rejecting is a flat refusal to segment at all (one fused line for a long batch), which would
+    // otherwise throw away the model's semantic work for the whole batch.
+    let fused_limit = (max_line_chars as usize).saturating_mul(LINE_LENGTH_REJECTION_FACTOR);
+    if counts.len() == 1
+        && words.len() > 20
+        && cue_text_from_words(words).chars().count() > fused_limit
+    {
+        return Err(CoreError::LlmAlignmentFailed(
+            "smart split returned a single fused line for a long batch".to_string(),
+        ));
+    }
+
+    let mut cues = Vec::with_capacity(counts.len());
+    let mut cursor = 0usize;
+    for (idx, count) in counts.iter().enumerate() {
+        let start = cursor;
+        let end = cursor + count;
+        let slice = &words[start..end];
+        let line_text = cue_text_from_words(slice);
+        let start_ms = slice.first().map(|w| w.start_ms).unwrap_or(0);
+        let end_ms = slice
+            .last()
+            .map(|w| w.end_ms)
+            .unwrap_or(start_ms)
+            .max(start_ms);
+        cues.push(SubtitleCue {
+            id: first_cue_id + idx as u32,
+            start_ms,
+            end_ms,
+            source_text: line_text,
+            target_text: None,
+            words: Some(slice.to_vec()),
+        });
+        cursor = end;
+    }
+
+    Ok(cues)
+}
+
+fn cue_text_from_words(words: &[WordTimestamp]) -> String {
+    let word_refs: Vec<&str> = words.iter().map(|w| w.word.as_str()).collect();
+    join_words_for_prompt(&word_refs).trim().to_string()
+}
+
+fn parse_smart_split_lines_from_object(
+    obj: &serde_json::Map<String, Value>,
+) -> CoreResult<Vec<String>> {
     let lines: Vec<String> = if let Some(arr) = obj.get("lines").and_then(Value::as_array) {
         arr.iter()
             .enumerate()
@@ -391,7 +643,7 @@ pub(crate) fn parse_smart_split_lines(raw_response: &str) -> CoreResult<Vec<Stri
             .collect::<CoreResult<Vec<String>>>()?
     } else {
         return Err(CoreError::LlmAlignmentFailed(
-            "smart split JSON missing \"lines\" array".to_string(),
+            "smart split JSON missing \"counts\" array".to_string(),
         ));
     };
 
@@ -402,6 +654,15 @@ pub(crate) fn parse_smart_split_lines(raw_response: &str) -> CoreResult<Vec<Stri
     }
 
     Ok(lines)
+}
+
+#[allow(dead_code)] // legacy text protocol, kept as a compatibility fallback and for tests
+pub(crate) fn parse_smart_split_lines(raw_response: &str) -> CoreResult<Vec<String>> {
+    let value = extract_json_value(raw_response).map_err(CoreError::LlmAlignmentFailed)?;
+    let obj = value.as_object().ok_or_else(|| {
+        CoreError::LlmAlignmentFailed("expected JSON object from smart split".to_string())
+    })?;
+    parse_smart_split_lines_from_object(obj)
 }
 
 /// Maps ordered segmented lines onto contiguous slices of `words` without dropping words or timestamps.
@@ -535,6 +796,79 @@ fn build_cues_from_spans(
         .collect()
 }
 
+/// Deterministic safety net: models occasionally merge two sentences into one line even when the
+/// target length is stated. Splitting locally keeps `max_line_chars` a hard guarantee without
+/// spending another request, and reuses punctuation/pause preferences before falling back to the
+/// character-limit position.
+fn split_oversized_cues(cues: Vec<SubtitleCue>, max_line_chars: u32) -> Vec<SubtitleCue> {
+    let limit = max_line_chars.max(1) as usize;
+    let mut out = Vec::with_capacity(cues.len());
+    for cue in cues {
+        split_cue_recursive(cue, limit, &mut out);
+    }
+    out
+}
+
+fn split_cue_recursive(cue: SubtitleCue, limit: usize, out: &mut Vec<SubtitleCue>) {
+    let Some(words) = cue.words.clone() else {
+        out.push(cue);
+        return;
+    };
+    if words.len() < 2 || cue.source_text.chars().count() <= limit {
+        out.push(cue);
+        return;
+    }
+
+    // `choose_cut_index` can land on the end when the words alone fit but the joined text (which
+    // adds separators) does not; force a middle cut so recursion always makes progress.
+    let mut cut = choose_cut_index(&words, limit);
+    if cut == 0 {
+        cut = 1;
+    }
+    if cut >= words.len() {
+        cut = (words.len() / 2).max(1);
+    }
+    let (left_words, right_words) = words.split_at(cut);
+    for slice in [left_words, right_words] {
+        if slice.is_empty() {
+            continue;
+        }
+        let start_ms = slice.first().map(|w| w.start_ms).unwrap_or(cue.start_ms);
+        let end_ms = slice
+            .last()
+            .map(|w| w.end_ms)
+            .unwrap_or(start_ms)
+            .max(start_ms);
+        let piece = SubtitleCue {
+            id: cue.id,
+            start_ms,
+            end_ms,
+            source_text: cue_text_from_words(slice),
+            target_text: None,
+            words: Some(slice.to_vec()),
+        };
+        split_cue_recursive(piece, limit, out);
+    }
+}
+
+fn choose_cut_index(words: &[WordTimestamp], limit: usize) -> usize {
+    let mut chars = 0usize;
+    let mut overflow = words.len();
+    for (idx, word) in words.iter().enumerate() {
+        // Count one separator per word boundary, matching `cue_text_from_words`.
+        chars += word.word.chars().count() + usize::from(idx > 0);
+        if chars > limit {
+            overflow = idx.max(1);
+            break;
+        }
+    }
+    let floor = (overflow / 2).max(1);
+    find_preferred_word_split(words, floor, overflow)
+        .filter(|cut| *cut > 0 && *cut < words.len())
+        .unwrap_or(overflow)
+        .max(1)
+}
+
 fn enforce_strict_monotonic_word_cues(cues: &mut [SubtitleCue]) {
     for i in 1..cues.len() {
         let prev_end = cues[i - 1].end_ms;
@@ -558,6 +892,68 @@ fn clamp_cue_words(cue: &mut SubtitleCue) {
         w.start_ms = w.start_ms.clamp(cursor, cue.end_ms);
         w.end_ms = w.end_ms.clamp(w.start_ms, cue.end_ms);
         cursor = w.end_ms;
+    }
+}
+
+/// Best-effort per-batch break cache. Keys hash the model, the static system prompt and the exact
+/// word slice, so editing a prompt or switching models can never reuse a stale decision.
+#[derive(Debug, Clone, Default)]
+struct SplitBatchCache {
+    dir: Option<PathBuf>,
+}
+
+impl SplitBatchCache {
+    fn new(dir: Option<&Path>) -> Self {
+        Self {
+            dir: dir.map(Path::to_path_buf),
+        }
+    }
+
+    fn key(&self, model_id: &str, system_prompt: &str, words: &[WordTimestamp]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(model_id.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(system_prompt.as_bytes());
+        for word in words {
+            hasher.update([0u8]);
+            hasher.update(word.word.as_bytes());
+            hasher.update(word.start_ms.to_le_bytes());
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    fn load(&self, key: &str) -> Option<Vec<usize>> {
+        let path = self.dir.as_ref()?.join(format!("{key}.json"));
+        let raw = std::fs::read_to_string(path).ok()?;
+        let value: Value = serde_json::from_str(&raw).ok()?;
+        let counts: Vec<usize> = value
+            .get("counts")?
+            .as_array()?
+            .iter()
+            .map(|v| v.as_u64().map(|n| n as usize))
+            .collect::<Option<Vec<usize>>>()?;
+        if counts.is_empty() {
+            return None;
+        }
+        Some(counts)
+    }
+
+    fn store(&self, key: &str, counts: &[usize]) {
+        let Some(dir) = self.dir.as_ref() else {
+            return;
+        };
+        if counts.is_empty() {
+            return;
+        }
+        let Ok(()) = std::fs::create_dir_all(dir) else {
+            return;
+        };
+        let path = dir.join(format!("{key}.json"));
+        let tmp = dir.join(format!("{key}.json.tmp"));
+        let body = json!({ "counts": counts }).to_string();
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -595,6 +991,95 @@ fn is_punct_char(ch: char) -> bool {
 mod tests {
     use super::*;
     use crate::models::PipelineNode;
+
+    fn word(text: &str, start_ms: u64, end_ms: u64) -> WordTimestamp {
+        WordTimestamp {
+            word: text.into(),
+            start_ms,
+            end_ms,
+        }
+    }
+
+    #[test]
+    fn counts_map_to_cues_without_rewriting_asr_text() {
+        let words = vec![
+            word("Hello", 100, 300),
+            word("world,", 320, 600),
+            word("welcome", 700, 1100),
+            word("back", 1150, 1400),
+        ];
+        let cues = map_counts_to_word_cues(&words, &[2, 2], 1, 42).unwrap();
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].source_text, "Hello world,");
+        assert_eq!(cues[0].start_ms, 100);
+        assert_eq!(cues[0].end_ms, 600);
+        assert_eq!(cues[1].source_text, "welcome back");
+        assert_eq!(cues[1].start_ms, 700);
+        assert_eq!(cues[1].end_ms, 1400);
+
+        let cjk = vec![word("今", 100, 200), word("天", 200, 300), word("好", 300, 400)];
+        let cjk_cues = map_counts_to_word_cues(&cjk, &[2, 1], 5, 42).unwrap();
+        assert_eq!(cjk_cues[0].source_text, "今天");
+        assert_eq!(cjk_cues[1].source_text, "好");
+        assert_eq!(cjk_cues[1].id, 6);
+    }
+
+    #[test]
+    fn counts_that_do_not_sum_to_word_total_are_rejected() {
+        let words = vec![word("a", 0, 100), word("b", 100, 200), word("c", 200, 300)];
+        assert!(matches!(
+            map_counts_to_word_cues(&words, &[1, 1], 1, 42),
+            Err(CoreError::LlmAlignmentFailed(_))
+        ));
+        assert!(matches!(
+            map_counts_to_word_cues(&words, &[3, 1], 1, 42),
+            Err(CoreError::LlmAlignmentFailed(_))
+        ));
+        assert!(matches!(
+            map_counts_to_word_cues(&words, &[0, 3], 1, 42),
+            Err(CoreError::LlmAlignmentFailed(_))
+        ));
+    }
+
+    #[test]
+    fn fused_blob_line_is_rejected_so_it_can_be_retried() {
+        let words: Vec<WordTimestamp> = (0..40)
+            .map(|i| word("字", i as u64 * 100, i as u64 * 100 + 90))
+            .collect();
+        assert!(matches!(
+            map_counts_to_word_cues(&words, &[40], 1, 5),
+            Err(CoreError::LlmAlignmentFailed(_))
+        ));
+        // Partial under-segmentation is accepted here; the local splitter enforces line length.
+        assert!(map_counts_to_word_cues(&words, &[30, 10], 1, 5).is_ok());
+    }
+
+    #[test]
+    fn parse_accepts_counts_ends_and_legacy_lines() {
+        match parse_smart_split_payload(r#"{"counts":[3,4]}"#).unwrap() {
+            SmartSplitPayload::Counts(c) => assert_eq!(c, vec![3, 4]),
+            _ => panic!("expected counts"),
+        }
+        match parse_smart_split_payload(r#"```json{"ends":[3,7]}```"#).unwrap() {
+            SmartSplitPayload::Counts(c) => assert_eq!(c, vec![3, 4]),
+            _ => panic!("expected counts from ends"),
+        }
+        match parse_smart_split_payload(r#"{"lines":["a b","c"]}"#).unwrap() {
+            SmartSplitPayload::Lines(l) => assert_eq!(l, vec!["a b", "c"]),
+            _ => panic!("expected legacy lines"),
+        }
+        assert!(parse_smart_split_payload(r#"{"counts":[3,3]}"#).is_ok());
+        assert!(parse_smart_split_payload(r#"{"counts":[]}"#).is_ok());
+        assert!(parse_smart_split_payload(r#"{"counts":[1,0]}"#).is_err());
+    }
+
+    #[test]
+    fn token_stream_uses_single_separator_and_keeps_token_count() {
+        let words = vec![word("Hello", 0, 1), word("wor|ld", 1, 2), word("", 2, 3)];
+        let stream = build_token_stream(&words);
+        assert_eq!(stream.split(TOKEN_STREAM_SEPARATOR).count(), 3);
+        assert!(!stream.contains("wor|ld"));
+    }
 
     #[test]
     fn smart_split_word_mapper_handles_spaced_cjk_and_punctuation_tokens() {
@@ -722,6 +1207,7 @@ mod tests {
             &client,
             None,
             "zh-CN",
+            None,
             CancellationToken::new(),
             |_| {},
         )
@@ -741,5 +1227,94 @@ mod tests {
         let fenced_inline = r#"```json{"lines":["Run ```cargo test```","then commit"]}```"#;
         let lines2 = parse_smart_split_lines(fenced_inline).unwrap();
         assert_eq!(lines2, vec!["Run ```cargo test```", "then commit"]);
+    }
+
+    #[test]
+    fn oversized_split_terminates_when_only_separators_exceed_the_limit() {
+        // Word characters fit exactly, but the joined text is longer because of separators.
+        let words = vec![word("aaaa", 0, 100), word("bbbb", 100, 200)];
+        let cue = SubtitleCue {
+            id: 1,
+            start_ms: 0,
+            end_ms: 200,
+            source_text: "aaaa bbbb".to_string(),
+            target_text: None,
+            words: Some(words),
+        };
+        let out = split_oversized_cues(vec![cue], 8);
+        assert!(out.len() >= 2, "must still make progress instead of recursing");
+        assert_eq!(
+            out.iter()
+                .map(|c| c.source_text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "aaaa bbbb"
+        );
+    }
+
+    #[test]
+    fn oversized_lines_are_split_locally_at_punctuation_or_pauses() {
+        let words = vec![
+            word("Hello", 0, 200),
+            word("world,", 200, 400),
+            word("welcome", 400, 700),
+            word("back", 700, 900),
+            word("again", 900, 1100),
+        ];
+        let cue = SubtitleCue {
+            id: 1,
+            start_ms: 0,
+            end_ms: 1100,
+            source_text: "Hello world, welcome back again".to_string(),
+            target_text: None,
+            words: Some(words),
+        };
+        let out = split_oversized_cues(vec![cue], 14);
+        assert!(out.len() >= 2);
+        for c in &out {
+            assert!(
+                c.source_text.chars().count() <= 14,
+                "line still too long: {}",
+                c.source_text
+            );
+            assert!(!c.words.as_ref().unwrap().is_empty());
+        }
+        // Words and timing are preserved in order across the split pieces.
+        let joined: String = out
+            .iter()
+            .map(|c| c.source_text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined, "Hello world, welcome back again");
+        assert_eq!(out.first().unwrap().start_ms, 0);
+        assert_eq!(out.last().unwrap().end_ms, 1100);
+        assert_eq!(out[0].source_text, "Hello world,");
+
+        // Short lines pass through untouched.
+        let short = SubtitleCue {
+            id: 2,
+            start_ms: 0,
+            end_ms: 100,
+            source_text: "ok".to_string(),
+            target_text: None,
+            words: Some(vec![word("ok", 0, 100)]),
+        };
+        let kept = split_oversized_cues(vec![short.clone()], 42);
+        assert_eq!(kept, vec![short]);
+    }
+
+    #[test]
+    fn batch_cache_roundtrips_and_keys_on_words_prompt_and_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = SplitBatchCache::new(Some(tmp.path()));
+        let words = vec![word("a", 0, 10), word("b", 10, 20)];
+        let key = cache.key("model-a", "prompt", &words);
+        assert!(cache.load(&key).is_none());
+        cache.store(&key, &[1, 1]);
+        assert_eq!(cache.load(&key), Some(vec![1, 1]));
+
+        assert_ne!(key, cache.key("model-b", "prompt", &words));
+        assert_ne!(key, cache.key("model-a", "prompt2", &words));
+        assert!(cache.load(&cache.key("model-a", "prompt2", &words)).is_none());
     }
 }

@@ -202,6 +202,13 @@ fn format_ass_dialogue_text(
         .filter(|s| !s.is_empty())
         .map(escape_ass_text);
 
+    // Keep untranslated cues single-line instead of rendering the same sentence twice.
+    let target = if matches!(order, BilingualOrder::TargetTop | BilingualOrder::SourceTop) {
+        target.filter(|t| source.as_deref().is_none_or(|s| !same_cue_text(t, s)))
+    } else {
+        target
+    };
+
     match order {
         BilingualOrder::TargetTop => match (target, source) {
             (Some(t), Some(s)) => Some(("Primary", format!("{t}\\N{{\\rSecondary}}{s}"))),
@@ -218,6 +225,16 @@ fn format_ass_dialogue_text(
         BilingualOrder::TargetOnly => target.map(|t| ("Primary", t)),
         BilingualOrder::SourceOnly => source.map(|s| ("Primary", s)),
     }
+}
+
+fn same_cue_text(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| {
+        raw.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 fn format_ass_timestamp(ms: u64) -> String {

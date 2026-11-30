@@ -102,6 +102,7 @@
       "soft_sub_mp4": "合成軟字幕 MP4 (mov_text)",
       "hard_sub_mp4": "燒錄硬字幕 MP4"
     },
+    "styleIgnoredHint": "此格式不攜帶樣式：SRT 與軟字幕 MP4 由播放器使用預設字型。需要樣式請選擇 ASS、軟字幕 MKV 或燒錄硬字幕。",
     "exportQueued": "已送出 {count} 個背景匯出任務",
     "submitExport": "送出背景匯出佇列",
     "openTask": "查看詳情",
@@ -272,7 +273,8 @@
     "cacheSavings": "節省 {amount}",
     "stepBreakdown": "分步驟明細",
     "estimatedTokensLabel": "預估 Token",
-    "noData": "暫無費用預估"
+    "noData": "暫無費用預估",
+    "unconfiguredHint": "有步驟沒有對應單價：請在「模型與引擎」為該步驟選擇模型，或把某個 Provider 設為全域預設（只有一個已啟用 Provider 時會自動作為預設）。"
   },
   "presets": {
     "title": "工作流範本",
@@ -390,6 +392,15 @@
     "ffmpegStatus": "FFmpeg 狀態",
     "ffprobeStatus": "FFprobe 狀態",
     "whisperStatus": "Whisper CLI 狀態",
+    "whisperModelStatus": "Whisper 模型狀態",
+    "whisperModelFile": "目前模型檔案",
+    "whisperMissingHint": "找不到可用的 whisper-cli 或模型檔案：點「選擇檔案…」選取 whisper-cli.exe（GPU 版優先，CPU 備援可選），應用程式會自動辨識。",
+    "binaryMissingHint": "未偵測到 whisper-cli：點左側「選擇檔案…」選取 whisper-cli.exe（GPU 版優先），無需手動填路徑。",
+    "modelMissingHint": "未偵測到 Whisper 模型：點右側「選擇檔案…」選取 ggml-*.bin 模型檔案。",
+    "goToEngines": "前往下載／匯入",
+    "chooseFile": "選擇檔案…",
+    "cpuFallback": "CPU 備援",
+    "cpuFallbackHint": "選填：GPU 執行失敗時改用的 CPU 版 whisper-cli",
     "available": "可用",
     "missing": "未偵測到",
     "downloadAsset": "按需下載",

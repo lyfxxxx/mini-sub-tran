@@ -186,11 +186,23 @@ fn build_static_system_prefix(
         }
     };
 
+    // A source-to-source node must never be told a target language: doing so nudges the model to
+    // translate, which silently replaces the transcript (observed as English source turning into
+    // Chinese before the translate node ever ran).
+    let language_line = match node.io_mode {
+        TransformIoMode::SourceToSource => "Output language: the SAME language as each source cue. \n\
+             Translating, romanizing, or switching languages is a hard failure."
+            .to_string(),
+        TransformIoMode::SourceToTarget | TransformIoMode::BilingualToTarget => {
+            format!("Target language: {clean_lang}")
+        }
+    };
+
     let mut prefix = match phase {
         PromptPhase::Primary => format!(
             "You are a professional subtitle processing engine.\n\
              {mode_desc}\n\
-             Target language: {clean_lang}\n\
+             {language_line}\n\
              Locked Output Protocol:\n\
              - Return ONLY a single valid JSON object matching this exact schema:\n\
                {{\"items\":[{{\"id\":<integer>,\"text\":\"<string>\"}}]}}\n\
@@ -202,7 +214,7 @@ fn build_static_system_prefix(
         PromptPhase::ReflectionCritique => format!(
             "You are a strict subtitle quality reviewer (Pass 2 Critique).\n\
              {mode_desc}\n\
-             Target language: {clean_lang}\n\
+             {language_line}\n\
              Locked Output Protocol:\n\
              - Return ONLY a single valid JSON object matching this exact schema:\n\
                {{\"critique\":\"<overall review>\",\"issues\":[{{\"id\":<integer>,\"note\":\"<specific issue>\"}}]}}\n\
@@ -212,7 +224,7 @@ fn build_static_system_prefix(
         PromptPhase::ReflectionRefine => format!(
             "You are a professional subtitle editor performing Pass 2 Critique & Refine.\n\
              {mode_desc}\n\
-             Target language: {clean_lang}\n\
+             {language_line}\n\
              Review each Pass-1 \"draft_text\" against the source cue and glossary for accuracy, terminology consistency, natural phrasing, and subtitle conciseness, then output the refined final subtitle for every cue.\n\
              Locked Output Protocol:\n\
              - Return ONLY a single valid JSON object matching this exact schema:\n\
@@ -366,6 +378,38 @@ mod tests {
         );
         assert!(m_no_placeholder[0].content.contains("FFmpeg=FFmpeg工具"));
         assert!(!m_no_placeholder[0].content.contains("{{"));
+    }
+
+    #[test]
+    fn source_to_source_prefix_never_advertises_a_target_language() {
+        let node = PipelineNode::default_proofread().llm_config.unwrap();
+        assert_eq!(node.io_mode, TransformIoMode::SourceToSource);
+        let msgs = build_dual_layer_messages(
+            &node,
+            Some("Rust=Rust"),
+            "zh-CN",
+            &[make_cue(1, "Hello world", None)],
+            &[],
+        );
+        let system = &msgs[0].content;
+        assert!(
+            !system.contains("Target language:"),
+            "source_to_source must not name a target language: {system}"
+        );
+        assert!(system.contains("SAME language"));
+        assert!(system.contains("hard failure"));
+        assert!(!system.contains("zh-CN"));
+
+        // Translation nodes still advertise the target language.
+        let translate = PipelineNode::default_translate().llm_config.unwrap();
+        let t = build_dual_layer_messages(
+            &translate,
+            None,
+            "zh-CN",
+            &[make_cue(1, "Hello", None)],
+            &[],
+        );
+        assert!(t[0].content.contains("Target language: zh-CN"));
     }
 
     #[test]

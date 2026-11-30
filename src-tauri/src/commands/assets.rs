@@ -3,8 +3,8 @@ use crate::events::DownloadProgressEvent;
 use crate::state::AppState;
 use mini_sub_core::{
     detect_available_encoders, resolve_asset_url, resolve_ffmpeg_bin, resolve_ffprobe_bin_opt,
-    validate_path_segment, AppDatabase, AppSettings, AssetKind, CoreError, CoreErrorPayload,
-    HardwareEncoder, MirrorConfig, ResumableDownloader, SystemFont,
+    resolve_whisper_assets, validate_path_segment, AppDatabase, AppSettings, AssetKind, CoreError,
+    CoreErrorPayload, HardwareEncoder, MirrorConfig, ResumableDownloader, SystemFont,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -56,7 +56,12 @@ pub struct CacheStatsDto {
 pub async fn get_engine_status(
     state: State<'_, AppState>,
 ) -> Result<EngineStatusDto, CoreErrorPayload> {
-    let settings = state.db.load_settings().map_err(to_payload)?;
+    let mut settings = state.db.load_settings().map_err(to_payload)?;
+    // Keep detection and execution consistent: persist anything auto-discovered so the
+    // pipeline (which reads settings from the DB) sees the same binary paths as the UI.
+    if heal_local_asr(&mut settings, &state.assets_dir) {
+        let _ = state.db.save_settings(&settings);
+    }
     let ffmpeg_path = resolve_ffmpeg_bin(&settings).ok();
     let ffprobe_path = resolve_ffprobe_bin_opt(&settings);
 
@@ -65,12 +70,24 @@ pub async fn get_engine_status(
         None => Vec::new(),
     };
 
-    let whisper_bin =
-        clean_opt_str(settings.local_asr.whisper_bin_path).filter(|p| Path::new(p).is_file());
-    let cpu_whisper_bin =
-        clean_opt_str(settings.local_asr.cpu_whisper_bin_path).filter(|p| Path::new(p).is_file());
-    let whisper_model =
-        clean_opt_str(settings.local_asr.model_path).filter(|p| Path::new(p).is_file());
+    let whisper_assets = resolve_whisper_assets(&settings.local_asr, &state.assets_dir);
+    let whisper_bin = whisper_assets
+        .accel_bin
+        .clone()
+        .map(|p| p.to_string_lossy().into_owned());
+    // A single binary doubles as the CPU fallback internally; surfacing it as both would
+    // make a CUDA build look like a separate CPU binary in the UI.
+    let cpu_whisper_bin = match (&whisper_assets.accel_bin, &whisper_assets.cpu_bin) {
+        (Some(accel), Some(cpu)) if accel == cpu => None,
+        (_, cpu) => cpu.clone(),
+    }
+    .map(|p| p.to_string_lossy().into_owned());
+    let whisper_model = whisper_assets
+        .model_path
+        .map(|p| p.to_string_lossy().into_owned());
+    let whisper_model_name = whisper_assets
+        .model_name
+        .unwrap_or_else(|| settings.local_asr.model_name.clone());
 
     Ok(EngineStatusDto {
         ffmpeg_available: ffmpeg_path.is_some(),
@@ -83,9 +100,83 @@ pub async fn get_engine_status(
         cpu_whisper_bin_path: cpu_whisper_bin,
         whisper_model_available: whisper_model.is_some(),
         whisper_model_path: whisper_model,
-        whisper_model_name: settings.local_asr.model_name,
+        whisper_model_name,
         available_encoders,
     })
+}
+
+/// Backfills `local_asr` paths from `{assets_dir}/whisper` and `{assets_dir}/models`
+/// (and the process `PATH`) so detection, runtime, and UI agree.
+///
+/// Returns `true` when the settings changed and should be persisted.
+pub(crate) fn heal_local_asr(settings: &mut AppSettings, assets_dir: &Path) -> bool {
+    let resolved = resolve_whisper_assets(&settings.local_asr, assets_dir);
+    let mut changed = false;
+
+    let mut assign = |slot: &mut Option<String>, candidate: Option<std::path::PathBuf>| {
+        if let Some(path) = candidate {
+            let value = path.to_string_lossy().into_owned();
+            if slot.as_deref() != Some(value.as_str()) {
+                *slot = Some(value);
+                changed = true;
+            }
+        }
+    };
+
+    let accel = resolved.accel_bin.clone();
+    let cpu = resolved.cpu_bin.clone();
+    // When only one binary exists it serves both roles at runtime; don't mirror it into
+    // the CPU slot, otherwise the UI shows a CUDA build as the CPU fallback.
+    let same_bin = accel.is_some() && accel == cpu;
+    assign(&mut settings.local_asr.whisper_bin_path, accel);
+    if !same_bin {
+        assign(&mut settings.local_asr.cpu_whisper_bin_path, cpu);
+    }
+
+    let configured_model = settings
+        .local_asr
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file());
+
+    match configured_model {
+        Some(current) => {
+            let actual = mini_sub_core::infer_model_name_from_file(&current);
+            let selected = settings.local_asr.model_name.clone();
+            if actual.as_deref() != Some(selected.as_str()) {
+                // The dropdown changed: follow it when that model is already downloaded,
+                // otherwise fall back to the real name of the configured file so the UI
+                // never claims a model that is not the one being executed.
+                if let Some(switched) = mini_sub_core::find_model_by_name(assets_dir, &selected) {
+                    settings.local_asr.model_path =
+                        Some(switched.to_string_lossy().into_owned());
+                    if let Some(name) = mini_sub_core::infer_model_name_from_file(&switched) {
+                        settings.local_asr.model_name = name;
+                    }
+                    changed = true;
+                } else if let Some(actual) = actual {
+                    if settings.local_asr.model_name != actual {
+                        settings.local_asr.model_name = actual;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        None => {
+            assign(&mut settings.local_asr.model_path, resolved.model_path);
+            if let Some(name) = resolved.model_name {
+                if !name.is_empty() && settings.local_asr.model_name != name {
+                    settings.local_asr.model_name = name;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    changed
 }
 
 /// Downloads an asset with mirror/proxy rewriting, HTTP Range resume, SHA-256 verification, and progress events.
@@ -262,10 +353,10 @@ pub(crate) fn import_local_asset_impl(
         }
         "whisper_model" | "whisper-model" | "model" => {
             settings.local_asr.model_path = Some(path_str.clone());
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                if !stem.is_empty() {
-                    settings.local_asr.model_name = stem.to_string();
-                }
+            // Normalize `ggml-small-q5_1.bin` to `small` so the model dropdown in the UI
+            // keeps a matching option instead of going blank.
+            if let Some(name) = mini_sub_core::infer_model_name_from_file(&path) {
+                settings.local_asr.model_name = name;
             }
         }
         unknown => {
@@ -422,6 +513,52 @@ mod tests {
             )
             .unwrap(),
             "ggml-base-q5_0.bin"
+        );
+    }
+
+    #[test]
+    fn heal_local_asr_backfills_binaries_and_keeps_model_name_in_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets = tmp.path().join("assets");
+
+        let whisper_dir = assets.join("whisper");
+        std::fs::create_dir_all(&whisper_dir).unwrap();
+        #[cfg(windows)]
+        let bin = whisper_dir.join("whisper-cli.exe");
+        #[cfg(not(windows))]
+        let bin = whisper_dir.join("whisper-cli");
+        std::fs::write(&bin, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let model_dir = assets.join("models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let model = model_dir.join("ggml-base-q5_1.bin");
+        std::fs::write(&model, b"stub").unwrap();
+
+        let mut settings = AppSettings::default();
+        assert!(heal_local_asr(&mut settings, &assets));
+        assert_eq!(
+            settings.local_asr.whisper_bin_path.as_deref(),
+            Some(bin.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            settings.local_asr.model_path.as_deref(),
+            Some(model.to_string_lossy().as_ref())
+        );
+        assert_eq!(settings.local_asr.model_name, "base");
+        assert!(!heal_local_asr(&mut settings, &assets), "heal must be idempotent");
+
+        // Selecting a model that is not on disk falls back to the executable file's real name.
+        settings.local_asr.model_name = "large-v3-turbo".to_string();
+        assert!(heal_local_asr(&mut settings, &assets));
+        assert_eq!(settings.local_asr.model_name, "base");
+        assert_eq!(
+            settings.local_asr.model_path.as_deref(),
+            Some(model.to_string_lossy().as_ref())
         );
     }
 
