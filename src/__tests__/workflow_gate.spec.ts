@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -252,5 +252,39 @@ describe('G3-WF dev workflow gate (scripts/check-dev-workflow.mjs)', () => {
     });
     expect(res.status, `stderr: ${res.stderr}\nstdout: ${res.stdout}`).toBe(0);
     expect(res.stdout).toContain('WF-Q1');
+  });
+
+  it('detects unstaged first-line git status --porcelain changes ( M src/...) for WF-Q3', async () => {
+    const runDevWorkflowCheck = await loadRunDevWorkflowCheck();
+    const baseDir = createTempDir('wf-gate-porcelain-');
+    const mainRepo = path.join(baseDir, 'repo');
+    const worktreeDir = path.join(baseDir, 'wt-feat');
+
+    fs.mkdirSync(mainRepo, { recursive: true });
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    const git = (cwd: string, args: string[]) =>
+      execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' });
+
+    git(mainRepo, ['init', '-b', 'main']);
+    writeFixtureFile(mainRepo, 'AGENTS.md', COMPLIANT_AGENTS_MD);
+    writeFixtureFile(mainRepo, 'src/App.vue', '<template><div /></template>\n');
+    git(mainRepo, ['add', 'AGENTS.md', 'src/App.vue']);
+    git(mainRepo, ['commit', '-m', 'init']);
+    git(mainRepo, ['worktree', 'add', '-b', 'feat/unstaged-src', worktreeDir]);
+
+    // Unstaged modification on line 1 yields " M src/App.vue" (leading space in column 0)
+    writeFixtureFile(worktreeDir, 'src/App.vue', '<template><main /></template>\n');
+    const statusOut = git(worktreeDir, ['status', '--porcelain']);
+    expect(statusOut.startsWith(' M src/App.vue')).toBe(true);
+
+    const res = runDevWorkflowCheck({ rootDir: worktreeDir, isCi: false });
+    expect(res.ok).toBe(false);
+    expect(res.violations.map((v) => v.rule)).toEqual(['WF-Q3']);
   });
 });

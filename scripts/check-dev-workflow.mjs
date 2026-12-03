@@ -9,13 +9,14 @@ const SOURCE_DIR_PREFIX_RE = /^(?:src|crates|src-tauri|scripts)\//;
 const DATE_DOC_RE = /^\d{4}-\d{2}-\d{2}-.+\.md$/;
 const INLINE_CSS_VAR_DEF_RE = /--[a-z][a-z0-9-]*\s*:/i;
 
-function runGit(cwd, args) {
+function runGit(cwd, args, { trim = true } = {}) {
   try {
-    return execFileSync('git', args, {
+    const out = execFileSync('git', args, {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
+    });
+    return trim ? out.trim() : out;
   } catch {
     return '';
   }
@@ -36,10 +37,10 @@ function normalizeGitPath(rawPath, rootDir) {
 function collectChangedFiles(rootDir) {
   const files = new Set();
 
-  const statusOutput = runGit(rootDir, ['status', '--porcelain']);
+  const statusOutput = runGit(rootDir, ['status', '--porcelain'], { trim: false });
   if (statusOutput) {
     for (const line of statusOutput.split(/\r?\n/)) {
-      if (!line.trim()) continue;
+      if (!line.trim() || line.length < 4) continue;
       const entry = line.slice(3).trim();
       const arrowIdx = entry.indexOf(' -> ');
       const target = arrowIdx >= 0 ? entry.slice(arrowIdx + 4) : entry;
