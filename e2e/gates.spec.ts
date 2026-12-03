@@ -293,4 +293,158 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
 
     expect(pageErrors).toEqual([]);
   });
+
+  test('e2e_ui_standards_quantified_gates', async ({ page }) => {
+    const pageErrors = await gotoBootedApp(page);
+
+    async function assertAccentBudget(viewName: string): Promise<void> {
+      const visibleAccentButtons = page.locator('main .btn-accent:visible');
+      const count = await visibleAccentButtons.count();
+      expect(count, `UI-Q9 accent budget exceeded on ${viewName}`).toBeLessThanOrEqual(1);
+    }
+
+    async function assertNoHorizontalOverflow(
+      viewName: string,
+      viewport: { width: number; height: number },
+    ): Promise<void> {
+      const metrics = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }));
+      expect(
+        metrics.scrollWidth,
+        `UI-Q10 horizontal overflow on ${viewName} at ${viewport.width}x${viewport.height}`,
+      ).toBeLessThanOrEqual(metrics.innerWidth);
+    }
+
+    async function assertReadableFontSizes(contextLabel: string): Promise<void> {
+      const undersized = await page.evaluate(() => {
+        const root = document.querySelector('#app');
+        if (!root) {
+          return [{ tag: '#app', text: 'missing #app root', fontSize: 0 }];
+        }
+        const offenders: Array<{ tag: string; text: string; fontSize: number }> = [];
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        let current = walker.nextNode() as HTMLElement | null;
+
+        while (current) {
+          const tag = current.tagName.toLowerCase();
+          if (
+            tag !== 'script' &&
+            tag !== 'style' &&
+            tag !== 'noscript' &&
+            tag !== 'template' &&
+            tag !== 'option' &&
+            tag !== 'optgroup' &&
+            !current.closest('svg') &&
+            !current.closest('.sr-only')
+          ) {
+            const hasDirectText = Array.from(current.childNodes).some(
+              (node) => node.nodeType === Node.TEXT_NODE && (node.textContent ?? '').trim().length > 0,
+            );
+            if (hasDirectText) {
+              const style = getComputedStyle(current);
+              const rect = current.getBoundingClientRect();
+              const isVisible =
+                style.display !== 'none' &&
+                style.visibility !== 'hidden' &&
+                Number.parseFloat(style.opacity) > 0 &&
+                current.getClientRects().length > 0 &&
+                rect.width > 0 &&
+                rect.height > 0;
+
+              if (isVisible) {
+                const fontSize = Number.parseFloat(style.fontSize);
+                if (Number.isFinite(fontSize) && fontSize < 12) {
+                  offenders.push({
+                    tag,
+                    text: (current.textContent ?? '').trim().slice(0, 60),
+                    fontSize,
+                  });
+                }
+              }
+            }
+          }
+          current = walker.nextNode() as HTMLElement | null;
+        }
+        return offenders;
+      });
+
+      expect(undersized, `UI-Q11 undersized text (< 12px) on ${contextLabel}`).toEqual([]);
+    }
+
+    const coreViews: Array<{ name: string; navigate: () => Promise<void> }> = [
+      {
+        name: 'new-task',
+        navigate: async () => {
+          await page.getByTestId('nav-new-task').click();
+          await expect(page.getByTestId('start-tasks-btn')).toBeVisible();
+        },
+      },
+      {
+        name: 'presets',
+        navigate: async () => {
+          await page.getByTestId('nav-presets').click();
+          await expect(page.getByTestId('create-preset-btn')).toBeVisible();
+        },
+      },
+      {
+        name: 'models',
+        navigate: async () => {
+          await page.getByTestId('nav-models').click();
+          await expect(page.getByTestId('models-tab-llm')).toBeVisible();
+        },
+      },
+      {
+        name: 'settings',
+        navigate: async () => {
+          await page.getByTestId('nav-settings').click();
+          await expect(page.getByTestId('save-settings-btn')).toBeVisible();
+        },
+      },
+      {
+        name: 'task-detail',
+        navigate: async () => {
+          await page.getByTestId('history-task-task-1').click();
+          await expect(page.getByTestId('task-detail-view')).toBeVisible();
+        },
+      },
+    ];
+
+    const viewports = [
+      { width: 1280, height: 800 },
+      { width: 1920, height: 1080 },
+    ];
+
+    for (const viewport of viewports) {
+      await page.setViewportSize(viewport);
+      for (const view of coreViews) {
+        await view.navigate();
+        await assertAccentBudget(view.name);
+        await assertNoHorizontalOverflow(view.name, viewport);
+        if (viewport.width === 1280) {
+          await assertReadableFontSizes(view.name);
+        }
+      }
+    }
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.getByTestId('nav-settings').click();
+    const langSelect = page.getByTestId('settings-ui-language');
+    await expect(langSelect).toBeVisible();
+
+    const localeExpectations: Array<{ option: string; expectedLang: string }> = [
+      { option: 'zh-CN', expectedLang: 'zh-CN' },
+      { option: 'en-US', expectedLang: 'en' },
+      { option: 'ja-JP', expectedLang: 'ja' },
+    ];
+
+    for (const { option, expectedLang } of localeExpectations) {
+      await langSelect.selectOption(option);
+      await expect(page.locator('html')).toHaveAttribute('lang', expectedLang);
+      await assertReadableFontSizes(`settings (${option})`);
+    }
+
+    expect(pageErrors).toEqual([]);
+  });
 });
