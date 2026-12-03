@@ -21,6 +21,8 @@ vi.mock('@tauri-apps/api/webview', () => ({
   }),
 }));
 import SidebarNav from '@/components/SidebarNav.vue';
+import ToastBanner from '@/components/ToastBanner.vue';
+import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import PipelineStepList from '@/components/PipelineStepList.vue';
 import ProofreadTable from '@/components/ProofreadTable.vue';
@@ -1305,5 +1307,90 @@ describe('Phase 3 Task 4 UI component gates', () => {
     } finally {
       delete win.__TAURI_INTERNALS__;
     }
+  });
+});
+
+describe('UI redesign Task 3: shared primitives, sidebar & i18n lang sync', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('SidebarNav uses semantic active tokens without inline var(--accent) or static statusReady pill', async () => {
+    const appStore = useAppStore();
+    await appStore.refreshHistory();
+    appStore.navigateTo('presets');
+
+    const wrapper = mount(SidebarNav);
+    const presetsBtn = wrapper.get('[data-testid="nav-presets"]');
+    expect(presetsBtn.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(presetsBtn.classes()).toContain('bg-active-bg');
+    expect(presetsBtn.classes()).toContain('text-active-fg');
+
+    expect(wrapper.text()).not.toContain(useI18n().t('app.statusReady'));
+
+    const configEl = wrapper.get('[data-testid="nav-config-section"]').element;
+    const historyEl = wrapper.get('[data-testid="nav-history-section"]').element;
+    expect(configEl.compareDocumentPosition(historyEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('ToastBanner auto-emits close after 2500ms and supports manual dismiss', async () => {
+    vi.useFakeTimers();
+    try {
+      const wrapper = mount(ToastBanner, {
+        props: {
+          message: 'Saved',
+        },
+      });
+      expect(wrapper.text()).toContain('Saved');
+
+      vi.advanceTimersByTime(2499);
+      expect(wrapper.emitted('close')).toBeUndefined();
+
+      vi.advanceTimersByTime(1);
+      expect(wrapper.emitted('close')).toHaveLength(1);
+
+      const dismissBtn = wrapper.get('button[aria-label]');
+      await dismissBtn.trigger('click');
+      expect(wrapper.emitted('close')).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('WorkspaceHeader renders title, optional subtitle, meta slot, and actions slot', () => {
+    const wrapper = mount(WorkspaceHeader, {
+      props: {
+        title: 'Models & Engines',
+        subtitle: 'Configure LLM and ASR providers',
+      },
+      slots: {
+        meta: '<span data-testid="header-meta">2 active</span>',
+        actions: '<button data-testid="header-action">Save</button>',
+      },
+    });
+    expect(wrapper.text()).toContain('Models & Engines');
+    expect(wrapper.text()).toContain('Configure LLM and ASR providers');
+    expect(wrapper.find('[data-testid="header-meta"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="header-action"]').exists()).toBe(true);
+  });
+
+  it('useI18n().setUiLanguage syncs document.documentElement.lang accurately', () => {
+    const i18n = useI18n();
+    i18n.setUiLanguage('ja-JP');
+    expect(document.documentElement.lang).toBe('ja');
+
+    i18n.setUiLanguage('en-US');
+    expect(document.documentElement.lang).toBe('en');
+
+    i18n.setUiLanguage('zh-TW');
+    expect(document.documentElement.lang).toBe('zh-TW');
+
+    i18n.setUiLanguage('zh-CN');
+    expect(document.documentElement.lang).toBe('zh-CN');
   });
 });

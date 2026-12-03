@@ -194,7 +194,8 @@
     "endTime": "終了",
     "invalidTimeRange": "タイムスタンプが無効、または開始 >= 終了です",
     "sourcePlaceholder": "原文字幕を入力...",
-    "targetPlaceholder": "訳文を入力..."
+    "targetPlaceholder": "訳文を入力...",
+    "nextToStyle": "次へ：スタイル・出力"
   },
   "styleExport": {
     "title": "字幕スタイルプレビュー・出力",
@@ -288,6 +289,7 @@
     "save": "テンプレートを保存",
     "delete": "削除",
     "cannotDeleteBuiltin": "組み込みテンプレートは削除できません",
+    "builtinReadonlyTitle": "組み込みテンプレート保護",
     "builtinReadonlyHint": "組み込みテンプレートは保護されています。複製してから自由にノードやプロンプトを編集してください。",
     "addNode": "カスタムステップ追加",
     "addSmartSplit": "スマート分割を追加",
@@ -420,9 +422,20 @@
     "mirrorsSaved": "ミラー・プロキシを保存しました",
     "hardwareEncoders": "利用可能な H.264 ハードウェアエンコーダ",
     "noEncoders": "検出されませんでした",
+    "encoders": {
+      "nvenc": "NVIDIA NVENC ハードウェアエンコーダ",
+      "qsv": "Intel Quick Sync (QSV) ハードウェアエンコーダ",
+      "amf": "AMD AMF ハードウェアエンコーダ",
+      "videotoolbox": "Apple VideoToolbox ハードウェアエンコーダ",
+      "video_toolbox": "Apple VideoToolbox ハードウェアエンコーダ",
+      "vaapi": "VA-API ハードウェアエンコーダ",
+      "software_libx264": "ソフトウェアエンコーダ (libx264)"
+    },
+    "emptyAsrProviders": "クラウド ASR プロバイダはまだありません。上の「プロバイダ追加」から作成してください。",
     "refreshStatus": "更新",
+    "advancedSha256": "高度な検証（SHA-256）",
     "expectedSha256": "SHA-256 チェックサム（64桁の16進数）",
-    "sha256Placeholder": "モック実行時は省略可；実ダウンロード時は 64桁の SHA-256 が必須です",
+    "sha256Placeholder": "64桁の16進数 SHA-256 チェックサムを入力（任意）",
     "sha256InvalidError": "実ダウンロードを開始する前に有効な 64桁の SHA-256 チェックサムを入力してください"
   },
   "settings": {
@@ -466,7 +479,8 @@
     "cacheTaskCount": "{count} 個のタスクフォルダ",
     "clearAllCache": "キャッシュをすべて削除",
     "saveSettings": "設定を保存",
-    "savedToast": "設定を保存しました"
+    "savedToast": "設定を保存しました",
+    "unsavedChanges": "未保存の変更があります"
   },
   "workflow": {
     "preset": {
