@@ -74,7 +74,7 @@ function onCustomInput(event: Event): void {
     <select
       :data-testid="selectTestId"
       :value="selectValue"
-      class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
+      class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
       @change="onSelectChange"
     >
       <option v-for="lang in SUPPORTED_MAJOR_LANGUAGES" :key="lang" :value="lang">
@@ -84,14 +84,12 @@ function onCustomInput(event: Event): void {
     </select>
 
     <input
+      v-if="isCustomSelected"
       :data-testid="customInputTestId"
       type="text"
       :value="customValue"
       :placeholder="t('languages.customPlaceholder')"
-      :class="[
-        'w-full rounded-[10px] border px-3 py-2 text-sm text-ink bg-surface focus:outline-none focus:border-accent',
-        isCustomSelected ? 'border-accent' : 'border-hairline',
-      ]"
+      class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
       @input="onCustomInput"
     />
   </div>

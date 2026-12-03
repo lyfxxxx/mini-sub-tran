@@ -13,6 +13,7 @@ import type {
 } from '@/bindings';
 import CostSummaryPopover from '@/components/CostSummaryPopover.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
+import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import { SUPPORTED_MAJOR_LANGUAGES, useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
@@ -346,291 +347,289 @@ async function startTasks(): Promise<void> {
 </script>
 
 <template>
-  <div class="max-w-5xl mx-auto p-6 space-y-5">
-    <header class="space-y-1">
-      <h1 class="text-xl font-semibold tracking-tight text-ink">{{ t('newTask.title') }}</h1>
-      <p class="text-sm text-ink-secondary">{{ t('newTask.subtitle') }}</p>
-    </header>
+  <div>
+    <WorkspaceHeader :title="t('newTask.title')" :subtitle="t('newTask.subtitle')" />
 
-    <!-- Unified single / batch dropzone -->
-    <section
-      data-testid="media-dropzone"
-      class="clarity-card p-6 transition-colors border-dashed border-2"
-      :class="dragOver ? 'border-accent bg-accent-soft/40' : 'border-hairline-strong'"
-      @dragenter.prevent="dragOver = true"
-      @dragover.prevent="dragOver = true"
-      @dragleave.prevent="dragOver = false"
-      @drop.prevent="onDrop"
-    >
-      <input
-        ref="fileInputRef"
-        data-testid="media-file-input"
-        type="file"
-        multiple
-        accept="video/*,audio/*,.mp4,.mkv,.mov,.webm,.avi,.mp3,.wav,.m4a,.flac,.aac"
-        class="sr-only"
-        @change="onFileInputChange"
-      />
-
-      <div class="flex flex-col items-center text-center gap-3 py-2">
-        <div
-          class="w-11 h-11 rounded-[12px] bg-accent-soft flex items-center justify-center text-ink"
-        >
-          <Upload class="w-5 h-5" />
-        </div>
-        <div class="space-y-1">
-          <p class="text-sm font-medium text-ink">{{ t('newTask.dropzoneTitle') }}</p>
-          <p class="text-xs text-ink-muted">{{ t('newTask.dropzoneHint') }}</p>
-        </div>
-        <div class="flex items-center gap-2.5 pt-1">
-          <button
-            type="button"
-            data-testid="browse-files-btn"
-            class="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] border border-hairline bg-surface-muted text-sm font-medium text-ink hover:border-hairline-strong"
-            @click="onBrowseClick"
-          >
-            <FolderOpen class="w-4 h-4" />
-            <span>
-              {{ selectedFiles.length > 0 ? t('newTask.addMoreFiles') : t('newTask.browseFiles') }}
-            </span>
-          </button>
-
-          <button
-            v-if="selectedFiles.length > 0"
-            type="button"
-            data-testid="clear-files-btn"
-            class="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:text-ink hover:bg-surface-muted"
-            @click="clearFiles"
-          >
-            <Trash2 class="w-3.5 h-3.5" />
-            <span>{{ t('newTask.clearFiles') }}</span>
-          </button>
-        </div>
-
-        <p v-if="probing" class="text-xs text-ink-secondary">{{ t('newTask.probingFiles') }}</p>
-      </div>
-
-      <!-- Probed files list -->
-      <div v-if="selectedFiles.length > 0" class="mt-4 pt-4 border-t border-hairline space-y-2.5">
-        <div class="flex items-center justify-between text-xs text-ink-secondary">
-          <span class="font-medium">{{ t('newTask.fileCount', { count: selectedFiles.length }) }}</span>
-          <span class="text-emerald-600 dark:text-emerald-400">{{ t('newTask.probeSuccess') }}</span>
-        </div>
-
-        <div
-          v-for="(item, idx) in selectedFiles"
-          :key="item.path"
-          :data-testid="`selected-file-${idx}`"
-          class="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 rounded-[10px] bg-surface-muted/70 border border-hairline"
-        >
-          <div class="flex items-center gap-2.5 min-w-0 flex-1">
-            <Film class="w-4 h-4 text-ink-secondary shrink-0" />
-            <div class="min-w-0">
-              <div class="text-sm font-medium text-ink truncate">{{ item.title }}</div>
-              <div class="text-xs text-ink-muted tabular-nums">
-                {{ formatMediaDuration(item.probe.duration_ms) }}
-                <template v-if="item.probe.width > 0">
-                  · {{ item.probe.width }}×{{ item.probe.height }}
-                </template>
-                <template v-else> · {{ item.probe.format_name }}</template>
-              </div>
-            </div>
-          </div>
-
-          <div class="flex items-center gap-2 shrink-0">
-            <label v-if="item.probe.audio_tracks.length > 0" class="flex items-center gap-1.5 text-xs">
-              <span class="text-ink-muted">{{ t('newTask.audioTrack') }}</span>
-              <select
-                v-model.number="item.selectedAudioTrack"
-                class="rounded-[10px] border border-hairline bg-surface px-2 py-1 text-xs text-ink"
-              >
-                <option
-                  v-for="track in item.probe.audio_tracks"
-                  :key="track.index"
-                  :value="track.index"
-                >
-                  #{{ track.index + 1 }} {{ track.language || '' }}
-                  {{ track.title ? `(${track.title})` : track.codec_name }}
-                </option>
-              </select>
-            </label>
-
-            <button
-              type="button"
-              :aria-label="t('common.remove')"
-              class="p-1.5 rounded-[8px] text-ink-muted hover:text-ink hover:bg-surface"
-              @click="removeFile(idx)"
-            >
-              <X class="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-
-        <div v-if="selectedFiles.length >= 2" class="pt-1">
-          <label class="block space-y-1">
-            <span class="text-xs font-medium text-ink-secondary">{{ t('newTask.batchName') }}</span>
-            <input
-              v-model="batchName"
-              data-testid="batch-name-input"
-              type="text"
-              :placeholder="t('newTask.batchNamePlaceholder')"
-              class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-sm text-ink focus:outline-none focus:border-accent"
-            />
-          </label>
-        </div>
-      </div>
-    </section>
-
-    <!-- Parameters & Cost grid -->
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      <div class="lg:col-span-7 space-y-4">
-        <section class="clarity-card p-4 space-y-4">
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <label class="block space-y-1.5">
-              <span class="text-xs font-medium text-ink-secondary">{{ t('newTask.sourceLanguage') }}</span>
-              <select
-                v-model="sourceLanguage"
-                data-testid="source-language-select"
-                class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
-              >
-                <option value="auto">{{ t('languages.auto') }}</option>
-                <option v-for="lang in SUPPORTED_MAJOR_LANGUAGES" :key="lang" :value="lang">
-                  {{ t(`languages.${lang}`) }}
-                </option>
-              </select>
-            </label>
-
-            <div class="space-y-1.5">
-              <span class="block text-xs font-medium text-ink-secondary">
-                {{ t('newTask.targetLanguage') }}
-              </span>
-              <TargetLanguageSelector
-                :model-value="targetLanguage"
-                select-test-id="target-language-select"
-                custom-input-test-id="custom-target-language-input"
-                @update:model-value="onTargetLanguageUpdate"
-              />
-            </div>
-          </div>
-
-          <div class="space-y-1.5">
-            <div class="flex items-center justify-between">
-              <span class="text-xs font-medium text-ink-secondary">{{ t('newTask.workflowPreset') }}</span>
-              <button
-                type="button"
-                class="text-xs font-medium text-accent hover:underline"
-                @click="appStore.navigateTo('presets')"
-              >
-                {{ t('newTask.editNodes') }}
-              </button>
-            </div>
-            <select
-              :value="selectedPresetId"
-              data-testid="workflow-preset-select"
-              class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
-              @change="onPresetChange"
-            >
-              <option
-                v-for="preset in configStore.workflowPresets"
-                :key="preset.id"
-                :value="preset.id"
-              >
-                {{ translateBuiltinName(preset.i18n_key, preset.name) }}
-              </option>
-            </select>
-          </div>
-
-          <label class="block space-y-1.5">
-            <span class="text-xs font-medium text-ink-secondary">{{ t('newTask.globalContext') }}</span>
-            <textarea
-              v-model="globalContext"
-              data-testid="global-context-input"
-              rows="2"
-              :placeholder="t('newTask.globalContextPlaceholder')"
-              class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
-            />
-          </label>
-        </section>
-
-        <!-- Compact pipeline preview with inline toggles -->
-        <section class="clarity-card p-4 space-y-3">
-          <div class="flex items-center justify-between">
-            <span class="text-sm font-semibold text-ink flex items-center gap-2">
-              <Sparkles class="w-4 h-4 text-ink-secondary" />
-              {{ t('newTask.pipelinePreview') }}
-            </span>
-          </div>
-
-          <div class="space-y-2">
-            <div
-              v-for="(node, idx) in editableNodes"
-              :key="node.id"
-              :data-testid="`preview-node-${node.id}`"
-              class="flex items-center justify-between gap-3 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted/50"
-            >
-              <div class="flex items-center gap-2.5 min-w-0">
-                <span class="text-xs tabular-nums text-ink-muted w-5">{{ idx + 1 }}.</span>
-                <span
-                  class="text-sm font-medium truncate"
-                  :class="node.enabled ? 'text-ink' : 'text-ink-muted line-through'"
-                >
-                  {{ translateBuiltinName(node.i18n_key, node.name) }}
-                </span>
-                <span
-                  v-if="node.llm_config?.strategy === 'two_pass_reflection'"
-                  class="text-[11px] px-2 py-0.5 rounded-full bg-accent-soft text-ink"
-                >
-                  2-Pass
-                </span>
-              </div>
-
-              <label
-                v-if="node.kind === 'smart_split' || node.kind === 'llm_transform'"
-                class="inline-flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer shrink-0"
-              >
-                <input
-                  v-model="node.enabled"
-                  :data-testid="`toggle-node-${node.id}`"
-                  type="checkbox"
-                  class="rounded accent-[var(--accent)]"
-                />
-                <span>{{ node.enabled ? t('common.enabled') : t('common.disabled') }}</span>
-              </label>
-
-              <span
-                v-else
-                class="text-[11px] px-2 py-0.5 rounded-full bg-surface text-ink-muted border border-hairline"
-              >
-                {{ t('common.enabled') }}
-              </span>
-            </div>
-          </div>
-        </section>
-      </div>
-
-      <div class="lg:col-span-5 space-y-4">
-        <CostSummaryPopover
-          data-testid="new-task-cost-summary"
-          :summary="costSummary"
-          :nodes="editableNodes"
+    <div class="max-w-5xl mx-auto p-6 space-y-5">
+      <!-- Unified single / batch dropzone -->
+      <section
+        data-testid="media-dropzone"
+        class="clarity-card p-6 transition-colors border-dashed border-2"
+        :class="dragOver ? 'border-accent bg-accent-soft/40' : 'border-hairline-strong'"
+        @dragenter.prevent="dragOver = true"
+        @dragover.prevent="dragOver = true"
+        @dragleave.prevent="dragOver = false"
+        @drop.prevent="onDrop"
+      >
+        <input
+          ref="fileInputRef"
+          data-testid="media-file-input"
+          type="file"
+          multiple
+          accept="video/*,audio/*,.mp4,.mkv,.mov,.webm,.avi,.mp3,.wav,.m4a,.flac,.aac"
+          class="sr-only"
+          @change="onFileInputChange"
         />
 
-        <button
-          type="button"
-          data-testid="start-tasks-btn"
-          :disabled="!canStart"
-          class="btn-accent w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold shadow-clarity"
-          @click="startTasks"
-        >
-          <Play class="w-4 h-4 shrink-0" />
-          <span>
-            {{ selectedFiles.length > 1 ? t('newTask.startBatch') : t('newTask.startSingle') }}
-          </span>
-        </button>
+        <div class="flex flex-col items-center text-center gap-3 py-2">
+          <div
+            class="w-11 h-11 rounded-[12px] bg-accent-soft flex items-center justify-center text-ink"
+          >
+            <Upload class="w-5 h-5" />
+          </div>
+          <div class="space-y-1">
+            <p class="text-sm font-medium text-ink">{{ t('newTask.dropzoneTitle') }}</p>
+            <p class="text-xs text-ink-muted">{{ t('newTask.dropzoneHint') }}</p>
+          </div>
+          <div class="flex items-center gap-2.5 pt-1">
+            <button
+              type="button"
+              data-testid="browse-files-btn"
+              class="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] border border-hairline bg-surface-muted text-sm font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="onBrowseClick"
+            >
+              <FolderOpen class="w-4 h-4" />
+              <span>
+                {{ selectedFiles.length > 0 ? t('newTask.addMoreFiles') : t('newTask.browseFiles') }}
+              </span>
+            </button>
 
-        <p v-if="selectedFiles.length === 0" class="text-xs text-center text-ink-muted">
-          {{ t('newTask.noFilesYet') }}
-        </p>
+            <button
+              v-if="selectedFiles.length > 0"
+              type="button"
+              data-testid="clear-files-btn"
+              class="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="clearFiles"
+            >
+              <Trash2 class="w-3.5 h-3.5" />
+              <span>{{ t('newTask.clearFiles') }}</span>
+            </button>
+          </div>
+
+          <p v-if="probing" class="text-xs text-ink-secondary">{{ t('newTask.probingFiles') }}</p>
+        </div>
+
+        <!-- Probed files list -->
+        <div v-if="selectedFiles.length > 0" class="mt-4 pt-4 border-t border-hairline space-y-2.5">
+          <div class="flex items-center justify-between text-xs text-ink-secondary">
+            <span class="font-medium">{{ t('newTask.fileCount', { count: selectedFiles.length }) }}</span>
+            <span class="text-emerald-600 dark:text-emerald-400">{{ t('newTask.probeSuccess') }}</span>
+          </div>
+
+          <div class="divide-y divide-border-soft">
+            <div
+              v-for="(item, idx) in selectedFiles"
+              :key="item.path"
+              :data-testid="`selected-file-${idx}`"
+              class="flex flex-wrap items-center justify-between gap-3 py-2.5"
+            >
+              <div class="flex items-center gap-2.5 min-w-0 flex-1">
+                <Film class="w-4 h-4 text-ink-secondary shrink-0" />
+                <div class="min-w-0">
+                  <div class="text-sm font-medium text-ink truncate">{{ item.title }}</div>
+                  <div class="text-xs text-ink-muted tabular-nums">
+                    {{ formatMediaDuration(item.probe.duration_ms) }}
+                    <template v-if="item.probe.width > 0">
+                      · {{ item.probe.width }}×{{ item.probe.height }}
+                    </template>
+                    <template v-else> · {{ item.probe.format_name }}</template>
+                  </div>
+                </div>
+              </div>
+
+              <div class="flex items-center gap-2 shrink-0">
+                <label v-if="item.probe.audio_tracks.length > 0" class="flex items-center gap-1.5 text-xs">
+                  <span class="text-ink-muted">{{ t('newTask.audioTrack') }}</span>
+                  <select
+                    v-model.number="item.selectedAudioTrack"
+                    class="rounded-[10px] border border-hairline bg-input-bg px-2 py-1 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  >
+                    <option
+                      v-for="track in item.probe.audio_tracks"
+                      :key="track.index"
+                      :value="track.index"
+                    >
+                      #{{ track.index + 1 }} {{ track.language || '' }}
+                      {{ track.title ? `(${track.title})` : track.codec_name }}
+                    </option>
+                  </select>
+                </label>
+
+                <button
+                  type="button"
+                  :aria-label="t('common.remove')"
+                  class="p-1.5 rounded-[8px] text-ink-muted hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @click="removeFile(idx)"
+                >
+                  <X class="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="selectedFiles.length >= 2" class="pt-1">
+            <label class="block space-y-1">
+              <span class="text-xs font-medium text-ink-secondary">{{ t('newTask.batchName') }}</span>
+              <input
+                v-model="batchName"
+                data-testid="batch-name-input"
+                type="text"
+                :placeholder="t('newTask.batchNamePlaceholder')"
+                class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-1.5 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              />
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- Parameters & Cost grid -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div class="lg:col-span-7 space-y-4">
+          <section class="clarity-card p-4 space-y-4">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label class="block space-y-1.5">
+                <span class="text-xs font-medium text-ink-secondary">{{ t('newTask.sourceLanguage') }}</span>
+                <select
+                  v-model="sourceLanguage"
+                  data-testid="source-language-select"
+                  class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                >
+                  <option value="auto">{{ t('languages.auto') }}</option>
+                  <option v-for="lang in SUPPORTED_MAJOR_LANGUAGES" :key="lang" :value="lang">
+                    {{ t(`languages.${lang}`) }}
+                  </option>
+                </select>
+              </label>
+
+              <div class="space-y-1.5">
+                <span class="block text-xs font-medium text-ink-secondary">
+                  {{ t('newTask.targetLanguage') }}
+                </span>
+                <TargetLanguageSelector
+                  :model-value="targetLanguage"
+                  select-test-id="target-language-select"
+                  custom-input-test-id="custom-target-language-input"
+                  @update:model-value="onTargetLanguageUpdate"
+                />
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-medium text-ink-secondary">{{ t('newTask.workflowPreset') }}</span>
+                <button
+                  type="button"
+                  class="text-xs font-medium text-accent-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded"
+                  @click="appStore.navigateTo('presets')"
+                >
+                  {{ t('newTask.editNodes') }}
+                </button>
+              </div>
+              <select
+                :value="selectedPresetId"
+                data-testid="workflow-preset-select"
+                class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @change="onPresetChange"
+              >
+                <option
+                  v-for="preset in configStore.workflowPresets"
+                  :key="preset.id"
+                  :value="preset.id"
+                >
+                  {{ translateBuiltinName(preset.i18n_key, preset.name) }}
+                </option>
+              </select>
+            </div>
+
+            <label class="block space-y-1.5">
+              <span class="text-xs font-medium text-ink-secondary">{{ t('newTask.globalContext') }}</span>
+              <textarea
+                v-model="globalContext"
+                data-testid="global-context-input"
+                rows="2"
+                :placeholder="t('newTask.globalContextPlaceholder')"
+                class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              />
+            </label>
+          </section>
+
+          <!-- Compact pipeline preview with inline toggles -->
+          <section class="clarity-card p-4 space-y-3">
+            <div class="flex items-center justify-between">
+              <span class="text-sm font-semibold text-ink flex items-center gap-2">
+                <Sparkles class="w-4 h-4 text-ink-secondary" />
+                {{ t('newTask.pipelinePreview') }}
+              </span>
+            </div>
+
+            <div class="divide-y divide-border-soft">
+              <div
+                v-for="(node, idx) in editableNodes"
+                :key="node.id"
+                :data-testid="`preview-node-${node.id}`"
+                class="flex items-center justify-between gap-3 py-2.5"
+              >
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <span class="text-xs tabular-nums text-ink-muted w-5">{{ idx + 1 }}.</span>
+                  <span
+                    class="text-[13px] font-medium truncate"
+                    :class="node.enabled ? 'text-ink' : 'text-ink-muted line-through'"
+                  >
+                    {{ translateBuiltinName(node.i18n_key, node.name) }}
+                  </span>
+                  <span
+                    v-if="node.llm_config?.strategy === 'two_pass_reflection'"
+                    class="text-xs px-2 py-0.5 rounded-full bg-accent-soft text-accent-text font-medium shrink-0"
+                  >
+                    2-Pass
+                  </span>
+                </div>
+
+                <label
+                  v-if="node.kind === 'smart_split' || node.kind === 'llm_transform'"
+                  class="inline-flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer shrink-0"
+                >
+                  <input
+                    v-model="node.enabled"
+                    :data-testid="`toggle-node-${node.id}`"
+                    type="checkbox"
+                    class="rounded accent-[var(--accent)]"
+                  />
+                  <span>{{ node.enabled ? t('common.enabled') : t('common.disabled') }}</span>
+                </label>
+
+                <span v-else class="text-xs text-ink-muted shrink-0">
+                  {{ t('common.enabled') }}
+                </span>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div class="lg:col-span-5 space-y-4">
+          <CostSummaryPopover
+            data-testid="new-task-cost-summary"
+            :summary="costSummary"
+            :nodes="editableNodes"
+          />
+
+          <button
+            type="button"
+            data-testid="start-tasks-btn"
+            :disabled="!canStart"
+            class="btn-accent w-full flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold shadow-clarity"
+            @click="startTasks"
+          >
+            <Play class="w-4 h-4 shrink-0" />
+            <span>
+              {{ selectedFiles.length > 1 ? t('newTask.startBatch') : t('newTask.startSingle') }}
+            </span>
+          </button>
+
+          <p v-if="selectedFiles.length === 0" class="text-xs text-center text-ink-muted">
+            {{ t('newTask.noFilesYet') }}
+          </p>
+        </div>
       </div>
     </div>
   </div>

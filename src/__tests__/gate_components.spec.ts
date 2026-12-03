@@ -1394,3 +1394,119 @@ describe('UI redesign Task 3: shared primitives, sidebar & i18n lang sync', () =
     expect(document.documentElement.lang).toBe('zh-CN');
   });
 });
+
+describe('UI redesign Task 4: TargetLanguageSelector, NewTaskView, BatchView & SettingsView', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('TargetLanguageSelector hides custom input for preset languages and shows it immediately when __custom__ is chosen', async () => {
+    const wrapper = mount(TargetLanguageSelector, {
+      props: {
+        modelValue: 'zh-CN',
+        selectTestId: 'target-select',
+        customInputTestId: 'target-custom',
+      },
+    });
+
+    expect(wrapper.find('[data-testid="target-custom"]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="target-select"]').setValue('__custom__');
+    expect(wrapper.find('[data-testid="target-custom"]').exists()).toBe(true);
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['']);
+  });
+
+  it('SettingsView standalone renders WorkspaceHeader, tracks unsaved changes on default_export_format, and uses floating segmented theme buttons', async () => {
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(SettingsView);
+    await flushPromises();
+
+    expect(wrapper.findComponent(WorkspaceHeader).exists()).toBe(true);
+    expect(wrapper.find('[data-testid="settings-unsaved-hint"]').exists()).toBe(false);
+
+    const systemBtn = wrapper.get('[data-testid="theme-mode-system"]');
+    expect(systemBtn.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(systemBtn.classes()).toContain('bg-surface');
+    expect(systemBtn.classes()).toContain('shadow-tab');
+
+    const exportFormatSelect = wrapper
+      .findAll('select')
+      .find((s) => s.find('option[value="srt"]').exists());
+    expect(exportFormatSelect).toBeDefined();
+    await exportFormatSelect!.setValue('srt');
+    await nextTick();
+
+    const unsavedHint = wrapper.get('[data-testid="settings-unsaved-hint"]');
+    expect(unsavedHint.text()).toContain(useI18n().t('settings.unsavedChanges'));
+
+    const saveBtn = wrapper.get('[data-testid="save-settings-btn"]');
+    expect(saveBtn.classes()).toContain('btn-accent');
+    await saveBtn.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="settings-unsaved-hint"]').exists()).toBe(false);
+    expect(wrapper.findComponent(ToastBanner).exists()).toBe(true);
+  });
+
+  it('NewTaskView and BatchView render WorkspaceHeader and BatchView uses ToastBanner for export notice', async () => {
+    const mock = createMockApiClient();
+    setApiClient(mock);
+
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    await configStore.loadAll();
+
+    const newTaskWrapper = mount(NewTaskView);
+    await flushPromises();
+    expect(newTaskWrapper.findComponent(WorkspaceHeader).exists()).toBe(true);
+
+    const defaultPreset = configStore.workflowPresets[1];
+    const created = await apiClient.createTasks(
+      [
+        {
+          source_media_path: '/mock/media/t4_clip.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: defaultPreset.id,
+            preset_name: defaultPreset.name,
+            nodes: cloneData(defaultPreset.nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'T4 Clip',
+        },
+      ],
+      'T4 Batch',
+      true,
+    );
+    await appStore.refreshHistory();
+    appStore.openBatch(created.batch_id!);
+
+    const batchWrapper = mount(BatchView);
+    await flushPromises();
+
+    const header = batchWrapper.findComponent(WorkspaceHeader);
+    expect(header.exists()).toBe(true);
+    expect(header.find('[data-testid="batch-export-btn"]').exists()).toBe(true);
+
+    const taskId = created.task_ids[0];
+    await batchWrapper.get(`[data-testid="batch-select-${taskId}"]`).setValue(true);
+    await batchWrapper.get('[data-testid="batch-export-btn"]').trigger('click');
+    await batchWrapper.get('[data-testid="batch-export-submit-btn"]').trigger('click');
+    await flushPromises();
+
+    const toast = batchWrapper.findComponent(ToastBanner);
+    expect(toast.exists()).toBe(true);
+    expect(toast.attributes('data-testid')).toBe('batch-export-notice');
+  });
+});
