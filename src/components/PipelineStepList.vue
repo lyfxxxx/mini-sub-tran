@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Coins,
   Copy,
   Edit3,
   Plus,
@@ -25,7 +26,7 @@ import type {
   StepCostSummary,
   SubtitleCue,
 } from '@/bindings';
-import CostSummaryPopover from '@/components/CostSummaryPopover.vue';
+import ToastBanner from '@/components/ToastBanner.vue';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
@@ -38,6 +39,7 @@ import {
   formatTokenCount,
   resolveStepI18nKey,
   statusBadgeClass,
+  sumEstimatedTokens,
 } from '@/utils/format';
 import {
   canMoveWorkflowNode,
@@ -69,8 +71,24 @@ const presetModalOpen = ref(false);
 const newPresetName = ref('');
 const savingPreset = ref(false);
 const presetSavedToast = ref(false);
+const costBreakdownExpanded = ref(false);
 const copiedPath = ref<string | null>(null);
 let isSavingSelfSnapshot = false;
+
+const toastMessage = computed(() => {
+  if (snapshotSavedToast.value) {
+    return t('taskDetail.snapshotSaved');
+  }
+  if (presetSavedToast.value) {
+    return t('taskDetail.presetSaved');
+  }
+  return null;
+});
+
+function clearToast(): void {
+  snapshotSavedToast.value = false;
+  presetSavedToast.value = false;
+}
 
 const taskDetail = computed(() => taskStore.activeTaskDetail);
 const task = computed(() => taskDetail.value?.task ?? null);
@@ -115,6 +133,7 @@ watch(
       presetSavedToast.value = false;
       pendingRerunStepIndex.value = null;
       presetModalOpen.value = false;
+      costBreakdownExpanded.value = false;
       copiedPath.value = null;
       return;
     }
@@ -125,6 +144,7 @@ watch(
       presetSavedToast.value = false;
       pendingRerunStepIndex.value = null;
       presetModalOpen.value = false;
+      costBreakdownExpanded.value = false;
       copiedPath.value = null;
     } else if (!isSavingSelfSnapshot) {
       snapshotSavedToast.value = false;
@@ -162,6 +182,13 @@ const totalTokens = computed(() => {
     costSummary.value.total_usage.prompt_tokens +
     costSummary.value.total_usage.completion_tokens
   );
+});
+
+const estimatedTokens = computed(() => {
+  if (!costSummary.value) {
+    return { min: 0, max: 0 };
+  }
+  return sumEstimatedTokens(costSummary.value);
 });
 
 const totalCacheSavings = computed(() => {
@@ -228,6 +255,68 @@ function resolveStepCost(nodeId: string): StepCostSummary | null {
 function stepDisplayName(node: PipelineNode): string {
   const key = resolveStepI18nKey(node.id, draftNodes.value) ?? node.i18n_key;
   return translateBuiltinName(key, node.name);
+}
+
+function breakdownStepName(step: StepCostSummary): string {
+  const key =
+    resolveStepI18nKey(step.node_id, draftNodes.value) ??
+    resolveStepI18nKey(step.node_id, task.value?.workflow_snapshot.nodes);
+  return translateBuiltinName(key, step.node_name);
+}
+
+function stepSubtitle(node: PipelineNode): string {
+  const run = getNodeRun(node.id);
+  if (node.kind === 'extract_audio') {
+    const trackIdx = task.value?.selected_audio_track ?? 0;
+    const track = task.value?.media_probe?.audio_tracks.find(
+      (tr) => tr.index === trackIdx,
+    );
+    if (track) {
+      return `FFmpeg · ${t('newTask.audioTrack')} #${track.index + 1} (${track.codec_name.toUpperCase()})`;
+    }
+    return 'FFmpeg';
+  }
+  if (node.kind === 'asr') {
+    if (run?.backend_used || run?.model_used) {
+      return [run.backend_used, run.model_used].filter(Boolean).join(' · ');
+    }
+    if (configStore.settings.active_asr_mode === 'local') {
+      return `${t('models.asrModes.local')} · ${configStore.settings.local_asr.model_name}`;
+    }
+    return t('models.asrModes.cloud');
+  }
+  const parts: string[] = [];
+  if (node.llm_config) {
+    parts.push(t(`presets.ioModes.${node.llm_config.io_mode}`));
+    parts.push(t(`presets.strategies.${node.llm_config.strategy}`));
+  }
+  const modelLabel =
+    run?.model_used ||
+    node.llm_config?.model_override_id ||
+    configStore.settings.default_llm_model_id;
+  if (modelLabel) {
+    parts.push(modelLabel);
+  }
+  if (run && run.batches > 0) {
+    parts.push(`${run.batches} ${t('taskDetail.stepDetail.batches')}`);
+  }
+  return parts.join(' · ');
+}
+
+function statusDotClass(status: NodeStatus): string {
+  if (status === 'completed') {
+    return 'bg-emerald-500';
+  }
+  if (status === 'running') {
+    return 'bg-[var(--accent)]';
+  }
+  if (status === 'failed') {
+    return 'bg-rose-500';
+  }
+  if (status === 'invalidated') {
+    return 'bg-amber-500';
+  }
+  return 'bg-ink-muted/50';
 }
 
 function formatStepCostLabel(step: StepCostSummary): string {
@@ -541,104 +630,183 @@ defineExpose({
 
 <template>
   <div v-if="task" class="space-y-5">
-    <!-- Top Cost & Telemetry Header -->
-    <section data-testid="task-cost-header" class="space-y-3">
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div class="clarity-card p-3.5 space-y-1">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs text-ink-muted">{{ t('taskDetail.overviewCost') }}</span>
-            <span
-              v-if="costSummary"
-              class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-accent-soft text-ink"
-            >
-              {{ t(`cost.stage.${costSummary.stage}`) }}
-            </span>
-          </div>
-          <div class="text-base font-semibold tabular-nums text-ink">
-            <template v-if="costSummary && costSummary.totals_by_currency.length > 0">
-              <span v-for="(amt, idx) in costSummary.totals_by_currency" :key="amt.currency">
-                <span v-if="idx > 0"> + </span>
-                <template v-if="costSummary.stage === 'final' || amt.actual_spent > 0">
-                  {{ formatCurrency(amt.actual_spent, amt.currency) }}
-                  <span v-if="amt.estimated_max > 0" class="text-xs font-normal text-ink-secondary">
-                    + {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
-                  </span>
-                </template>
-                <template v-else>
-                  {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
-                </template>
-              </span>
-            </template>
-            <template v-else-if="costSummary?.has_unconfigured_pricing">
-              {{ t('cost.unconfigured') }}
-            </template>
-            <template v-else-if="costSummary">
-              {{ t('cost.localFree') }}
-            </template>
-            <template v-else>—</template>
-          </div>
-        </div>
-
-        <div class="clarity-card p-3.5 space-y-1">
-          <div class="text-xs text-ink-muted">{{ t('taskDetail.totalTokens') }}</div>
-          <div class="text-base font-semibold tabular-nums text-ink">
-            <template v-if="totalTokens > 0">
-              {{ formatTokenCount(totalTokens) }}
+    <!-- Single Expandable Cost & Telemetry Header -->
+    <section data-testid="task-cost-header" class="clarity-card p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-4">
+        <div class="flex flex-wrap items-center gap-x-6 gap-y-2 min-w-0">
+          <div class="space-y-0.5">
+            <div class="flex items-center gap-2">
+              <Coins class="w-3.5 h-3.5 text-ink-secondary shrink-0" />
+              <span class="text-xs text-ink-muted">{{ t('taskDetail.overviewCost') }}</span>
               <span
-                v-if="costSummary?.total_usage.reasoning_tokens"
-                class="text-xs font-normal text-ink-secondary ml-1"
+                v-if="costSummary"
+                class="text-xs font-medium px-2 py-0.5 rounded-full bg-accent-soft text-accent-text"
               >
-                ({{ t('cost.reasoningTokens', { count: formatTokenCount(costSummary.total_usage.reasoning_tokens) }) }})
+                {{ t(`cost.stage.${costSummary.stage}`) }}
               </span>
-            </template>
-            <template v-else>0</template>
+              <span
+                v-if="costSummary?.has_unconfigured_pricing"
+                class="text-xs font-medium px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300"
+              >
+                {{ t('cost.unconfigured') }}
+              </span>
+            </div>
+            <div class="text-base font-semibold tabular-nums text-ink">
+              <template v-if="costSummary && costSummary.totals_by_currency.length > 0">
+                <span v-for="(amt, idx) in costSummary.totals_by_currency" :key="amt.currency">
+                  <span v-if="idx > 0"> + </span>
+                  <template v-if="costSummary.stage === 'final' || amt.actual_spent > 0">
+                    {{ formatCurrency(amt.actual_spent, amt.currency) }}
+                    <span v-if="amt.estimated_max > 0" class="text-xs font-normal text-ink-secondary">
+                      + {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
+                    </span>
+                  </template>
+                  <template v-else>
+                    {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
+                  </template>
+                </span>
+              </template>
+              <template v-else-if="costSummary?.has_unconfigured_pricing">
+                {{ t('cost.unconfigured') }}
+              </template>
+              <template v-else-if="costSummary">
+                {{ t('cost.localFree') }}
+              </template>
+              <template v-else>—</template>
+            </div>
+          </div>
+
+          <div class="space-y-0.5">
+            <div class="text-xs text-ink-muted">{{ t('taskDetail.totalTokens') }}</div>
+            <div class="text-base font-semibold tabular-nums text-ink">
+              <template v-if="totalTokens > 0">
+                {{ formatTokenCount(totalTokens) }}
+                <span
+                  v-if="costSummary?.total_usage.reasoning_tokens"
+                  class="text-xs font-normal text-ink-secondary ml-1"
+                >
+                  ({{ t('cost.reasoningTokens', { count: formatTokenCount(costSummary.total_usage.reasoning_tokens) }) }})
+                </span>
+              </template>
+              <template v-else-if="estimatedTokens.max > 0">
+                {{
+                  t('cost.tokenRange', {
+                    min: formatTokenCount(estimatedTokens.min),
+                    max: formatTokenCount(estimatedTokens.max),
+                  })
+                }}
+              </template>
+              <template v-else>0</template>
+            </div>
+          </div>
+
+          <div class="space-y-0.5">
+            <div class="text-xs text-ink-muted">{{ t('taskDetail.cacheHitRate') }}</div>
+            <div class="flex flex-wrap items-baseline gap-2">
+              <span
+                data-testid="task-cache-hit-rate"
+                class="text-base font-semibold tabular-nums"
+                :class="
+                  costSummary && costSummary.overall_cache_hit_rate !== null
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-ink-muted'
+                "
+              >
+                {{
+                  costSummary && costSummary.overall_cache_hit_rate !== null
+                    ? `${formatPercent(costSummary.overall_cache_hit_rate)}%`
+                    : '—'
+                }}
+              </span>
+
+              <span
+                v-for="amt in totalCacheSavings"
+                :key="`savings-${amt.currency}`"
+                class="text-xs text-emerald-600 dark:text-emerald-400 tabular-nums"
+              >
+                {{ t('cost.cacheSavings', { amount: formatCurrency(amt.cache_savings, amt.currency) }) }}
+              </span>
+            </div>
           </div>
         </div>
 
-        <div class="clarity-card p-3.5 space-y-1">
-          <div class="text-xs text-ink-muted">{{ t('taskDetail.cacheHitRate') }}</div>
-          <div class="flex flex-wrap items-baseline gap-2">
-            <span
-              v-if="costSummary && costSummary.overall_cache_hit_rate !== null"
-              data-testid="task-cache-hit-rate"
-              class="text-base font-semibold tabular-nums text-emerald-600 dark:text-emerald-400"
-            >
-              {{ formatPercent(costSummary.overall_cache_hit_rate) }}%
-            </span>
-            <span v-else class="text-base font-semibold text-ink-muted">—</span>
+        <button
+          v-if="costSummary && costSummary.steps.length > 0"
+          type="button"
+          data-testid="cost-breakdown-toggle"
+          :aria-expanded="costBreakdownExpanded"
+          class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg hover:text-ink shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          @click="costBreakdownExpanded = !costBreakdownExpanded"
+        >
+          <span>
+            {{ costBreakdownExpanded ? t('newTask.estimatedCostCollapse') : t('newTask.estimatedCostExpand') }}
+          </span>
+          <ChevronUp v-if="costBreakdownExpanded" class="w-3.5 h-3.5" />
+          <ChevronDown v-else class="w-3.5 h-3.5" />
+        </button>
+      </div>
 
+      <p
+        v-if="costSummary?.has_unconfigured_pricing"
+        class="text-xs leading-relaxed text-amber-700 dark:text-amber-300"
+      >
+        {{ t('cost.unconfiguredHint') }}
+      </p>
+
+      <div
+        v-if="costSummary && costBreakdownExpanded && costSummary.steps.length > 0"
+        class="pt-3 border-t border-border-soft divide-y divide-border-soft"
+      >
+        <div
+          v-for="step in costSummary.steps"
+          :key="step.node_id"
+          :data-testid="`cost-step-${step.node_id}`"
+          class="flex items-center justify-between gap-3 py-2 text-xs"
+        >
+          <div class="min-w-0 flex items-center gap-2">
+            <span class="font-medium text-ink truncate">{{ breakdownStepName(step) }}</span>
             <span
-              v-for="amt in totalCacheSavings"
-              :key="`savings-${amt.currency}`"
-              class="text-xs text-emerald-600 dark:text-emerald-400 tabular-nums"
+              v-if="step.cache_hit_rate !== null"
+              class="text-xs text-emerald-600 dark:text-emerald-400 tabular-nums shrink-0"
             >
-              {{ t('cost.cacheSavings', { amount: formatCurrency(amt.cache_savings, amt.currency) }) }}
+              {{ t('cost.cacheHit', { percent: formatPercent(step.cache_hit_rate) }) }}
+            </span>
+          </div>
+
+          <div class="flex items-center gap-3 shrink-0 tabular-nums">
+            <span v-if="formatStepTokenLabel(step)" class="text-ink-muted">
+              {{ formatStepTokenLabel(step) }}
+            </span>
+            <span
+              class="font-medium"
+              :class="
+                step.price_state.kind === 'local_free'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : step.price_state.kind === 'unconfigured'
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-ink'
+              "
+            >
+              {{ formatStepCostLabel(step) }}
             </span>
           </div>
         </div>
       </div>
-
-      <CostSummaryPopover
-        :summary="costSummary"
-        :nodes="task.workflow_snapshot.nodes"
-        :default-expanded="false"
-      />
     </section>
+
+    <ToastBanner :message="toastMessage" tone="success" @close="clearToast" />
 
     <!-- Task-level context & toolbar -->
     <section class="clarity-card p-4 space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="space-y-0.5">
+        <div class="flex items-center gap-2.5">
           <h2 class="text-sm font-semibold text-ink">{{ t('newTask.pipelinePreview') }}</h2>
-          <p v-if="hasUnsavedSnapshotChanges" class="text-xs text-amber-600 dark:text-amber-400">
+          <span
+            v-if="hasUnsavedSnapshotChanges"
+            class="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300"
+          >
             {{ t('taskDetail.unsavedSnapshotHint') }}
-          </p>
-          <p v-else-if="snapshotSavedToast" class="text-xs text-emerald-600 dark:text-emerald-400">
-            {{ t('taskDetail.snapshotSaved') }}
-          </p>
-          <p v-else-if="presetSavedToast" class="text-xs text-emerald-600 dark:text-emerald-400">
-            {{ t('taskDetail.presetSaved') }}
-          </p>
+          </span>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
@@ -647,7 +815,7 @@ defineExpose({
             type="button"
             data-testid="add-smart-split-step-btn"
             :disabled="isRunning"
-            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-45"
+            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="addSmartSplitStep"
           >
             <Plus class="w-3.5 h-3.5" />
@@ -658,7 +826,7 @@ defineExpose({
             type="button"
             data-testid="add-llm-step-btn"
             :disabled="isRunning"
-            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-45"
+            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="addCustomLlmStep"
           >
             <Plus class="w-3.5 h-3.5" />
@@ -669,7 +837,7 @@ defineExpose({
             type="button"
             data-testid="save-as-preset-btn"
             :disabled="Boolean(snapshotValidationError)"
-            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-surface-muted disabled:opacity-45"
+            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="openSaveAsPresetModal"
           >
             <BookmarkPlus class="w-3.5 h-3.5" />
@@ -680,7 +848,7 @@ defineExpose({
             type="button"
             data-testid="save-snapshot-btn"
             :disabled="isRunning || Boolean(snapshotValidationError) || !hasUnsavedSnapshotChanges || savingSnapshot"
-            class="btn-accent inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold"
+            class="btn-accent inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="saveSnapshotChanges"
           >
             <Save class="w-3.5 h-3.5" />
@@ -704,7 +872,7 @@ defineExpose({
           rows="2"
           :disabled="isRunning"
           :placeholder="t('newTask.globalContextPlaceholder')"
-          class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-xs text-ink focus:outline-none focus:border-accent disabled:opacity-60"
+          class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-1.5 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60"
         />
       </label>
     </section>
@@ -723,36 +891,51 @@ defineExpose({
           <button
             type="button"
             :data-testid="`inspect-step-${node.id}`"
-            class="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+            class="flex items-center gap-3 min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-[8px]"
             @click.stop="inspectStep(node.id)"
           >
-            <span class="text-xs font-semibold tabular-nums text-ink-muted w-5 shrink-0">
-              {{ idx + 1 }}.
-            </span>
             <span
-              class="text-sm font-semibold truncate"
-              :class="node.enabled ? 'text-ink' : 'text-ink-muted line-through'"
+              class="w-5 h-5 rounded-full bg-surface-muted flex items-center justify-center shrink-0"
+              aria-hidden="true"
             >
-              {{ stepDisplayName(node) }}
+              <span
+                class="w-2 h-2 rounded-full"
+                :class="statusDotClass(resolveDisplayStatus(node, idx))"
+              />
             </span>
-            <span class="text-[11px] px-2 py-0.5 rounded-full bg-surface-muted text-ink-muted border border-hairline shrink-0">
-              {{ node.kind }}
-            </span>
-            <span
-              :data-testid="`step-status-${node.id}`"
-              class="text-[11px] px-2 py-0.5 rounded-full border font-medium shrink-0 tabular-nums"
-              :class="statusBadgeClass(resolveDisplayStatus(node, idx))"
-            >
-              {{ t(`status.${resolveDisplayStatus(node, idx)}`) }}
-              <template
-                v-if="
-                  resolveDisplayStatus(node, idx) === 'running' &&
-                  liveNodeProgress(node.id) !== null
-                "
-              >
-                · {{ formatPercent(liveNodeProgress(node.id)!) }}%
-              </template>
-            </span>
+
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-xs font-semibold tabular-nums text-ink-muted shrink-0">
+                  {{ idx + 1 }}.
+                </span>
+                <span
+                  class="text-sm font-semibold truncate"
+                  :class="node.enabled ? 'text-ink' : 'text-ink-muted line-through'"
+                >
+                  {{ stepDisplayName(node) }}
+                </span>
+                <span
+                  :data-testid="`step-status-${node.id}`"
+                  class="text-xs px-2 py-0.5 rounded-full border font-medium shrink-0 tabular-nums"
+                  :class="statusBadgeClass(resolveDisplayStatus(node, idx))"
+                >
+                  {{ t(`status.${resolveDisplayStatus(node, idx)}`) }}
+                  <template
+                    v-if="
+                      resolveDisplayStatus(node, idx) === 'running' &&
+                      liveNodeProgress(node.id) !== null
+                    "
+                  >
+                    · {{ formatPercent(liveNodeProgress(node.id)!) }}%
+                  </template>
+                </span>
+              </div>
+
+              <div v-if="stepSubtitle(node)" class="text-xs text-ink-muted truncate">
+                {{ stepSubtitle(node) }}
+              </div>
+            </div>
           </button>
 
           <div class="flex flex-wrap items-center gap-2 shrink-0" @click.stop>
@@ -787,7 +970,7 @@ defineExpose({
               type="button"
               :data-testid="`edit-node-${node.id}`"
               :disabled="isRunning"
-              class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline text-xs text-ink-secondary hover:bg-surface-muted disabled:opacity-40"
+              class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline text-xs text-ink-secondary hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="toggleNodeEditor(node.id)"
             >
               <Edit3 class="w-3 h-3" />
@@ -800,7 +983,7 @@ defineExpose({
                 :data-testid="`move-up-${node.id}`"
                 :disabled="!canMoveWorkflowNode(draftNodes, idx, -1)"
                 :aria-label="t('taskDetail.moveUp')"
-                class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-surface-muted disabled:opacity-35"
+                class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @click="moveNode(idx, -1)"
               >
                 <ArrowUp class="w-3.5 h-3.5" />
@@ -810,7 +993,7 @@ defineExpose({
                 :data-testid="`move-down-${node.id}`"
                 :disabled="!canMoveWorkflowNode(draftNodes, idx, 1)"
                 :aria-label="t('taskDetail.moveDown')"
-                class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-surface-muted disabled:opacity-35"
+                class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @click="moveNode(idx, 1)"
               >
                 <ArrowDown class="w-3.5 h-3.5" />
@@ -819,7 +1002,7 @@ defineExpose({
                 type="button"
                 :data-testid="`delete-node-${node.id}`"
                 :aria-label="t('taskDetail.deleteNode')"
-                class="p-1.5 rounded-[8px] border border-hairline text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+                class="p-1.5 rounded-[8px] border border-hairline text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @click="removeNode(idx)"
               >
                 <Trash2 class="w-3.5 h-3.5" />
@@ -830,7 +1013,7 @@ defineExpose({
               type="button"
               :data-testid="`rerun-step-${idx}`"
               :disabled="isRunning || rerunning || Boolean(snapshotValidationError)"
-              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-40"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="handleRerunFromStep(idx)"
             >
               <RotateCcw class="w-3 h-3" />
@@ -857,7 +1040,7 @@ defineExpose({
         <!-- Inline Editable LLM Node Config -->
         <div
           v-if="node.llm_config && editingNodeId === node.id && !isRunning"
-          class="pt-3 border-t border-hairline space-y-3"
+          class="pt-3 border-t border-border-soft space-y-3"
           @click.stop
         >
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -866,7 +1049,7 @@ defineExpose({
               <input
                 v-model="node.name"
                 type="text"
-                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink"
+                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               />
             </label>
 
@@ -875,7 +1058,7 @@ defineExpose({
               <select
                 v-model="node.llm_config.io_mode"
                 :disabled="node.kind === 'smart_split'"
-                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink disabled:opacity-60"
+                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60"
               >
                 <option value="source_to_source">{{ t('presets.ioModes.source_to_source') }}</option>
                 <option value="source_to_target">{{ t('presets.ioModes.source_to_target') }}</option>
@@ -888,7 +1071,7 @@ defineExpose({
               <select
                 v-model="node.llm_config.strategy"
                 :disabled="node.kind === 'smart_split'"
-                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink disabled:opacity-60"
+                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60"
               >
                 <option value="single_pass">{{ t('presets.strategies.single_pass') }}</option>
                 <option value="two_pass_reflection">
@@ -904,7 +1087,7 @@ defineExpose({
               v-model="node.llm_config.prompt_template"
               :data-testid="`node-prompt-${node.id}`"
               rows="2"
-              class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-xs text-ink"
+              class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             />
           </label>
 
@@ -913,7 +1096,7 @@ defineExpose({
               <span class="text-xs font-medium text-ink-secondary">{{ t('presets.modelOverride') }}</span>
               <select
                 :value="node.llm_config.model_override_id ?? ''"
-                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink"
+                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @change="
                   node.llm_config.model_override_id =
                     ($event.target as HTMLSelectElement).value || null
@@ -934,7 +1117,7 @@ defineExpose({
                 step="0.1"
                 min="0"
                 max="2"
-                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs tabular-nums text-ink"
+                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] tabular-nums text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               />
             </label>
 
@@ -944,7 +1127,7 @@ defineExpose({
                 v-model.number="node.llm_config.batch_size"
                 type="number"
                 min="1"
-                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs tabular-nums text-ink"
+                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] tabular-nums text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               />
             </label>
 
@@ -954,7 +1137,7 @@ defineExpose({
                 v-model.number="node.llm_config.concurrency"
                 type="number"
                 min="1"
-                class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs tabular-nums text-ink"
+                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] tabular-nums text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               />
             </label>
           </div>
@@ -966,7 +1149,7 @@ defineExpose({
                 type="number"
                 min="1"
                 :value="node.llm_config.max_line_chars ?? ''"
-                class="w-24 rounded-[10px] border border-hairline bg-surface px-2.5 py-1 text-xs tabular-nums text-ink"
+                class="w-24 rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1 text-[13px] tabular-nums text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @input="setMaxLineChars(node, ($event.target as HTMLInputElement).value)"
               />
             </label>
@@ -986,7 +1169,7 @@ defineExpose({
         <div
           v-if="taskStore.selectedNodeId === node.id"
           data-testid="step-detail-panel"
-          class="pt-3 border-t border-hairline space-y-3"
+          class="pt-3 border-t border-border-soft space-y-3"
           @click.stop
         >
           <div class="flex items-center justify-between">
@@ -1020,33 +1203,33 @@ defineExpose({
                 v-if="activeStepRecord.model_used"
                 class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5"
               >
-                <div class="text-[11px] text-ink-muted">{{ t('taskDetail.stepDetail.modelUsed') }}</div>
-                <div class="text-xs font-medium text-ink truncate">{{ activeStepRecord.model_used }}</div>
+                <div class="text-xs text-ink-muted">{{ t('taskDetail.stepDetail.modelUsed') }}</div>
+                <div class="text-[13px] font-medium text-ink truncate">{{ activeStepRecord.model_used }}</div>
               </div>
 
               <div
                 v-if="activeStepRecord.backend_used"
                 class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5"
               >
-                <div class="text-[11px] text-ink-muted">{{ t('taskDetail.stepDetail.backendUsed') }}</div>
-                <div class="text-xs font-medium text-ink truncate">{{ activeStepRecord.backend_used }}</div>
+                <div class="text-xs text-ink-muted">{{ t('taskDetail.stepDetail.backendUsed') }}</div>
+                <div class="text-[13px] font-medium text-ink truncate">{{ activeStepRecord.backend_used }}</div>
               </div>
 
               <div class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5">
-                <div class="text-[11px] text-ink-muted">{{ t('taskDetail.stepDetail.duration') }}</div>
-                <div class="text-xs font-medium tabular-nums text-ink">
+                <div class="text-xs text-ink-muted">{{ t('taskDetail.stepDetail.duration') }}</div>
+                <div class="text-[13px] font-medium tabular-nums text-ink">
                   {{ formatStepDuration(activeStepRecord.duration_ms) }}
                 </div>
               </div>
 
               <div class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5">
-                <div class="text-[11px] text-ink-muted">{{ t('taskDetail.stepDetail.batches') }}</div>
-                <div class="text-xs font-medium tabular-nums text-ink">{{ activeStepRecord.batches }}</div>
+                <div class="text-xs text-ink-muted">{{ t('taskDetail.stepDetail.batches') }}</div>
+                <div class="text-[13px] font-medium tabular-nums text-ink">{{ activeStepRecord.batches }}</div>
               </div>
 
               <div class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5">
-                <div class="text-[11px] text-ink-muted">{{ t('taskDetail.stepDetail.retries') }}</div>
-                <div class="text-xs font-medium tabular-nums text-ink">{{ activeStepRecord.retries }}</div>
+                <div class="text-xs text-ink-muted">{{ t('taskDetail.stepDetail.retries') }}</div>
+                <div class="text-[13px] font-medium tabular-nums text-ink">{{ activeStepRecord.retries }}</div>
               </div>
             </div>
 
@@ -1125,17 +1308,20 @@ defineExpose({
             <!-- Cache path -->
             <div
               v-if="activeStepDetail?.cache_path || activeStepRecord?.output_cache_path"
-              class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[10px] border border-hairline bg-surface text-xs"
+              class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted/40 text-xs"
             >
               <div class="min-w-0 flex-1 truncate text-ink-secondary">
                 <span class="font-medium text-ink mr-1.5">{{ t('taskDetail.stepDetail.cachePath') }}:</span>
-                <span class="font-mono">
+                <span
+                  class="font-mono"
+                  :title="activeStepDetail?.cache_path || activeStepRecord?.output_cache_path || undefined"
+                >
                   {{ activeStepDetail?.cache_path || activeStepRecord?.output_cache_path }}
                 </span>
               </div>
               <button
                 type="button"
-                class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline text-[11px] font-medium text-ink-secondary hover:bg-surface-muted shrink-0"
+                class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @click="copyCachePath(activeStepDetail?.cache_path || activeStepRecord?.output_cache_path || '')"
               >
                 <Check
@@ -1157,7 +1343,7 @@ defineExpose({
             <div data-testid="step-diff-comparison" class="space-y-2">
               <div
                 v-if="diffStats.total > diffStats.shown"
-                class="text-[11px] text-ink-muted"
+                class="text-xs text-ink-muted"
               >
                 {{ t('taskDetail.stepDetail.diffTruncated', { shown: diffStats.shown, total: diffStats.total }) }}
               </div>
@@ -1169,9 +1355,9 @@ defineExpose({
                 {{ t('taskDetail.stepDetail.noDiffChanges') }}
               </div>
 
-              <div v-else class="max-h-72 overflow-y-auto rounded-[10px] border border-hairline divide-y divide-hairline">
+              <div v-else class="max-h-72 overflow-y-auto thin-scroll rounded-[10px] border border-hairline divide-y divide-border-soft">
                 <div
-                  class="grid text-[11px] font-medium text-ink-muted bg-surface-muted/70 px-3 py-1.5 sticky top-0"
+                  class="grid text-xs font-medium text-ink-muted bg-surface-muted/70 px-3 py-1.5 sticky top-0"
                   :class="diffStats.hasInput && diffStats.hasOutput ? 'grid-cols-2 gap-3' : 'grid-cols-1'"
                 >
                   <div v-if="diffStats.hasInput">{{ t('taskDetail.stepDetail.inputPreview') }}</div>
@@ -1181,12 +1367,12 @@ defineExpose({
                 <div
                   v-for="row in diffStats.rows"
                   :key="row.rowKey"
-                  class="grid px-3 py-2 text-xs bg-surface"
+                  class="grid px-3 py-2 text-[13px] bg-surface"
                   :class="diffStats.hasInput && diffStats.hasOutput ? 'grid-cols-2 gap-3' : 'grid-cols-1'"
                 >
                   <div v-if="diffStats.hasInput" class="space-y-0.5 min-w-0">
                     <template v-if="row.inputCue">
-                      <div class="text-[11px] text-ink-muted tabular-nums">
+                      <div class="text-xs text-ink-muted tabular-nums">
                         #{{ row.inputCue.id }}
                         · {{ formatCueTimestamp(row.inputCue.start_ms) }} → {{ formatCueTimestamp(row.inputCue.end_ms) }}
                       </div>
@@ -1201,7 +1387,7 @@ defineExpose({
 
                   <div v-if="diffStats.hasOutput" class="space-y-0.5 min-w-0">
                     <template v-if="row.outputCue">
-                      <div class="text-[11px] text-ink-muted tabular-nums">
+                      <div class="text-xs text-ink-muted tabular-nums">
                         #{{ row.outputCue.id }}
                         · {{ formatCueTimestamp(row.outputCue.start_ms) }} → {{ formatCueTimestamp(row.outputCue.end_ms) }}
                       </div>
@@ -1251,7 +1437,7 @@ defineExpose({
           <button
             type="button"
             data-testid="rerun-confirm-cancel"
-            class="px-3.5 py-2 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-surface-muted"
+            class="px-3.5 py-2 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="cancelOverwriteRerun"
           >
             {{ t('taskDetail.rerunConfirmCancel') }}
@@ -1259,7 +1445,7 @@ defineExpose({
           <button
             type="button"
             data-testid="rerun-confirm-proceed"
-            class="btn-accent px-4 py-2 text-xs font-semibold"
+            class="btn-accent px-4 py-2 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="confirmOverwriteRerun"
           >
             {{ t('taskDetail.rerunConfirmContinue') }}
@@ -1284,7 +1470,8 @@ defineExpose({
           <h3 class="text-sm font-semibold text-ink">{{ t('taskDetail.saveAsPreset') }}</h3>
           <button
             type="button"
-            class="p-1 rounded-[8px] text-ink-muted hover:text-ink hover:bg-surface-muted"
+            :aria-label="t('common.dismiss')"
+            class="p-1 rounded-[8px] text-ink-muted hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="presetModalOpen = false"
           >
             <X class="w-4 h-4" />
@@ -1297,14 +1484,14 @@ defineExpose({
             v-model="newPresetName"
             data-testid="new-preset-name-input"
             type="text"
-            class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
+            class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           />
         </label>
 
         <div class="flex items-center justify-end gap-2">
           <button
             type="button"
-            class="px-3 py-1.5 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-surface-muted"
+            class="px-3 py-1.5 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="presetModalOpen = false"
           >
             {{ t('common.cancel') }}
@@ -1313,7 +1500,7 @@ defineExpose({
             type="button"
             data-testid="confirm-save-preset-btn"
             :disabled="!newPresetName.trim() || savingPreset"
-            class="btn-accent px-4 py-1.5 text-xs font-semibold"
+            class="btn-accent px-4 py-1.5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="confirmSaveAsPreset"
           >
             {{ t('common.confirm') }}

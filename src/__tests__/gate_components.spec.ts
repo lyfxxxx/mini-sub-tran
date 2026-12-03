@@ -21,6 +21,7 @@ vi.mock('@tauri-apps/api/webview', () => ({
   }),
 }));
 import SidebarNav from '@/components/SidebarNav.vue';
+import CostSummaryPopover from '@/components/CostSummaryPopover.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
@@ -1508,5 +1509,193 @@ describe('UI redesign Task 4: TargetLanguageSelector, NewTaskView, BatchView & S
     const toast = batchWrapper.findComponent(ToastBanner);
     expect(toast.exists()).toBe(true);
     expect(toast.attributes('data-testid')).toBe('batch-export-notice');
+  });
+});
+
+describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable & StylePreviewPanel', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('TaskDetailView uses WorkspaceHeader, floating shadow-tab styling without var(--accent), and handles next-step from ProofreadTable', async () => {
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    await configStore.loadAll();
+    await appStore.refreshHistory();
+    appStore.openTask('task-1');
+
+    const wrapper = mount(TaskDetailView);
+    await flushPromises();
+
+    expect(wrapper.findComponent(WorkspaceHeader).exists()).toBe(true);
+    expect(wrapper.get('[data-testid="task-detail-title"]').text()).toBe('TED_Talk_Demo.mp4');
+
+    const tabs = wrapper.findAll('[role="tab"]');
+    expect(tabs).toHaveLength(3);
+
+    const pipelineTab = wrapper.get('[data-testid="tab-pipeline"]');
+    const proofreadTab = wrapper.get('[data-testid="tab-proofread"]');
+    const styleTab = wrapper.get('[data-testid="tab-style"]');
+
+    expect(pipelineTab.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(pipelineTab.classes()).toContain('bg-surface');
+    expect(pipelineTab.classes()).toContain('shadow-tab');
+    expect(pipelineTab.classes()).toContain('text-ink');
+    expect(proofreadTab.classes()).toContain('text-ink-muted');
+    expect(proofreadTab.classes()).not.toContain('shadow-tab');
+
+    await proofreadTab.trigger('click');
+    await flushPromises();
+    expect(proofreadTab.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(proofreadTab.classes()).toContain('bg-surface');
+    expect(proofreadTab.classes()).toContain('shadow-tab');
+
+    await wrapper.get('[data-testid="proofread-next-style-btn"]').trigger('click');
+    await flushPromises();
+    expect(styleTab.attributes('aria-selected')).toBe('true');
+    expect(styleTab.classes()).toContain('shadow-tab');
+    expect(wrapper.find('[data-testid="style-preview-stage"]').exists()).toBe(true);
+  });
+
+  it('PipelineStepList renders single expandable task-cost-header without duplicate CostSummaryPopover or raw node.kind pills', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(PipelineStepList);
+    await flushPromises();
+
+    const costHeaders = wrapper.findAll('[data-testid="task-cost-header"]');
+    expect(costHeaders).toHaveLength(1);
+    expect(wrapper.findComponent(CostSummaryPopover).exists()).toBe(false);
+
+    const costHeader = costHeaders[0];
+    expect(costHeader.find('[data-testid="task-cache-hit-rate"]').exists()).toBe(true);
+    const toggleBtn = costHeader.get('[data-testid="cost-breakdown-toggle"]');
+    expect(costHeader.find('[data-testid="cost-step-translate"]').exists()).toBe(false);
+
+    await toggleBtn.trigger('click');
+    await nextTick();
+    expect(costHeader.find('[data-testid="cost-step-translate"]').exists()).toBe(true);
+
+    const text = wrapper.text();
+    expect(text).not.toContain('extract_audio');
+    expect(text).not.toContain('llm_transform');
+    expect(text).not.toContain('smart_split');
+
+    await wrapper.get('[data-testid="task-global-context"]').setValue('Updated glossary');
+    await wrapper.get('[data-testid="save-snapshot-btn"]').trigger('click');
+    await flushPromises();
+    const toast = wrapper.findComponent(ToastBanner);
+    expect(toast.exists()).toBe(true);
+    expect(toast.text()).toContain(useI18n().t('taskDetail.snapshotSaved'));
+  });
+
+  it('ProofreadTable exposes proofread-next-style-btn emitting next-step, avoids fixed h-[600px], and bounds 10k cue DOM rows', async () => {
+    const cues = Array.from({ length: 10_000 }, (_, i) => ({
+      id: i + 1,
+      start_ms: i * 1000,
+      end_ms: i * 1000 + 800,
+      source_text: `Source ${i + 1}`,
+      target_text: `译文 ${i + 1}`,
+      words: null,
+    }));
+
+    const wrapper = mount(ProofreadTable, { props: { cues } });
+    await flushPromises();
+    await nextTick();
+
+    const rows = wrapper.findAll('[data-testid="cue-row"]');
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.length).toBeLessThan(80);
+
+    const scrollContainer = wrapper.get('[data-testid="proofread-scroll-container"]');
+    expect(scrollContainer.classes()).not.toContain('h-[600px]');
+    expect(scrollContainer.classes()).toContain('flex-1');
+
+    const nextBtn = wrapper.get('[data-testid="proofread-next-style-btn"]');
+    await nextBtn.trigger('click');
+    expect(wrapper.emitted('next-step')).toHaveLength(1);
+  });
+
+  it('StylePreviewPanel clamps previewScale in jsdom 0-width / null media_probe, removes duplicate template pills, and groups export controls', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(StylePreviewPanel);
+    await flushPromises();
+
+    // jsdom reports width = 0; fontSize must remain finite and > 8px
+    const primaryLine = wrapper.get('[data-testid="preview-primary-line"]').element as HTMLElement;
+    const fontPx = Number.parseFloat(primaryLine.style.fontSize);
+    expect(Number.isFinite(fontPx)).toBe(true);
+    expect(fontPx).toBeGreaterThan(8);
+
+    // No duplicate pill buttons; keep select + all 5 export buttons
+    expect(wrapper.findAll('[data-testid^="style-template-pill-"]')).toHaveLength(0);
+    expect(wrapper.find('[data-testid="style-template-select"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-srt-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-ass-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-soft-mkv-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-soft-mp4-btn"]').exists()).toBe(true);
+
+    const hardBtn = wrapper.get('[data-testid="export-hard-mp4-btn"]');
+    expect(hardBtn.classes()).toContain('btn-accent');
+    expect(wrapper.get('[data-testid="precise-preview-btn"]').classes()).not.toContain('btn-accent');
+
+    // Also verify null media_probe and narrow ResizeObserver width clamp (>= 0.25)
+    const origResizeObserver = globalThis.ResizeObserver;
+    const resizeState: {
+      cb: ((entries: Array<{ contentRect: { width: number } }>) => void) | null;
+    } = { cb: null };
+    globalThis.ResizeObserver = class {
+      constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) {
+        resizeState.cb = cb;
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const taskNoProbe = cloneData(taskStore.activeTaskDetail!.task);
+      taskNoProbe.media_probe = null;
+      const wrapper2 = mount(StylePreviewPanel, {
+        props: {
+          task: taskNoProbe,
+          cues: taskStore.activeProofreadDoc!.doc.cues,
+        },
+      });
+      await flushPromises();
+
+      expect(resizeState.cb).not.toBeNull();
+      // Trigger tiny width (100px / 1920px < 0.25) -> clamped to 0.25 -> 52 * 0.25 = 13px > 8px
+      resizeState.cb!([{ contentRect: { width: 100 } }]);
+      await nextTick();
+      const clampedPx = Number.parseFloat(
+        (wrapper2.get('[data-testid="preview-primary-line"]').element as HTMLElement).style.fontSize,
+      );
+      expect(Number.isFinite(clampedPx)).toBe(true);
+      expect(clampedPx).toBeGreaterThanOrEqual(13);
+
+      // Trigger width = 0 -> falls back safely to 0.48 -> > 20px
+      resizeState.cb!([{ contentRect: { width: 0 } }]);
+      await nextTick();
+      const zeroFallbackPx = Number.parseFloat(
+        (wrapper2.get('[data-testid="preview-primary-line"]').element as HTMLElement).style.fontSize,
+      );
+      expect(Number.isFinite(zeroFallbackPx)).toBe(true);
+      expect(zeroFallbackPx).toBeGreaterThan(20);
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver;
+    }
   });
 });
