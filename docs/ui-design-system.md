@@ -365,3 +365,47 @@
 - [ ] **字号与大小写纪律**：核心界面无 `< 12px` 文字，正文严格保持 3+1 级阶梯，数字统一 `tabular-nums`，无 `ALL CAPS` 微标签。
 - [ ] **零内部噪音与套娃**：无 `extract_audio` / `llm_transform` / `software_libx264` 等内部枚举胶囊，无嵌套卡片套娃。
 - [ ] **动效与测试门禁**：零 `transition-all`，包含 `prefers-reduced-motion`，且 `pnpm.cmd test:unit`、`src/__tests__/gate_components.spec.ts` 与 `e2e/gates.spec.ts` 全量通过。
+
+---
+
+## 8. 可量化门禁指标与豁免规则（G3-UI）
+
+为保证本规范长期可执行、可回归，仓库通过三层自动化门禁（`G3-UI`）进行刚性校验：
+
+### 8.1 静态源码门禁（`scripts/check-ui-standards.mjs` → `pnpm.cmd check:ui`）
+
+| 指标 | 检查范围 | 量化约束 | 说明与修复方向 |
+| :--- | :--- | :--- | :--- |
+| `UI-Q1` | `src/**/*.{vue,css}` | `< 12px` 字号类计数 `=== 0` | 禁止 `text-[10px]`、`text-[11px]` 及任意 `< 12px` / `< 0.75rem` 字号类，收敛至 `12px / 13px / 14px / 16px`（`<h1>` 独立 `20px`） |
+| `UI-Q2` | `src/**/*.{vue,css}` | `transition-all` / `transition: all` 计数 `=== 0` | 改为精确属性过渡（如 `transition-[background-color,border-color,color]` 或 `transition-[width]`） |
+| `UI-Q3` | `src/**/*.vue` 模板 | `uppercase` 与 `tracking-wide*` 计数 `=== 0` | 统一使用 Sentence case；合法 Hex 输入框豁免见 §8.4 |
+| `UI-Q4` | `src/styles/theme.css` | 必须存在且包含 `@media (prefers-reduced-motion: reduce)` 及全部 12 项核心 Token | 必需 Token：`--bg-app`、`--bg-sidebar`、`--bg-surface`、`--bg-surface-muted`、`--bg-input`、`--bg-hover`、`--active-bg`、`--active-fg`、`--accent-text`、`--border-hairline`、`--border-soft`、`--shadow-tab` |
+| `UI-Q5` | `SidebarNav.vue` 及含 `role="tab"` 的 Vue 模板 | `backgroundColor: 'var(--accent)'` 选中填充计数 `=== 0` | 导航与列表改用 `bg-active-bg text-active-fg`，Tab 改用 `bg-surface shadow-tab` |
+| `UI-Q6` | `PipelineStepList.vue` / `WorkflowPresetsView.vue` 模板、`src/locales/*.json` | 模板中 `{{ node.kind }}` 计数 `=== 0`；Locale 中 `模拟模式` / `mock mode` 计数 `=== 0` | 使用语义化步骤标题与真实产品提示文案 |
+
+### 8.2 单元测试量化门禁（Vitest）
+
+| 指标 | 测试文件 | 量化约束 |
+| :--- | :--- | :--- |
+| `UI-Q7` | `src/__tests__/theme.spec.ts` | 全部 6 个 `ACCENT_PRESETS` 与亮/暗极端色（`#FACC15`、`#E5E7EB`、`#FFFFFF`、`#000000`）在 Light（对 `#FFFFFF`）与 Dark（对 `#2C2C2E`）下 `--accent-text` 对比度 `>= 4.5:1` |
+| `UI-Q8` | `src/__tests__/ui_gate.spec.ts` | 校验 `runUiStandardsCheck` 对 `UI-Q1 ~ UI-Q6` 违规样本、合规样本、`ui-gate-allow` 豁免及 Windows `\` 路径的精确判定 |
+
+### 8.3 Playwright E2E 运行时量化门禁（`e2e/gates.spec.ts`）
+
+| 指标 | 检查对象 | 量化约束 |
+| :--- | :--- | :--- |
+| `UI-Q9` | 核心视图主工作区（`main` 内） | 单屏可见 `.btn-accent` 数量 `<= 1` |
+| `UI-Q10` | `1280×800` 与 `1920×1080` 视口 | `document.documentElement.scrollWidth <= window.innerWidth`（零水平溢出） |
+| `UI-Q11` | 多语言切换与可见文本 | 切换 `zh-CN` / `en-US` / `ja-JP` 时 `<html lang>` 同步更新，且常规可见文本计算字号 `>= 12px` |
+
+### 8.4 显式单行豁免格式（`ui-gate-allow`）
+
+仅允许对技术性十六进制色值输入框的 `uppercase` 样式使用单行显式豁免注释（同行尾或紧邻上一行均可）：
+
+```html
+<!-- ui-gate-allow: hex-uppercase -->
+<input class="w-24 font-mono uppercase" ... />
+```
+
+禁止为 `UI-Q1`（`< 12px` 字号）、`UI-Q2`（`transition-all`）、`UI-Q4`、`UI-Q5`、`UI-Q6` 添加豁免标记。
+
