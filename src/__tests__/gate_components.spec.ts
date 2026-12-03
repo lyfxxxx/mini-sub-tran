@@ -1699,3 +1699,213 @@ describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable &
     }
   });
 });
+
+describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSummaryPopover', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('ModelsEnginesView hides Set Active and renders empty-state guidance when asrProviders is empty, opening form on Add', async () => {
+    const base = createMockApiClient();
+    const saveSettingsSpy = vi.spyOn(base, 'saveSettings');
+    setApiClient({
+      ...base,
+      listProviders: async () => {
+        const providers = await base.listProviders();
+        return {
+          ...providers,
+          asr_providers: [],
+        };
+      },
+    });
+
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(ModelsEnginesView);
+    await flushPromises();
+
+    expect(wrapper.findComponent(WorkspaceHeader).exists()).toBe(true);
+    const llmTab = wrapper.get('[data-testid="models-tab-llm"]');
+    expect(llmTab.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(llmTab.classes()).toContain('bg-surface');
+    expect(llmTab.classes()).toContain('shadow-tab');
+
+    await wrapper.get('[data-testid="models-tab-cloud-asr"]').trigger('click');
+    await nextTick();
+
+    const setActiveLabel = useI18n().t('models.setActive');
+    const setActiveButtons = wrapper
+      .findAll('button')
+      .filter((btn) => btn.text().includes(setActiveLabel));
+    expect(setActiveButtons).toHaveLength(0);
+    expect(wrapper.find('[data-testid="set-active-asr-btn"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain(useI18n().t('models.emptyAsrProviders'));
+    expect(wrapper.find('[data-testid="asr-provider-name"]').exists()).toBe(false);
+    expect(saveSettingsSpy).not.toHaveBeenCalled();
+
+    await wrapper.get('[data-testid="add-asr-provider-btn"]').trigger('click');
+    await nextTick();
+
+    expect(wrapper.find('[data-testid="asr-provider-name"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="set-active-asr-btn"]').exists()).toBe(false);
+  });
+
+  it('ModelsEnginesView engines tab renders localized encoder names, collapsible SHA-256, and zero mock-mode phrasing', async () => {
+    const base = createMockApiClient();
+    setApiClient({
+      ...base,
+      getEngineStatus: async () => ({
+        ...(await base.getEngineStatus()),
+        available_encoders: ['nvenc', 'qsv', 'amf', 'video_toolbox', 'vaapi', 'software_libx264'],
+      }),
+    });
+
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(ModelsEnginesView);
+    await flushPromises();
+
+    await wrapper.get('[data-testid="models-tab-engines"]').trigger('click');
+    await nextTick();
+
+    const text = wrapper.text();
+    expect(text).toContain(useI18n().t('models.encoders.software_libx264'));
+    expect(text).toContain(useI18n().t('models.encoders.nvenc'));
+    expect(text).toContain(useI18n().t('models.encoders.video_toolbox'));
+    expect(text).not.toContain('software_libx264');
+    expect(text).not.toMatch(/模拟模式|mock mode/i);
+
+    const details = wrapper.find('details');
+    expect(details.exists()).toBe(true);
+    expect(details.text()).toContain(useI18n().t('models.advancedSha256'));
+    expect(details.find('[data-testid="asset-sha256-input"]').exists()).toBe(true);
+    expect(wrapper.find('[title="/mock/bin/ffmpeg"]').exists()).toBe(true);
+    expect(wrapper.find('[title="/mock/bin/ffprobe"]').exists()).toBe(true);
+  });
+
+  it('WorkflowPresetsView uses WorkspaceHeader, bg-active-bg selection, ToastBanner, and hides raw node.kind pills', async () => {
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(WorkflowPresetsView);
+    await flushPromises();
+
+    const header = wrapper.findComponent(WorkspaceHeader);
+    expect(header.exists()).toBe(true);
+    expect(header.find('[data-testid="create-preset-btn"]').exists()).toBe(true);
+
+    const selectedItem = wrapper.get('[data-testid="preset-item-preset-default"]');
+    expect(selectedItem.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(selectedItem.classes()).toContain('bg-active-bg');
+    expect(selectedItem.classes()).toContain('text-active-fg');
+
+    const text = wrapper.text();
+    expect(text).not.toContain('extract_audio');
+    expect(text).not.toContain('llm_transform');
+    expect(text).not.toContain('smart_split');
+    expect(text).toContain(useI18n().t('workflow.node.extract_audio'));
+    expect(text).toContain(useI18n().t('workflow.node.translate'));
+
+    const translateToggle = wrapper
+      .get('[data-testid="preset-node-translate"]')
+      .get('button[aria-expanded]');
+    expect(translateToggle.attributes('aria-expanded')).toBe('false');
+    await translateToggle.trigger('click');
+    await nextTick();
+    expect(translateToggle.attributes('aria-expanded')).toBe('true');
+
+    await wrapper.get('[data-testid="duplicate-preset-btn"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="save-preset-btn"]').trigger('click');
+    await flushPromises();
+
+    const toast = wrapper.findComponent(ToastBanner);
+    expect(toast.exists()).toBe(true);
+    expect(toast.text()).toContain(useI18n().t('presets.savedToast'));
+  });
+
+  it('CostSummaryPopover renders badges and hints without sub-12px font classes', async () => {
+    const wrapper = mount(CostSummaryPopover, {
+      props: {
+        summary: {
+          stage: 'pre_run',
+          steps: [
+            {
+              node_id: 'translate',
+              node_name: 'Translate',
+              price_state: { kind: 'estimated_range', min: 0.01, max: 0.02 },
+              currency: 'usd',
+              estimated_tokens_min: 100,
+              estimated_tokens_max: 200,
+              usage: null,
+              actual_cost: null,
+              cache_hit_rate: 0.25,
+              cache_savings: null,
+            },
+          ],
+          total_usage: {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: null,
+            reasoning_tokens: null,
+          },
+          overall_cache_hit_rate: null,
+          totals_by_currency: [
+            {
+              currency: 'usd',
+              estimated_min: 0.01,
+              estimated_max: 0.02,
+              actual_spent: 0,
+              cache_savings: 0,
+            },
+          ],
+          has_unconfigured_pricing: true,
+        },
+        defaultExpanded: true,
+      },
+    });
+
+    expect(wrapper.html()).not.toContain('text-[11px]');
+    expect(wrapper.html()).not.toContain('text-[10px]');
+
+    await wrapper.setProps({
+      summary: {
+        stage: 'final',
+        steps: [
+          {
+            node_id: 'asr',
+            node_name: 'Speech Recognition',
+            price_state: { kind: 'local_free' },
+            currency: null,
+            estimated_tokens_min: null,
+            estimated_tokens_max: null,
+            usage: null,
+            actual_cost: 0,
+            cache_hit_rate: null,
+            cache_savings: null,
+          },
+        ],
+        total_usage: {
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          cached_tokens: null,
+          reasoning_tokens: null,
+        },
+        overall_cache_hit_rate: null,
+        totals_by_currency: [],
+        has_unconfigured_pricing: false,
+      },
+    });
+
+    expect(wrapper.find('[data-testid="cost-local-free-badge"]').exists()).toBe(true);
+    expect(wrapper.html()).not.toContain('text-[11px]');
+    expect(wrapper.html()).not.toContain('text-[10px]');
+  });
+});

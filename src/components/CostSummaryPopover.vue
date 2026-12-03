@@ -101,21 +101,21 @@ function formatStepTokens(step: StepCostSummary): string | null {
           <span
             v-if="summary"
             data-testid="cost-stage-badge"
-            class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-accent-soft text-ink"
+            class="text-xs font-medium px-2 py-0.5 rounded-full bg-accent-soft text-accent-text"
           >
             {{ t(`cost.stage.${summary.stage}`) }}
           </span>
           <span
             v-if="summary?.has_unconfigured_pricing"
             data-testid="cost-unconfigured-badge"
-            class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300"
+            class="text-xs font-medium px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300"
           >
             {{ t('cost.unconfigured') }}
           </span>
           <span
             v-else-if="summary && allStepsLocalFree"
             data-testid="cost-local-free-badge"
-            class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+            class="text-xs font-medium px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
           >
             {{ t('cost.localFree') }}
           </span>
@@ -194,7 +194,7 @@ function formatStepTokens(step: StepCostSummary): string | null {
         <p
           v-if="summary?.has_unconfigured_pricing"
           data-testid="cost-unconfigured-hint"
-          class="text-[11px] leading-relaxed text-amber-700 dark:text-amber-300"
+          class="text-xs leading-relaxed text-amber-700 dark:text-amber-300"
         >
           {{ t('cost.unconfiguredHint') }}
         </p>
@@ -229,7 +229,7 @@ function formatStepTokens(step: StepCostSummary): string | null {
           <span class="font-medium text-ink truncate">{{ stepDisplayName(step) }}</span>
           <span
             v-if="step.cache_hit_rate !== null"
-            class="text-[11px] text-emerald-600 dark:text-emerald-400 tabular-nums shrink-0"
+            class="text-xs text-emerald-600 dark:text-emerald-400 tabular-nums shrink-0"
           >
             {{ t('cost.cacheHit', { percent: formatPercent(step.cache_hit_rate) }) }}
           </span>
