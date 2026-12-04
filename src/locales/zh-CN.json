@@ -488,6 +488,11 @@
       "default": "默认精翻",
       "reflection": "高质量反思精翻"
     },
+    "presetDesc": {
+      "fast": "提取音频并语音识别后直接单轮直译。",
+      "default": "智能断句 + 原文文本纠错 + 标准单轮翻译。",
+      "reflection": "智能断句 + 原文文本纠错 + 两轮反思精翻。"
+    },
     "node": {
       "extract_audio": "音频提取",
       "asr": "语音识别 (ASR)",

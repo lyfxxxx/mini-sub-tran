@@ -1,6 +1,7 @@
 import type {
   Currency,
   CurrencyAmount,
+  HardwareEncoder,
   NodeStatus,
   PipelineNode,
   TaskCostSummary,
@@ -143,6 +144,31 @@ const STATUS_TONE_CLASSES: Record<TaskStatus | NodeStatus, string> = {
 
 export function statusBadgeClass(status: TaskStatus | NodeStatus): string {
   return STATUS_TONE_CLASSES[status] ?? STATUS_TONE_CLASSES.pending;
+}
+
+const KNOWN_ENCODER_KEYS = new Set([
+  'nvenc',
+  'qsv',
+  'amf',
+  'videotoolbox',
+  'video_toolbox',
+  'vaapi',
+  'software_libx264',
+]);
+
+/**
+ * Formats a hardware or software H.264 encoder value into a localized label.
+ */
+export function formatEncoderLabel(
+  t: (key: string) => string,
+  enc: HardwareEncoder,
+): string {
+  const raw = typeof enc === 'string' ? enc : enc.custom;
+  const normalized = raw.trim().toLowerCase();
+  if (KNOWN_ENCODER_KEYS.has(normalized)) {
+    return t(`models.encoders.${normalized}`);
+  }
+  return raw;
 }
 
 const BUILTIN_NODE_I18N_KEYS: Record<string, string> = {

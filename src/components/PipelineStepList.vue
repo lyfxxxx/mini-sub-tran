@@ -281,7 +281,10 @@ function stepSubtitle(node: PipelineNode): string {
       return [run.backend_used, run.model_used].filter(Boolean).join(' · ');
     }
     if (configStore.settings.active_asr_mode === 'local') {
-      return `${t('models.asrModes.local')} · ${configStore.settings.local_asr.model_name}`;
+      const modelName = configStore.settings.local_asr.model_name.trim();
+      return modelName
+        ? `${t('models.asrModes.local')} · ${modelName}`
+        : t('models.asrModes.local');
     }
     return t('models.asrModes.cloud');
   }

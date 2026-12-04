@@ -227,7 +227,16 @@ function statusDotClass(status: TaskStatus): string {
               >
                 <span class="text-[13px] font-medium truncate">{{ child.title }}</span>
                 <span class="flex items-center justify-between gap-1 text-xs">
-                  <span class="opacity-75 truncate tabular-nums">{{ formatLangPair(child) }}</span>
+                  <span
+                    class="truncate tabular-nums"
+                    :class="
+                      appStore.activeView === 'task-detail' && appStore.selectedTaskId === child.id
+                        ? ''
+                        : 'text-ink-secondary'
+                    "
+                  >
+                    {{ formatLangPair(child) }}
+                  </span>
                   <span
                     class="inline-flex items-center shrink-0"
                     :title="t(`status.${child.status}`)"
@@ -262,7 +271,16 @@ function statusDotClass(status: TaskStatus): string {
               <span class="text-[13px] font-medium truncate">{{ entry.item.title }}</span>
             </span>
             <span class="flex items-center justify-between gap-2 text-xs">
-              <span class="opacity-75 truncate tabular-nums">{{ formatLangPair(entry.item) }}</span>
+              <span
+                class="truncate tabular-nums"
+                :class="
+                  appStore.activeView === 'task-detail' && appStore.selectedTaskId === entry.item.id
+                    ? ''
+                    : 'text-ink-secondary'
+                "
+              >
+                {{ formatLangPair(entry.item) }}
+              </span>
               <span
                 class="inline-flex items-center shrink-0"
                 :title="t(`status.${entry.item.status}`)"

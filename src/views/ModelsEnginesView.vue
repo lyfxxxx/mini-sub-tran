@@ -18,7 +18,6 @@ import type {
   AsrProviderDto,
   AssetKind,
   Currency,
-  HardwareEncoder,
   LlmModelConfig,
   LlmProviderDto,
   LocalAsrBackend,
@@ -28,7 +27,7 @@ import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
-import { formatPercent } from '@/utils/format';
+import { formatEncoderLabel, formatPercent } from '@/utils/format';
 import { cloneData } from '@/utils/workflow';
 
 type ModelsTab = 'llm' | 'cloud_asr' | 'local_asr' | 'engines';
@@ -40,30 +39,11 @@ const modelTabs: Array<{ id: ModelsTab; testId: string; labelKey: string }> = [
   { id: 'engines', testId: 'models-tab-engines', labelKey: 'models.tabs.engines' },
 ];
 
-const KNOWN_ENCODER_KEYS = new Set([
-  'nvenc',
-  'qsv',
-  'amf',
-  'videotoolbox',
-  'video_toolbox',
-  'vaapi',
-  'software_libx264',
-]);
-
 const { t, translateCoreError } = useI18n();
 const appStore = useAppStore();
 const configStore = useConfigStore();
 
 const activeTab = ref<ModelsTab>('llm');
-
-function formatEncoderLabel(enc: HardwareEncoder): string {
-  const raw = typeof enc === 'string' ? enc : enc.custom;
-  const normalized = raw.trim().toLowerCase();
-  if (KNOWN_ENCODER_KEYS.has(normalized)) {
-    return t(`models.encoders.${normalized}`);
-  }
-  return raw;
-}
 
 // ---------------- LLM Providers ----------------
 interface LlmModelForm {
@@ -564,9 +544,16 @@ const localAssetKind = ref<string>('ffmpeg');
 const localAssetPath = ref<string>('');
 const expectedSha256 = ref<string>('');
 const sha256Error = ref<string | null>(null);
+const sha256Expanded = ref(false);
 const downloading = ref(false);
 const assetNotice = ref<string | null>(null);
 const activeDownloadId = ref<string | null>(null);
+
+watch(sha256Error, (err) => {
+  if (err) {
+    sha256Expanded.value = true;
+  }
+});
 
 watch(
   () => configStore.settings,
@@ -689,10 +676,12 @@ async function triggerDownloadAsset(
   const trimmedSha = expectedSha256.value.trim().toLowerCase();
   if (trimmedSha.length > 0 && !SHA256_RE.test(trimmedSha)) {
     sha256Error.value = t('models.sha256InvalidError');
+    sha256Expanded.value = true;
     return;
   }
   if (!trimmedSha && !isMockRuntime()) {
     sha256Error.value = t('models.sha256InvalidError');
+    sha256Expanded.value = true;
     return;
   }
 
@@ -1512,7 +1501,7 @@ async function importManualAsset(): Promise<void> {
               :key="typeof enc === 'string' ? enc : enc.custom"
               class="px-2.5 py-0.5 rounded-full bg-surface-muted border border-hairline text-ink"
             >
-              {{ formatEncoderLabel(enc) }}
+              {{ formatEncoderLabel(t, enc) }}
             </span>
             <span
               v-if="configStore.engineStatus.available_encoders.length === 0"
@@ -1525,7 +1514,8 @@ async function importManualAsset(): Promise<void> {
           <div class="space-y-3 pt-2 border-t border-border-soft">
             <details
               class="rounded-[10px] border border-border-soft bg-surface-muted/40 px-3 py-2"
-              :open="Boolean(sha256Error || expectedSha256)"
+              :open="sha256Expanded"
+              @toggle="sha256Expanded = ($event.target as HTMLDetailsElement).open"
             >
               <summary
                 data-testid="advanced-sha256-toggle"
@@ -1767,7 +1757,7 @@ async function importManualAsset(): Promise<void> {
 
             <button
               type="button"
-              class="btn-accent px-4 py-2 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              class="px-4 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="importManualAsset"
             >
               {{ t('models.localAssetImportBtn') }}

@@ -37,9 +37,20 @@ const DEFAULT_PROMPT_BY_ID: Record<string, string> = {
     'Translate each subtitle cue into {{target_language}} with faithful terminology, then critique and polish phrasing for natural subtitle readability. {{context}}',
 };
 
+const PRESET_DESC_KEYS: Record<string, string> = {
+  'workflow.preset.fast': 'workflow.presetDesc.fast',
+  'workflow.preset.default': 'workflow.presetDesc.default',
+  'workflow.preset.reflection': 'workflow.presetDesc.reflection',
+};
+
 const { t, translateBuiltinName } = useI18n();
 const appStore = useAppStore();
 const configStore = useConfigStore();
+
+function translatePresetDescription(preset: WorkflowPreset): string {
+  const descKey = preset.i18n_key ? PRESET_DESC_KEYS[preset.i18n_key] : undefined;
+  return translateBuiltinName(descKey ?? null, preset.description ?? '');
+}
 
 const selectedPresetId = ref<string>('preset-default');
 const draft = ref<WorkflowPreset | null>(null);
@@ -126,6 +137,7 @@ function duplicateCurrentPreset(): void {
     ...cloneData(draft.value),
     id: `preset-custom-${Date.now()}`,
     name: `${translateBuiltinName(draft.value.i18n_key, draft.value.name)} (Copy)`,
+    description: translatePresetDescription(draft.value),
     i18n_key: null,
     is_builtin: false,
     created_at: new Date().toISOString(),
@@ -260,7 +272,7 @@ async function deleteCurrentPreset(): Promise<void> {
         <button
           type="button"
           data-testid="create-preset-btn"
-          class="btn-accent inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold shadow-clarity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg shadow-clarity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           @click="createBlankPreset"
         >
           <Plus class="w-4 h-4" />
@@ -311,11 +323,11 @@ async function deleteCurrentPreset(): Promise<void> {
               </span>
             </div>
             <p
-              v-if="preset.description"
+              v-if="translatePresetDescription(preset)"
               class="text-xs line-clamp-2"
               :class="draft?.id === preset.id ? 'opacity-90' : 'text-ink-secondary'"
             >
-              {{ preset.description }}
+              {{ translatePresetDescription(preset) }}
             </p>
           </button>
         </div>
@@ -406,11 +418,16 @@ async function deleteCurrentPreset(): Promise<void> {
               <label class="block space-y-1">
                 <span class="text-xs font-medium text-ink-secondary">{{ t('presets.presetDescription') }}</span>
                 <input
-                  v-model="draft.description"
+                  :value="draft.is_builtin ? translatePresetDescription(draft) : (draft.description ?? '')"
                   data-testid="preset-description-input"
                   type="text"
                   :disabled="draft.is_builtin"
                   class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-65"
+                  @input="
+                    if (draft && !draft.is_builtin) {
+                      draft.description = ($event.target as HTMLInputElement).value;
+                    }
+                  "
                 />
               </label>
             </div>

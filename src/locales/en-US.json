@@ -83,7 +83,7 @@
   },
   "batch": {
     "title": "Batch Queue",
-    "subtitle": "Tasks pause at awaiting_review after LLM steps; inspect any item or batch-export together",
+    "subtitle": "Tasks pause at Awaiting Review after LLM steps; inspect any item or batch-export together",
     "summaryCost": "Batch Estimated Total",
     "actualSpent": "Actual Spent",
     "totalTokens": "Total Tokens",
@@ -487,6 +487,11 @@
       "fast": "Fast Translate",
       "default": "Standard Refine",
       "reflection": "High-Quality Reflection"
+    },
+    "presetDesc": {
+      "fast": "Extract audio, transcribe, and translate directly in a single pass.",
+      "default": "Smart split + source proofreading + single-pass translation.",
+      "reflection": "Smart split + source proofreading + two-pass reflection translation."
     },
     "node": {
       "extract_audio": "Extract Audio",

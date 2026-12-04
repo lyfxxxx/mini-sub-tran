@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   BookmarkPlus,
   Download,
@@ -23,7 +23,7 @@ import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { useTaskStore } from '@/stores/useTaskStore';
-import { formatCueTimestamp } from '@/utils/format';
+import { formatCueTimestamp, formatEncoderLabel } from '@/utils/format';
 import { cloneData, generateClientId } from '@/utils/workflow';
 
 const DEFAULT_PREVIEW_SCALE = 0.48;
@@ -149,6 +149,10 @@ watch(
   },
   { immediate: true, flush: 'post' },
 );
+
+onActivated(() => {
+  updateStageWidth(previewStageRef.value);
+});
 
 onBeforeUnmount(() => {
   stageResizeObserver?.disconnect();
@@ -884,7 +888,7 @@ const trackSections = computed<
                 v-if="job.encoder"
                 class="text-xs px-2 py-0.5 rounded-full bg-surface border border-hairline text-ink-secondary"
               >
-                {{ typeof job.encoder === 'string' ? job.encoder : job.encoder.custom }}
+                {{ formatEncoderLabel(t, job.encoder) }}
               </span>
             </div>
 

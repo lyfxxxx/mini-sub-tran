@@ -57,6 +57,7 @@ const hasUnsavedChanges = computed(() => {
   const draftConcurrency = Math.max(1, Number(draft.cloud_concurrency) || 1);
   const draftRate = normalizeUsdRate(draft.usd_to_cny_rate);
   return (
+    draft.default_target_language.trim() !== saved.default_target_language ||
     draftExportDir !== savedExportDir ||
     draft.default_export_format !== saved.default_export_format ||
     draftConcurrency !== saved.cloud_concurrency ||

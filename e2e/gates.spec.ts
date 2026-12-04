@@ -307,14 +307,40 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
       viewName: string,
       viewport: { width: number; height: number },
     ): Promise<void> {
-      const metrics = await page.evaluate(() => ({
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-      }));
+      const metrics = await page.evaluate(() => {
+        const containerChecks = ['aside', 'main', 'main > div'].map((selector) => {
+          const els = Array.from(document.querySelectorAll(selector));
+          return {
+            selector,
+            count: els.length,
+            overflows: els
+              .map((el) => ({
+                scrollWidth: el.scrollWidth,
+                clientWidth: el.clientWidth,
+              }))
+              .filter((m) => m.scrollWidth > m.clientWidth + 1),
+          };
+        });
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          containerChecks,
+        };
+      });
       expect(
         metrics.scrollWidth,
         `UI-Q10 horizontal overflow on ${viewName} at ${viewport.width}x${viewport.height}`,
       ).toBeLessThanOrEqual(metrics.innerWidth);
+      for (const check of metrics.containerChecks) {
+        expect(
+          check.count,
+          `UI-Q10 missing container ${check.selector} on ${viewName}`,
+        ).toBeGreaterThan(0);
+        expect(
+          check.overflows,
+          `UI-Q10 horizontal overflow inside ${check.selector} on ${viewName} at ${viewport.width}x${viewport.height}`,
+        ).toEqual([]);
+      }
     }
 
     async function assertReadableFontSizes(contextLabel: string): Promise<void> {
@@ -337,7 +363,8 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
             tag !== 'option' &&
             tag !== 'optgroup' &&
             !current.closest('svg') &&
-            !current.closest('.sr-only')
+            !current.closest('.sr-only') &&
+            !current.closest('[data-testid="style-preview-stage"]')
           ) {
             const hasDirectText = Array.from(current.childNodes).some(
               (node) => node.nodeType === Node.TEXT_NODE && (node.textContent ?? '').trim().length > 0,
@@ -373,12 +400,31 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
       expect(undersized, `UI-Q11 undersized text (< 12px) on ${contextLabel}`).toEqual([]);
     }
 
+    // Seed a batch once so BatchView can be traversed across both viewports
+    await page.getByTestId('nav-new-task').click();
+    await page.getByTestId('media-file-input').setInputFiles([
+      { name: 'gate_batch_a.mp4', mimeType: 'video/mp4', buffer: Buffer.from('mock-a') },
+      { name: 'gate_batch_b.mp4', mimeType: 'video/mp4', buffer: Buffer.from('mock-b') },
+    ]);
+    await expect(page.getByTestId('selected-file-0')).toBeVisible();
+    await expect(page.getByTestId('selected-file-1')).toBeVisible();
+    await page.getByTestId('start-tasks-btn').click();
+    await expect(page.getByTestId('batch-cost-summary')).toBeVisible();
+    await expect(page.locator('[data-testid^="history-batch-"]').first()).toBeVisible();
+
     const coreViews: Array<{ name: string; navigate: () => Promise<void> }> = [
       {
         name: 'new-task',
         navigate: async () => {
           await page.getByTestId('nav-new-task').click();
           await expect(page.getByTestId('start-tasks-btn')).toBeVisible();
+        },
+      },
+      {
+        name: 'batch',
+        navigate: async () => {
+          await page.locator('[data-testid^="history-batch-"]').first().click();
+          await expect(page.getByTestId('batch-cost-summary')).toBeVisible();
         },
       },
       {
@@ -389,10 +435,44 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
         },
       },
       {
+        name: 'presets-custom',
+        navigate: async () => {
+          await page.getByTestId('nav-presets').click();
+          await expect(page.getByTestId('duplicate-preset-btn')).toBeVisible();
+          await page.getByTestId('duplicate-preset-btn').click();
+          await expect(page.getByTestId('save-preset-btn')).toBeVisible();
+        },
+      },
+      {
         name: 'models',
         navigate: async () => {
           await page.getByTestId('nav-models').click();
-          await expect(page.getByTestId('models-tab-llm')).toBeVisible();
+          await page.getByTestId('models-tab-llm').click();
+          await expect(page.getByTestId('save-llm-btn')).toBeVisible();
+        },
+      },
+      {
+        name: 'models-cloud-asr',
+        navigate: async () => {
+          await page.getByTestId('nav-models').click();
+          await page.getByTestId('models-tab-cloud-asr').click();
+          await expect(page.getByTestId('save-asr-btn')).toBeVisible();
+        },
+      },
+      {
+        name: 'models-local-asr',
+        navigate: async () => {
+          await page.getByTestId('nav-models').click();
+          await page.getByTestId('models-tab-local-asr').click();
+          await expect(page.getByTestId('save-local-whisper-btn')).toBeVisible();
+        },
+      },
+      {
+        name: 'models-engines',
+        navigate: async () => {
+          await page.getByTestId('nav-models').click();
+          await page.getByTestId('models-tab-engines').click();
+          await expect(page.getByTestId('download-ffmpeg-btn')).toBeVisible();
         },
       },
       {
@@ -407,6 +487,26 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
         navigate: async () => {
           await page.getByTestId('history-task-task-1').click();
           await expect(page.getByTestId('task-detail-view')).toBeVisible();
+          await page.getByTestId('tab-pipeline').click();
+          await expect(page.getByTestId('save-snapshot-btn')).toBeVisible();
+        },
+      },
+      {
+        name: 'task-detail-proofread',
+        navigate: async () => {
+          await page.getByTestId('history-task-task-1').click();
+          await expect(page.getByTestId('task-detail-view')).toBeVisible();
+          await page.getByTestId('tab-proofread').click();
+          await expect(page.getByTestId('save-proofread-btn')).toBeVisible();
+        },
+      },
+      {
+        name: 'task-detail-style',
+        navigate: async () => {
+          await page.getByTestId('history-task-task-1').click();
+          await expect(page.getByTestId('task-detail-view')).toBeVisible();
+          await page.getByTestId('tab-style').click();
+          await expect(page.getByTestId('style-preview-stage')).toBeVisible();
         },
       },
     ];

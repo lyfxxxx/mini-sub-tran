@@ -523,10 +523,13 @@ describe('Phase 3 Task 4 UI component gates', () => {
     await targetInput.setValue('校对修改第一句');
     expect(wrapper.find('[data-testid="proofread-manual-badge"]').exists()).toBe(true);
 
-    // Invalid timestamp (end <= start) shows error and disables save
+    // Invalid timestamp (end <= start) shows error, lifts row z-20, and disables save
     await wrapper.get('[data-testid="cue-end-1"]').setValue('00:00.500');
     await nextTick();
     expect(wrapper.find('[data-testid="cue-time-error-1"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="cue-row"][data-cue-id="1"]').classes()).toContain('z-20');
+    expect(wrapper.get('[data-testid="cue-source-1"]').classes()).toContain('block');
+    expect(wrapper.get('[data-testid="cue-target-1"]').classes()).toContain('block');
     expect((wrapper.get('[data-testid="save-proofread-btn"]').element as HTMLButtonElement).disabled).toBe(true);
 
     // Fix timestamp (end > start)
@@ -1454,6 +1457,17 @@ describe('UI redesign Task 4: TargetLanguageSelector, NewTaskView, BatchView & S
 
     expect(wrapper.find('[data-testid="settings-unsaved-hint"]').exists()).toBe(false);
     expect(wrapper.findComponent(ToastBanner).exists()).toBe(true);
+
+    // Changing default_target_language also surfaces settings-unsaved-hint
+    await wrapper.get('[data-testid="settings-target-language"]').setValue('en');
+    await nextTick();
+    expect(wrapper.get('[data-testid="settings-unsaved-hint"]').text()).toContain(
+      useI18n().t('settings.unsavedChanges'),
+    );
+    await saveBtn.trigger('click');
+    await flushPromises();
+    expect(configStore.settings.default_target_language).toBe('en');
+    expect(wrapper.find('[data-testid="settings-unsaved-hint"]').exists()).toBe(false);
   });
 
   it('NewTaskView and BatchView render WorkspaceHeader and BatchView uses ToastBanner for export notice', async () => {
@@ -1829,6 +1843,91 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     const toast = wrapper.findComponent(ToastBanner);
     expect(toast.exists()).toBe(true);
     expect(toast.text()).toContain(useI18n().t('presets.savedToast'));
+  });
+
+  it('final review fixes: accent budget, SHA-256 details toggle, localized preset descriptions, and encoder labels', async () => {
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+
+    // 1. ModelsEnginesView engines tab has single .btn-accent and reactive <details> toggle
+    const modelsWrapper = mount(ModelsEnginesView);
+    await flushPromises();
+    await modelsWrapper.get('[data-testid="models-tab-engines"]').trigger('click');
+    await nextTick();
+
+    expect(modelsWrapper.findAll('.btn-accent')).toHaveLength(1);
+    const details = modelsWrapper.find('details');
+    (details.element as HTMLDetailsElement).open = true;
+    await details.trigger('toggle');
+    await modelsWrapper.get('[data-testid="asset-sha256-input"]').setValue('bad-sha');
+    await nextTick();
+    expect((details.element as HTMLDetailsElement).open).toBe(true);
+
+    await modelsWrapper.get('[data-testid="download-ffmpeg-btn"]').trigger('click');
+    await flushPromises();
+    expect(modelsWrapper.find('[data-testid="sha256-validation-error"]').exists()).toBe(true);
+    expect((details.element as HTMLDetailsElement).open).toBe(true);
+
+    // 2. WorkflowPresetsView demotes create-preset-btn and localizes built-in descriptions
+    const presetsWrapper = mount(WorkflowPresetsView);
+    await flushPromises();
+    expect(presetsWrapper.get('[data-testid="create-preset-btn"]').classes()).not.toContain('btn-accent');
+    expect(presetsWrapper.findAll('.btn-accent')).toHaveLength(0);
+    expect(presetsWrapper.text()).toContain(useI18n().t('workflow.presetDesc.default'));
+    expect(
+      (presetsWrapper.get('[data-testid="preset-description-input"]').element as HTMLInputElement).value,
+    ).toBe(useI18n().t('workflow.presetDesc.default'));
+
+    useI18n().setUiLanguage('ja-JP');
+    await nextTick();
+    expect(presetsWrapper.text()).toContain(useI18n().t('workflow.presetDesc.default'));
+    expect(
+      (presetsWrapper.get('[data-testid="preset-description-input"]').element as HTMLInputElement).value,
+    ).toBe(useI18n().t('workflow.presetDesc.default'));
+
+    await presetsWrapper.get('[data-testid="duplicate-preset-btn"]').trigger('click');
+    await nextTick();
+    expect(presetsWrapper.findAll('.btn-accent')).toHaveLength(1);
+
+    // 3. StylePreviewPanel formats encoder labels in export job progress without raw enums
+    useI18n().setUiLanguage('en-US');
+    await taskStore.selectTask('task-1');
+    const styleWrapper = mount(StylePreviewPanel);
+    await flushPromises();
+    appStore.exportJobs['job-enc-test'] = {
+      job_id: 'job-enc-test',
+      task_id: 'task-1',
+      progress: 0.5,
+      encoder: 'software_libx264',
+      completed: false,
+      output_path: null,
+      error: null,
+    };
+    await nextTick();
+    const jobEl = styleWrapper.get('[data-testid="export-job-job-enc-test"]');
+    expect(jobEl.text()).toContain(useI18n().t('models.encoders.software_libx264'));
+    expect(jobEl.text()).not.toContain('software_libx264');
+
+    // 4. PipelineStepList omits trailing separator when local_asr.model_name is blank
+    configStore.settings.active_asr_mode = 'local';
+    configStore.settings.local_asr.model_name = '';
+    const detail = await apiClient.getTaskDetail('task-1');
+    detail.node_runs = [];
+    taskStore.activeTaskDetail = detail;
+    const pipelineWrapper = mount(PipelineStepList);
+    await flushPromises();
+    const asrStep = pipelineWrapper.get('[data-testid="step-card-asr"]');
+    expect(asrStep.text()).toContain(useI18n().t('models.asrModes.local'));
+    expect(asrStep.text()).not.toContain(`${useI18n().t('models.asrModes.local')} ·`);
+
+    // 5. SidebarNav active history task subtitle omits opacity-75 for contrast
+    await appStore.refreshHistory();
+    appStore.openTask('task-1');
+    const sidebarWrapper = mount(SidebarNav);
+    const activeTaskItem = sidebarWrapper.get('[data-testid="history-task-task-1"]');
+    expect(activeTaskItem.findAll('.opacity-75').filter((el) => el.text().includes('→'))).toHaveLength(0);
   });
 
   it('CostSummaryPopover renders badges and hints without sub-12px font classes', async () => {

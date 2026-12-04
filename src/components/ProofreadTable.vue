@@ -443,6 +443,11 @@ async function saveChanges(): Promise<void> {
             :data-cue-id="filteredCues[vRow.index]?.id"
             data-testid="cue-row"
             class="grid grid-cols-12 gap-2 items-center px-3 py-1.5 border-b border-border-soft bg-surface hover:bg-hover-bg"
+            :class="
+              filteredCues[vRow.index] && timeErrors[filteredCues[vRow.index].id]
+                ? 'z-20'
+                : 'z-0'
+            "
             :style="{
               position: 'absolute',
               top: 0,
@@ -457,7 +462,7 @@ async function saveChanges(): Promise<void> {
                 #{{ filteredCues[vRow.index].id }}
               </div>
 
-              <div class="col-span-2 space-y-0.5">
+              <div class="col-span-2 relative space-y-0.5">
                 <div class="flex items-center gap-1">
                   <input
                     :data-testid="`cue-start-${filteredCues[vRow.index].id}`"
@@ -504,13 +509,23 @@ async function saveChanges(): Promise<void> {
                     @blur="onTimestampBlur(filteredCues[vRow.index].id)"
                   />
                 </div>
-                <p
+                <div
                   v-if="timeErrors[filteredCues[vRow.index].id]"
                   :data-testid="`cue-time-error-${filteredCues[vRow.index].id}`"
-                  class="text-xs text-rose-600 dark:text-rose-400 leading-none truncate"
+                  role="alert"
+                  class="absolute left-0 z-20 w-max max-w-[260px] rounded-[8px] bg-surface shadow-clarity pointer-events-none"
+                  :class="
+                    vRow.index > 0 && vRow.index === filteredCues.length - 1
+                      ? 'bottom-full mb-1'
+                      : 'top-full mt-1'
+                  "
                 >
-                  {{ timeErrors[filteredCues[vRow.index].id] }}
-                </p>
+                  <p
+                    class="px-2.5 py-1 rounded-[8px] border border-rose-500/35 bg-rose-500/10 text-xs font-medium text-rose-600 dark:text-rose-400 leading-snug"
+                  >
+                    {{ timeErrors[filteredCues[vRow.index].id] }}
+                  </p>
+                </div>
               </div>
 
               <div class="col-span-4">
@@ -520,7 +535,7 @@ async function saveChanges(): Promise<void> {
                   :disabled="disabled"
                   :placeholder="t('proofread.sourcePlaceholder')"
                   :value="filteredCues[vRow.index].source_text"
-                  class="w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-[13px] leading-snug text-ink transition-[background-color,border-color] duration-150 disabled:opacity-60"
+                  class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-[13px] leading-snug text-ink transition-[background-color,border-color] duration-150 disabled:opacity-60"
                   @input="
                     updateSourceText(
                       filteredCues[vRow.index].id,
@@ -537,7 +552,7 @@ async function saveChanges(): Promise<void> {
                   :disabled="disabled"
                   :placeholder="t('proofread.targetPlaceholder')"
                   :value="filteredCues[vRow.index].target_text ?? ''"
-                  class="w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-[13px] leading-snug text-ink transition-[background-color,border-color] duration-150 disabled:opacity-60"
+                  class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-[13px] leading-snug text-ink transition-[background-color,border-color] duration-150 disabled:opacity-60"
                   @input="
                     updateTargetText(
                       filteredCues[vRow.index].id,

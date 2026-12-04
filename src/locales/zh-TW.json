@@ -488,6 +488,11 @@
       "default": "預設精翻",
       "reflection": "高品質反思精翻"
     },
+    "presetDesc": {
+      "fast": "提取音訊並語音辨識後直接單輪直譯。",
+      "default": "智慧斷句 + 原文文本糾錯 + 標準單輪翻譯。",
+      "reflection": "智慧斷句 + 原文文本糾錯 + 兩輪反思精翻。"
+    },
     "node": {
       "extract_audio": "音訊提取",
       "asr": "語音辨識 (ASR)",

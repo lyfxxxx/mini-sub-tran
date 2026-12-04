@@ -488,6 +488,11 @@
       "default": "標準精訳",
       "reflection": "高品質省察翻訳"
     },
+    "presetDesc": {
+      "fast": "音声抽出・音声認識の後、1パスで直接翻訳します。",
+      "default": "スマート分割 + 原文校正 + 1パス標準翻訳。",
+      "reflection": "スマート分割 + 原文校正 + 2パス省察翻訳。"
+    },
     "node": {
       "extract_audio": "音声抽出",
       "asr": "音声認識 (ASR)",
