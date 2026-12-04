@@ -8,6 +8,7 @@ import type {
   TaskHistoryItem,
 } from '@/bindings';
 import { useTaskStore } from '@/stores/useTaskStore';
+import { errorDetailText } from '@/utils/redact';
 
 export type AppNoticeTone = 'success' | 'info' | 'warning';
 
@@ -51,9 +52,10 @@ export const useAppStore = defineStore('app', () => {
       lastError.value = err.payload;
       return;
     }
+    // Plain JS errors / strings never went through the Rust sanitizer: redact before rendering.
     lastError.value = {
       error_code: 'other',
-      params: { detail: err instanceof Error ? err.message : String(err) },
+      params: { detail: errorDetailText(err) },
     };
   }
 
@@ -141,6 +143,11 @@ export const useAppStore = defineStore('app', () => {
       }),
       apiClient.onNodeStatus((ev) => {
         void taskStore.handleNodeStatusEvent(ev);
+        // A new run of the same node may fall back again: allow the toast to fire once more.
+        if (ev.status === 'running') {
+          notifiedFallbacks.delete(`${ev.task_id}:${ev.node_id}`);
+          return;
+        }
         if (ev.record?.gpu_fallback_to_cpu) {
           notifyGpuFallback(ev.task_id, ev.node_id);
         }

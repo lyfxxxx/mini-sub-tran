@@ -925,6 +925,7 @@ fn row_to_node_run_record(row: &Row<'_>) -> rusqlite::Result<CoreResult<NodeRunR
             output_cache_path,
             log_summary: log_summary.as_deref().map(sanitize_secret_text),
             sanitized_error: sanitized_error.as_deref().map(sanitize_secret_text),
+            // Runtime-only flag: not a node_run column, so persisted rows always read back false.
             gpu_fallback_to_cpu: false,
             updated_at,
         })

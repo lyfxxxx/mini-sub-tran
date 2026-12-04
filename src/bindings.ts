@@ -535,7 +535,11 @@ export type NodeKind = "extract_audio" | "asr" | "smart_split" | "llm_transform"
 export type NodeRunRecord = { task_id: string; node_id: string; node_name: string; node_kind: NodeKind; status: NodeStatus; model_used: string | null; backend_used: string | null; config_hash: string | null; duration_ms: number; batches: number; retries: number; usage: TokenUsage | null; cost_summary: StepCostSummary | null; input_cache_path: string | null; output_cache_path: string | null; log_summary: string | null; sanitized_error: string | null; 
 /**
  * `true` when the local ASR node degraded from a GPU build to the CPU build.
- * Defaulted so historical rows and JSON fixtures keep deserializing.
+ * 
+ * This is a **runtime-only notification marker**: it rides along on `NodeStatusEvent` so the
+ * UI can raise a one-off toast. It is intentionally not persisted to SQLite (no schema
+ * migration) and therefore reads back as `false` after an app restart. `#[serde(default)]`
+ * keeps historical rows and JSON fixtures deserializing.
  */
 gpu_fallback_to_cpu?: boolean; updated_at: string }
 /**

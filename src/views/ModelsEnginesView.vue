@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import {
   AlertCircle,
@@ -29,6 +29,7 @@ import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { formatEncoderLabel, formatPercent } from '@/utils/format';
+import { extractPathFromError, shellQuotePosix } from '@/utils/shell';
 import { cloneData } from '@/utils/workflow';
 
 type ModelsTab = 'llm' | 'cloud_asr' | 'local_asr' | 'engines';
@@ -552,6 +553,7 @@ const activeDownloadId = ref<string | null>(null);
 
 /** Raise the one-click permission fix only on macOS/Linux permission or quarantine failures. */
 const PERMISSION_ERROR_RE = /permission denied|eacces|operation not permitted|quarantine|gatekeeper/i;
+
 const permissionFixCommand = ref<string | null>(null);
 const permissionFixCopied = ref(false);
 let permissionFixTimer: ReturnType<typeof setTimeout> | null = null;
@@ -573,15 +575,27 @@ const isMacRuntime = (): boolean => {
 
 function detectPermissionFix(error: unknown, targetPath: string): void {
   const message = error instanceof Error ? error.message : String(error);
-  if (!isNonWindowsRuntime() || !PERMISSION_ERROR_RE.test(message) || !targetPath.trim()) {
+  if (!isNonWindowsRuntime() || !PERMISSION_ERROR_RE.test(message)) {
     permissionFixCommand.value = null;
     return;
   }
-  const quoted = `"${targetPath.trim()}"`;
+  const resolvedPath = targetPath.trim() || extractPathFromError(message);
+  if (!resolvedPath) {
+    permissionFixCommand.value = null;
+    return;
+  }
+  const quoted = shellQuotePosix(resolvedPath);
   permissionFixCommand.value = isMacRuntime()
     ? `chmod +x ${quoted} && xattr -cr ${quoted}`
     : `chmod +x ${quoted}`;
 }
+
+onBeforeUnmount(() => {
+  if (permissionFixTimer !== null) {
+    clearTimeout(permissionFixTimer);
+    permissionFixTimer = null;
+  }
+});
 
 async function copyPermissionFixCommand(): Promise<void> {
   if (!permissionFixCommand.value) {
@@ -681,15 +695,19 @@ async function pickLocalAsrAsset(
   }
   localSavedNotice.value = null;
   appStore.clearError();
+  let pickedPath = '';
   try {
     const picked = await openFileDialog({ multiple: false });
     if (typeof picked !== 'string' || !picked) {
       return;
     }
+    pickedPath = picked;
     await apiClient.importLocalAsset(kind, picked);
     await Promise.all([configStore.loadSettings(), configStore.refreshEngineStatus()]);
     localSavedNotice.value = t('models.localWhisperSaved');
+    permissionFixCommand.value = null;
   } catch (err) {
+    detectPermissionFix(err, pickedPath);
     appStore.setError(err);
   }
 }
@@ -962,7 +980,7 @@ async function importManualAsset(): Promise<void> {
                       <input
                         v-model="m.supports_thinking"
                         type="checkbox"
-                        class="rounded accent-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        class="h-6 w-6 shrink-0 rounded accent-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                       />
                       <span>{{ t('models.supportsThinking') }}</span>
                     </label>
@@ -970,7 +988,7 @@ async function importManualAsset(): Promise<void> {
                       <input
                         v-model="m.is_local_free"
                         type="checkbox"
-                        class="rounded accent-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        class="h-6 w-6 shrink-0 rounded accent-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                       />
                       <span>{{ t('models.isLocalFree') }}</span>
                     </label>

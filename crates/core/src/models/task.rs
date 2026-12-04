@@ -85,7 +85,11 @@ pub struct NodeRunRecord {
     pub log_summary: Option<String>,
     pub sanitized_error: Option<String>,
     /// `true` when the local ASR node degraded from a GPU build to the CPU build.
-    /// Defaulted so historical rows and JSON fixtures keep deserializing.
+    ///
+    /// This is a **runtime-only notification marker**: it rides along on `NodeStatusEvent` so the
+    /// UI can raise a one-off toast. It is intentionally not persisted to SQLite (no schema
+    /// migration) and therefore reads back as `false` after an app restart. `#[serde(default)]`
+    /// keeps historical rows and JSON fixtures deserializing.
     #[serde(default)]
     pub gpu_fallback_to_cpu: bool,
     pub updated_at: String,

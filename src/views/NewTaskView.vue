@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import { Film, FolderOpen, Play, Sparkles, Trash2, Upload, X } from 'lucide-vue-next';
-import { apiClient, isMockRuntime } from '@/api/client';
+import { apiClient, CoreClientError, isMockRuntime } from '@/api/client';
 import type {
   CreateTaskRequest,
   MediaProbe,
@@ -159,13 +159,10 @@ async function addMediaPaths(rawPaths: string[]): Promise<void> {
   try {
     // Batch probing first; on failure the helper isolates offenders per file so a single
     // unreadable media never blocks the rest of the drop.
-    const { probes, failedPaths } = await probeFilesIsolated(
+    const { probes, failed } = await probeFilesIsolated(
       (paths) => apiClient.probeFiles(paths),
       uniqueNew,
     );
-    if (probes.length === 0 && failedPaths.length === 0) {
-      throw new Error('probe produced no results');
-    }
     if (epoch !== filesEpoch) {
       return;
     }
@@ -182,12 +179,23 @@ async function addMediaPaths(rawPaths: string[]): Promise<void> {
         selectedAudioTrack: probe.audio_tracks[0]?.index ?? 0,
       });
     }
-    if (failedPaths.length > 0) {
-      appStore.setError({
-        error_code: 'partial_probe_failed',
-        params: { detail: failedPaths.map((path) => fileBasename(path)).join(', ') },
-      });
+
+    if (failed.length === 0) {
+      return;
     }
+    if (probes.length === 0) {
+      // Nothing was added: surface the original error (keeps `ffmpeg_missing` / no-audio
+      // copy and the "Models & Engines" shortcut instead of a generic wrapper message).
+      appStore.setError(failed[0].error);
+      return;
+    }
+    // Partial success: name the skipped files, keep the rest of the drop queued.
+    appStore.setError(
+      new CoreClientError({
+        error_code: 'partial_probe_failed',
+        params: { detail: failed.map((item) => fileBasename(item.path)).join(', ') },
+      }),
+    );
   } catch (err) {
     if (epoch === filesEpoch) {
       appStore.setError(err);

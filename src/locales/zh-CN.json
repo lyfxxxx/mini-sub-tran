@@ -34,7 +34,7 @@
     "awaiting_review": "待校对",
     "completed": "已完成",
     "failed": "失败",
-    "cancelled": "任务已暂停或取消",
+    "cancelled": "已取消",
     "skipped": "已跳过",
     "invalidated": "待重跑"
   },
@@ -437,7 +437,7 @@
     "localAssetKind": "资产类型",
     "localAssetPath": "本地文件路径",
     "localAssetImportBtn": "导入并注册",
-    "archiveGuide": "提示：`.bin` 模型下载后自动注册；`.zip` / `.tar.gz` 引擎压缩包需先解压，再用下方「手动导入本地文件」选择解压后的可执行文件。",
+    "archiveGuide": "提示：.bin 模型下载后自动注册；.zip / .tar.gz 引擎压缩包需先解压，再用下方「手动导入本地文件」选择解压后的可执行文件。",
     "permissionFixHint": "检测到权限或隔离限制，可复制以下命令到终端执行后重试：",
     "copyCommand": "复制命令",
     "commandCopied": "已复制",

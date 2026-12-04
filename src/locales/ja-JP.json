@@ -34,7 +34,7 @@
     "awaiting_review": "校正待ち",
     "completed": "完了",
     "failed": "失敗",
-    "cancelled": "処理が一時停止またはキャンセルされました",
+    "cancelled": "キャンセル",
     "skipped": "スキップ",
     "invalidated": "再実行待ち"
   },
@@ -437,7 +437,7 @@
     "localAssetKind": "アセット種別",
     "localAssetPath": "ローカルファイルパス",
     "localAssetImportBtn": "インポート",
-    "archiveGuide": "ヒント：`.bin` モデルはダウンロード後に自動登録されます。`.zip` / `.tar.gz` のエンジン圧縮ファイルは展開したうえで、下の「ローカルファイルを手動取り込み」から実行ファイルを選択してください。",
+    "archiveGuide": "ヒント：.bin モデルはダウンロード後に自動登録されます。.zip / .tar.gz のエンジン圧縮ファイルは展開したうえで、下の「ローカルファイルを手動取り込み」から実行ファイルを選択してください。",
     "permissionFixHint": "権限または隔離の制限を検出しました。次のコマンドをターミナルで実行してから再試行してください：",
     "copyCommand": "コマンドをコピー",
     "commandCopied": "コピーしました",

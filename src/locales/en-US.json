@@ -34,7 +34,7 @@
     "awaiting_review": "Awaiting Review",
     "completed": "Completed",
     "failed": "Failed",
-    "cancelled": "Operation paused or cancelled",
+    "cancelled": "Cancelled",
     "skipped": "Skipped",
     "invalidated": "Stale"
   },
@@ -437,7 +437,7 @@
     "localAssetKind": "Asset Type",
     "localAssetPath": "Local File Path",
     "localAssetImportBtn": "Import Asset",
-    "archiveGuide": "Tip: `.bin` models register automatically after download; `.zip` / `.tar.gz` engine archives must be extracted first, then picked via \"Manual local file import\" below.",
+    "archiveGuide": "Tip: .bin models register automatically after download; .zip / .tar.gz engine archives must be extracted first, then picked via \"Manual local file import\" below.",
     "permissionFixHint": "Permission or quarantine restrictions detected. Copy this command into a terminal, run it, then retry:",
     "copyCommand": "Copy command",
     "commandCopied": "Copied",

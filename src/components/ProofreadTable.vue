@@ -89,6 +89,8 @@ const { t } = useI18n();
 const appStore = useAppStore();
 const taskStore = useTaskStore();
 
+const rootRef = ref<HTMLElement | null>(null);
+const searchInputRef = ref<HTMLInputElement | null>(null);
 const scrollContainerRef = ref<HTMLElement | null>(null);
 const localCues = shallowRef<SubtitleCue[]>([]);
 const searchQuery = ref('');
@@ -517,7 +519,7 @@ async function saveChanges(): Promise<void> {
 }
 
 function focusSearch(): void {
-  const input = document.querySelector<HTMLInputElement>('[data-testid="proofread-search"]');
+  const input = searchInputRef.value;
   input?.focus();
   input?.select();
 }
@@ -547,7 +549,10 @@ async function revealCue(cueId: number): Promise<void> {
   rowVirtualizer.value.scrollToIndex(index, { align: 'center' });
   await nextTick();
   await nextTick();
-  const el = document.querySelector<HTMLTextAreaElement>(`[data-testid="cue-target-${cueId}"]`);
+  // Scope the DOM lookup to this instance: KeepAlive may mount several proofread surfaces.
+  const el = rootRef.value?.querySelector<HTMLTextAreaElement>(
+    `[data-testid="cue-target-${cueId}"]`,
+  );
   el?.focus();
   el?.select();
 }
@@ -585,7 +590,7 @@ function onTargetKeydown(event: KeyboardEvent, cueId: number): void {
   if (event.isComposing || event.keyCode === 229) {
     return;
   }
-  if (event.key === 'Enter' && !event.shiftKey && !event.altKey) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
     event.preventDefault();
     focusAdjacentTarget(cueId, 1);
     return;
@@ -598,8 +603,9 @@ function onTargetKeydown(event: KeyboardEvent, cueId: number): void {
 
 function onWindowKeydown(event: KeyboardEvent): void {
   // KeepAlive keeps cached copies of this view mounted but detached; only the visible
-  // surface may claim global shortcuts, otherwise cached tasks would all react at once.
-  if (!scrollContainerRef.value?.isConnected) {
+  // surface may claim global shortcuts. The root stays mounted even when filters empty the
+  // table, so Cmd/Ctrl+S and Cmd/Ctrl+F keep working on an empty result set.
+  if (!rootRef.value?.isConnected) {
     return;
   }
   const mod = event.metaKey || event.ctrlKey;
@@ -634,7 +640,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="clarity-card p-4 flex-1 min-h-0 flex flex-col gap-3">
+  <div ref="rootRef" class="clarity-card p-4 flex-1 min-h-0 flex flex-col gap-3">
     <!-- Header & Toolbar -->
     <div class="flex flex-wrap items-center justify-between gap-3 shrink-0">
       <div class="flex flex-wrap items-center gap-2.5 min-w-0">
@@ -737,6 +743,7 @@ onBeforeUnmount(() => {
         <div class="relative">
           <Search class="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
+            ref="searchInputRef"
             v-model="searchQuery"
             data-testid="proofread-search"
             type="search"

@@ -160,6 +160,19 @@ describe('i18n locale parity, CoreError mapping & system locale detection', () =
     }
   });
 
+  it('keeps short status badges separate from the three-part error copy', () => {
+    expect(packs['zh-CN']['status.cancelled']).toBe('已取消');
+    expect(packs['zh-TW']['status.cancelled']).toBe('已取消');
+    expect(packs['en-US']['status.cancelled']).toBe('Cancelled');
+    expect(packs['ja-JP']['status.cancelled']).toBe('キャンセル');
+
+    // The long, actionable copy must live under `errors.*`, never in the status chip.
+    for (const locale of SUPPORTED_UI_LOCALES) {
+      expect(packs[locale]['errors.cancelled'].length).toBeGreaterThan(30);
+      expect(packs[locale]['status.cancelled'].length).toBeLessThanOrEqual(10);
+    }
+  });
+
   it('detects system locale and falls back gracefully to en-US', () => {
     expect(resolveSystemLocale('zh-TW')).toBe('zh-TW');
     expect(resolveSystemLocale('zh-HK')).toBe('zh-TW');

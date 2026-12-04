@@ -34,7 +34,7 @@
     "awaiting_review": "待校對",
     "completed": "已完成",
     "failed": "失敗",
-    "cancelled": "任務已暫停或取消",
+    "cancelled": "已取消",
     "skipped": "已略過",
     "invalidated": "待重跑"
   },
@@ -437,7 +437,7 @@
     "localAssetKind": "資產類型",
     "localAssetPath": "本機檔案路徑",
     "localAssetImportBtn": "匯入並註冊",
-    "archiveGuide": "提示：`.bin` 模型下載後會自動註冊；`.zip` / `.tar.gz` 引擎壓縮檔需先解壓，再用下方「手動匯入本機檔案」選擇解壓後的可執行檔。",
+    "archiveGuide": "提示：.bin 模型下載後會自動註冊；.zip / .tar.gz 引擎壓縮檔需先解壓，再用下方「手動匯入本機檔案」選擇解壓後的可執行檔。",
     "permissionFixHint": "偵測到權限或隔離限制，可複製以下指令到終端機執行後重試：",
     "copyCommand": "複製指令",
     "commandCopied": "已複製",
