@@ -37,9 +37,49 @@ import type {
   WorkflowPreset,
   WorkflowSnapshot,
 } from '@/bindings';
+import { evaluateSubtitleQualityMock } from '@/mocks/qualityMock';
 
 export interface MockApiOptions {
   stepDelayMs?: number;
+  /** Seeds `task-1` with N synthetic cues so E2E virtualisation gates can stress 10k rows. */
+  cueCount?: number;
+}
+
+/** Reads `?mockCues=<n>` so Playwright can seed large subtitle documents without custom fixtures. */
+function readMockCueCountFromUrl(): number | undefined {
+  if (typeof window === 'undefined') {
+    return undefined;
+  }
+  const raw = new URLSearchParams(window.location.search).get('mockCues');
+  if (!raw) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return undefined;
+  }
+  return Math.min(parsed, 20_000);
+}
+
+/**
+ * Builds deterministic synthetic cues: every 10th cue is time-inverted so the quality
+ * warning count is exactly `floor(count / 10)` and knows no other rule fires.
+ */
+function buildBulkCues(count: number): SubtitleCue[] {
+  const cues: SubtitleCue[] = [];
+  for (let i = 1; i <= count; i += 1) {
+    const start = (i - 1) * 2_500;
+    const inverted = i % 10 === 0;
+    cues.push({
+      id: i,
+      start_ms: inverted ? start + 2_000 : start,
+      end_ms: inverted ? start + 100 : start + 2_000,
+      source_text: `line ${i}`,
+      target_text: `第${i}条中文字幕`,
+      words: null,
+    });
+  }
+  return cues;
 }
 
 interface MockTaskState {
@@ -1122,6 +1162,7 @@ function buildMockSvgPreview(
  */
 export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
   const stepDelayMs = options.stepDelayMs ?? 0;
+  const seededCueCount = options.cueCount ?? readMockCueCountFromUrl();
 
   let settings: AppSettings = createInitialSettings();
   let workflowPresets: WorkflowPreset[] = createBuiltinPresets();
@@ -1606,6 +1647,13 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
     if (currentDoc) {
       state.proofreadDoc = clone(currentDoc);
     }
+    if (seededCueCount && id === 'task-1') {
+      state.proofreadDoc = {
+        cues: buildBulkCues(seededCueCount),
+        language: sourceLang,
+        has_word_timestamps: false,
+      };
+    }
     task.status = 'awaiting_review';
     task.cost_summary = aggregateTaskCost('final', stepCosts, settings.usd_to_cny_rate);
     tasks.set(id, state);
@@ -1878,6 +1926,12 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       state.hasManualProofreadEdits = isManual;
       state.task.updated_at = nowIso();
       return null;
+    },
+
+    async evaluateProofreadQuality(taskId, doc) {
+      const state = getTaskStateOrThrow(taskId);
+      const docToEvaluate = doc ?? state.proofreadDoc;
+      return evaluateSubtitleQualityMock(clone(docToEvaluate), state.task.target_language);
     },
 
     async extractPreviewFrame(taskId, timestampMs) {

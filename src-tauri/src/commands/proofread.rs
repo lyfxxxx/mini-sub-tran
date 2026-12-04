@@ -6,9 +6,10 @@ use super::{
 use crate::events::TaskProgressEvent;
 use crate::state::AppState;
 use mini_sub_core::{
-    atomic_write_bytes, extract_frame, render_ass_frame_preview, resolve_ffmpeg_bin, serialize_ass,
-    serialize_srt, CoreError, CoreErrorPayload, ExportFormat, ExportJob, ExportJobKind,
-    SubtitleDocument, SubtitleStyleTemplate, SynthesisMode, SystemFont, TaskRecord, TaskStatus,
+    atomic_write_bytes, evaluate_subtitle_quality, extract_frame, render_ass_frame_preview,
+    resolve_ffmpeg_bin, serialize_ass, serialize_srt, CoreError, CoreErrorPayload, ExportFormat,
+    ExportJob, ExportJobKind, SubtitleDocument, SubtitleQualityReport, SubtitleStyleTemplate,
+    SynthesisMode, SystemFont, TaskRecord, TaskStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -110,6 +111,50 @@ pub async fn save_proofread(
         })?
         .map_err(to_payload)?;
     Ok(())
+}
+
+/// Evaluates a subtitle document against the deterministic `quality.rs` thresholds.
+///
+/// Kept side-effect free so the IPC command and unit tests share exactly one code path.
+pub fn evaluate_proofread_quality_impl(
+    doc: &SubtitleDocument,
+    target_language: &str,
+) -> SubtitleQualityReport {
+    evaluate_subtitle_quality(doc, target_language, &[], None)
+}
+
+/// Read-only subtitle quality evaluation used by the bilingual proofreading workspace.
+///
+/// Loads the task's current editable document when `doc` is omitted and never mutates
+/// task status, caches, or the database.
+#[tauri::command]
+#[specta::specta]
+pub async fn evaluate_proofread_quality(
+    state: State<'_, AppState>,
+    task_id: String,
+    doc: Option<SubtitleDocument>,
+) -> Result<SubtitleQualityReport, CoreErrorPayload> {
+    let task = load_task_or_err(&state.db, &task_id).map_err(to_payload)?;
+    let cache = state.cache.clone();
+    let target_language = task.target_language.clone();
+    let report = tokio::task::spawn_blocking(
+        move || -> mini_sub_core::CoreResult<SubtitleQualityReport> {
+            let effective_doc = match doc {
+                Some(doc) => doc,
+                None => load_task_subtitle_doc(&cache, &task)?.unwrap_or_default(),
+            };
+            Ok(evaluate_proofread_quality_impl(&effective_doc, &target_language))
+        },
+    )
+    .await
+    .map_err(|e| {
+        to_payload(CoreError::Storage(format!(
+            "evaluate_proofread_quality join failed: {e}"
+        )))
+    })?
+    .map_err(to_payload)?;
+
+    Ok(report)
 }
 
 /// Extracts a raw JPEG video frame at `timestamp_ms` under the task preview cache for Asset protocol display.
@@ -603,7 +648,75 @@ fn path_dedup_key(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mini_sub_core::WorkflowPreset;
+    use mini_sub_core::{SubtitleCue, WorkflowPreset};
+
+    fn cue(id: u32, start_ms: u64, end_ms: u64, target: Option<&str>) -> SubtitleCue {
+        SubtitleCue {
+            id,
+            start_ms,
+            end_ms,
+            source_text: format!("source line {id}"),
+            target_text: target.map(|t| t.to_string()),
+            words: None,
+        }
+    }
+
+    #[test]
+    fn evaluate_proofread_quality_impl_matches_quality_rs_rules() {
+        let doc = SubtitleDocument {
+            cues: vec![
+                // Overlaps the next cue and carries an LLM fence leak.
+                cue(1, 0, 3_000, Some("```\n你好世界")),
+                // Inverted timestamps.
+                cue(2, 2_500, 2_000, Some("正常译文")),
+                // Too short for the zh-CN profile (< 500ms).
+                cue(3, 4_000, 4_100, Some("短暂")),
+                // Clean cue that must not be flagged.
+                cue(4, 6_000, 9_000, Some("这是一句完全正常的中文译文。")),
+            ],
+            language: Some("zh-CN".to_string()),
+            has_word_timestamps: false,
+        };
+
+        let report = evaluate_proofread_quality_impl(&doc, "zh-CN");
+
+        assert!(report.timeline_overlaps.iter().any(|o| o.first_cue_id == 1
+            && o.second_cue_id == 2));
+        assert!(report.inverted_cues.contains(&2));
+        assert!(report
+            .too_short_or_long_cues
+            .iter()
+            .any(|v| v.cue_id == 3 && v.duration_ms == 100));
+        assert!(report.llm_artifact_leaks.iter().any(|l| l.cue_id == 1));
+        assert!(!report.passed_hard_gates);
+        // The clean cue is never reported by any rule.
+        assert!(!report.inverted_cues.contains(&4));
+        assert!(!report
+            .too_short_or_long_cues
+            .iter()
+            .any(|v| v.cue_id == 4));
+        assert!(!report.llm_artifact_leaks.iter().any(|l| l.cue_id == 4));
+        assert!(!report
+            .script_mismatch_cues
+            .contains(&4));
+    }
+
+    #[test]
+    fn evaluate_proofread_quality_impl_is_read_only_and_stable() {
+        let doc = SubtitleDocument {
+            cues: vec![cue(1, 0, 2_000, Some("干净的一行字幕"))],
+            language: Some("zh-CN".to_string()),
+            has_word_timestamps: false,
+        };
+        let snapshot = doc.clone();
+
+        let first = evaluate_proofread_quality_impl(&doc, "zh-CN");
+        let second = evaluate_proofread_quality_impl(&doc, "zh-CN");
+
+        assert_eq!(first, second, "evaluation must be deterministic");
+        assert_eq!(doc, snapshot, "evaluation must never mutate the document");
+        assert!(first.passed_hard_gates);
+    }
 
     #[test]
     fn resolve_export_output_path_rejects_source_overwrite_directories_and_missing_parent() {

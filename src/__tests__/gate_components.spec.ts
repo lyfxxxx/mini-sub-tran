@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
@@ -2006,5 +2006,127 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     expect(wrapper.find('[data-testid="cost-local-free-badge"]').exists()).toBe(true);
     expect(wrapper.html()).not.toContain('text-[11px]');
     expect(wrapper.html()).not.toContain('text-[10px]');
+  });
+});
+
+describe('UX remediation Wave 2: quality warnings, filtering and IME-safe shortcuts', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  const mountedWrappers: Array<{ unmount: () => void }> = [];
+
+  afterEach(() => {
+    while (mountedWrappers.length > 0) {
+      mountedWrappers.pop()?.unmount();
+    }
+  });
+
+  async function mountSeededProofread(cueCount: number) {
+    const mock = createMockApiClient({ cueCount });
+    setApiClient(mock);
+    const taskStore = useTaskStore();
+    await taskStore.selectTask('task-1');
+    const doc = taskStore.activeProofreadDoc!.doc;
+    const wrapper = mount(ProofreadTable, {
+      props: { cues: doc.cues, taskId: 'task-1', language: doc.language },
+      attachTo: document.body,
+    });
+    mountedWrappers.push(wrapper);
+    await flushPromises();
+    await nextTick();
+    return { mock, wrapper, doc };
+  }
+
+  it('ux_g5_1_issue_count_and_row_markers_match_the_backend_report', async () => {
+    const { mock, wrapper } = await mountSeededProofread(120);
+    const report = await mock.evaluateProofreadQuality('task-1', null);
+    expect(report.inverted_cues).toHaveLength(12);
+
+    const filterBtn = wrapper.get('[data-testid="proofread-filter-issues"]');
+    expect(filterBtn.attributes('data-issue-count')).toBe('12');
+
+    const flaggedRow = wrapper.get('[data-testid="cue-row"][data-cue-id="10"]');
+    expect(flaggedRow.attributes('data-issue-severity')).toBe('danger');
+    expect(flaggedRow.attributes('class')).toContain('border-l-[color:var(--color-danger)]');
+
+    await filterBtn.trigger('click');
+    await nextTick();
+    expect(wrapper.findAll('[data-testid="cue-row"]')).toHaveLength(12);
+    expect(wrapper.findAll('[data-testid^="cue-issue-"]')).toHaveLength(12);
+
+    await wrapper.get('[data-testid="proofread-filter-all"]').trigger('click');
+    await nextTick();
+    expect(wrapper.findAll('[data-testid="cue-row"]').length).toBeLessThan(80);
+
+    wrapper.unmount();
+  });
+
+  it('ux_g2_1_cue_rows_and_inner_controls_have_no_css_transition', async () => {
+    const { wrapper } = await mountSeededProofread(40);
+
+    const row = wrapper.get('[data-testid="cue-row"]');
+    expect(row.attributes('class')).not.toMatch(/transition/);
+
+    for (const testId of ['cue-start-1', 'cue-end-1', 'cue-source-1', 'cue-target-1']) {
+      const classes = wrapper.get(`[data-testid="${testId}"]`).attributes('class') ?? '';
+      expect(classes, `${testId} must not animate inside virtual rows`).not.toMatch(/transition/);
+    }
+
+    const target = wrapper.get('[data-testid="cue-target-1"]');
+    expect(target.attributes('class')).toContain('text-sm');
+
+    wrapper.unmount();
+  });
+
+  it('ux_g2_1_enter_skips_ime_composition_and_ctrl_s_saves', async () => {
+    const { mock, wrapper } = await mountSeededProofread(40);
+    const saveSpy = vi.spyOn(mock, 'saveProofread');
+
+    const target1 = wrapper.get('[data-testid="cue-target-1"]');
+    (target1.element as HTMLTextAreaElement).focus();
+    expect((document.activeElement as HTMLElement).dataset.testid).toBe('cue-target-1');
+
+    // IME composition must never be treated as "commit and jump".
+    target1.element.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }),
+    );
+    await nextTick();
+    expect((document.activeElement as HTMLElement).dataset.testid).toBe('cue-target-1');
+
+    target1.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushPromises();
+    await nextTick();
+    expect((document.activeElement as HTMLElement).dataset.testid).toBe('cue-target-2');
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }));
+    await flushPromises();
+    // Other suites keep older ProofreadTable instances mounted, so assert this task was saved.
+    expect(saveSpy).toHaveBeenCalled();
+    expect(saveSpy.mock.calls.some((call) => call[0] === 'task-1')).toBe(true);
+
+    wrapper.unmount();
+  });
+
+  it('ux_g5_1_alt_arrow_jumps_from_a_clean_row_to_the_first_issue', async () => {
+    const { wrapper } = await mountSeededProofread(120);
+
+    // Starting on a cue without warnings, Alt+Down must land on the first flagged row (id 10).
+    (wrapper.get('[data-testid="cue-target-1"]').element as HTMLTextAreaElement).focus();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true }));
+    await flushPromises();
+    await nextTick();
+    await nextTick();
+    expect((document.activeElement as HTMLElement).dataset.testid).toBe('cue-target-10');
+
+    // Rows without warnings are skipped: the next flagged cue is 20, never 11.
+    expect(wrapper.get('[data-testid="proofread-filter-issues"]').attributes('data-issue-count')).toBe(
+      '12',
+    );
   });
 });

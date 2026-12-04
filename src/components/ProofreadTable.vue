@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, triggerRef, watch } from 'vue';
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  triggerRef,
+  watch,
+} from 'vue';
 import {
   observeElementRect as defaultObserveElementRect,
   useVirtualizer,
@@ -7,13 +16,50 @@ import {
 } from '@tanstack/vue-virtual';
 import { ArrowRight, GitMerge, Save, Search, Trash2 } from 'lucide-vue-next';
 import { apiClient } from '@/api/client';
-import type { SubtitleCue, SubtitleDocument } from '@/bindings';
+import type { SubtitleCue, SubtitleDocument, SubtitleQualityReport } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useTaskStore } from '@/stores/useTaskStore';
 import { formatCueTimestamp, parseCueTimestamp } from '@/utils/format';
 
-const ROW_HEIGHT = 64;
+/** Bilingual rows grew to `14px` body copy, so the virtual row must grow with it. */
+const ROW_HEIGHT = 68;
+const QUALITY_DEBOUNCE_MS = 300;
+
+type IssueSeverity = 'danger' | 'warning';
+type IssueReason =
+  | 'overlap'
+  | 'inverted'
+  | 'duration'
+  | 'lineLength'
+  | 'cps'
+  | 'leak'
+  | 'script';
+
+interface CueIssue {
+  severity: IssueSeverity;
+  reasons: IssueReason[];
+}
+
+const ISSUE_SHORT_KEY: Record<IssueReason, string> = {
+  overlap: 'proofread.qualityShortOverlap',
+  inverted: 'proofread.qualityShortInverted',
+  duration: 'proofread.qualityShortDuration',
+  lineLength: 'proofread.qualityShortLineLength',
+  cps: 'proofread.qualityShortCps',
+  leak: 'proofread.qualityShortLeak',
+  script: 'proofread.qualityShortScript',
+};
+
+const ISSUE_LABEL_KEY: Record<IssueReason, string> = {
+  overlap: 'proofread.qualityIssueOverlap',
+  inverted: 'proofread.qualityIssueInverted',
+  duration: 'proofread.qualityIssueDuration',
+  lineLength: 'proofread.qualityIssueLineLength',
+  cps: 'proofread.qualityIssueCps',
+  leak: 'proofread.qualityIssueLeak',
+  script: 'proofread.qualityIssueScript',
+};
 
 const props = withDefaults(
   defineProps<{
@@ -46,13 +92,19 @@ const taskStore = useTaskStore();
 const scrollContainerRef = ref<HTMLElement | null>(null);
 const localCues = shallowRef<SubtitleCue[]>([]);
 const searchQuery = ref('');
+const filterMode = ref<'all' | 'issues'>('all');
 const hasUnsavedEdits = ref(false);
 const saving = ref(false);
 const savedNotice = ref(false);
 const timeDrafts = ref<Record<number, { start?: string; end?: string }>>({});
 const timeErrors = ref<Record<number, string>>({});
+const qualityReport = ref<SubtitleQualityReport | null>(null);
+const qualityChecking = ref(false);
 let isEchoSave = false;
 let lastSavedCuesRef: SubtitleCue[] | null = null;
+
+let qualitySeq = 0;
+let qualityTimer: ReturnType<typeof setTimeout> | null = null;
 
 const effectiveCuesSource = computed(
   () => props.cues ?? taskStore.activeProofreadDoc?.doc.cues ?? [],
@@ -64,6 +116,14 @@ const effectiveIsManual = computed(
   () => props.isManual || Boolean(taskStore.activeProofreadDoc?.is_manual),
 );
 
+function resetLocalState(next: SubtitleCue[] | undefined | null): void {
+  localCues.value = next ? next.slice() : [];
+  hasUnsavedEdits.value = false;
+  savedNotice.value = false;
+  timeDrafts.value = {};
+  timeErrors.value = {};
+}
+
 watch(
   [effectiveTaskId, effectiveCuesSource],
   ([taskId, next], prev) => {
@@ -71,36 +131,110 @@ watch(
     if (taskId !== prevTaskId) {
       isEchoSave = false;
       lastSavedCuesRef = null;
-      localCues.value = next ? next.slice() : [];
-      hasUnsavedEdits.value = false;
-      savedNotice.value = false;
-      timeDrafts.value = {};
-      timeErrors.value = {};
+      filterMode.value = 'all';
+      searchQuery.value = '';
+      qualityReport.value = null;
+      resetLocalState(next);
+      void refreshQuality();
       return;
     }
     if (isEchoSave || (lastSavedCuesRef !== null && next === lastSavedCuesRef)) {
       hasUnsavedEdits.value = false;
       return;
     }
-    localCues.value = next ? next.slice() : [];
-    hasUnsavedEdits.value = false;
-    savedNotice.value = false;
-    timeDrafts.value = {};
-    timeErrors.value = {};
+    resetLocalState(next);
+    void refreshQuality();
   },
   { immediate: true },
 );
 
+/**
+ * Maps `quality.rs` report entries onto cue ids, keeping the worst severity per row.
+ * Only cues still present in the editor are considered flagged.
+ */
+const cueIssues = computed<Map<number, CueIssue>>(() => {
+  const map = new Map<number, CueIssue>();
+  const report = qualityReport.value;
+  if (!report) {
+    return map;
+  }
+  const add = (cueId: number, severity: IssueSeverity, reason: IssueReason): void => {
+    const existing = map.get(cueId);
+    if (!existing) {
+      map.set(cueId, { severity, reasons: [reason] });
+      return;
+    }
+    if (severity === 'danger') {
+      existing.severity = 'danger';
+    }
+    if (!existing.reasons.includes(reason)) {
+      existing.reasons.push(reason);
+    }
+  };
+
+  for (const overlap of report.timeline_overlaps) {
+    add(overlap.first_cue_id, 'danger', 'overlap');
+    add(overlap.second_cue_id, 'danger', 'overlap');
+  }
+  for (const cueId of report.inverted_cues) {
+    add(cueId, 'danger', 'inverted');
+  }
+  for (const leak of report.llm_artifact_leaks) {
+    add(leak.cue_id, 'danger', 'leak');
+  }
+  for (const cueId of report.script_mismatch_cues) {
+    add(cueId, 'danger', 'script');
+  }
+  for (const violation of report.too_short_or_long_cues) {
+    add(violation.cue_id, 'warning', 'duration');
+  }
+  for (const violation of report.line_length_violations) {
+    add(violation.cue_id, 'warning', 'lineLength');
+  }
+  for (const violation of report.cps_violations) {
+    add(violation.cue_id, 'warning', 'cps');
+  }
+  return map;
+});
+
+const issueCueIds = computed<number[]>(() => {
+  const issues = cueIssues.value;
+  if (issues.size === 0) {
+    return [];
+  }
+  return localCues.value.filter((cue) => issues.has(cue.id)).map((cue) => cue.id);
+});
+
+/** Backend-parity count: distinct affected subtitle rows, exactly as `quality.rs` reports them. */
+const issueCount = computed(() => issueCueIds.value.length);
+
+function issueFor(cueId: number): CueIssue | null {
+  return cueIssues.value.get(cueId) ?? null;
+}
+
+function issueTitle(issue: CueIssue): string {
+  return issue.reasons.map((reason) => t(ISSUE_LABEL_KEY[reason])).join(' · ');
+}
+
+function issueShortLabel(issue: CueIssue): string {
+  return t(ISSUE_SHORT_KEY[issue.reasons[0]]);
+}
+
 const filteredCues = computed<SubtitleCue[]>(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  if (!q) {
-    return localCues.value;
-  }
-  return localCues.value.filter(
-    (cue) =>
+  const issues = cueIssues.value;
+  return localCues.value.filter((cue) => {
+    if (filterMode.value === 'issues' && !issues.has(cue.id)) {
+      return false;
+    }
+    if (!q) {
+      return true;
+    }
+    return (
       cue.source_text.toLowerCase().includes(q) ||
-      (cue.target_text ?? '').toLowerCase().includes(q),
-  );
+      (cue.target_text ?? '').toLowerCase().includes(q)
+    );
+  });
 });
 
 const lastCueId = computed(
@@ -130,11 +264,70 @@ const rowVirtualizer = useVirtualizer<HTMLElement, Element>(virtualizerOptions);
 const virtualRows = computed(() => rowVirtualizer.value.getVirtualItems());
 const totalSize = computed(() => rowVirtualizer.value.getTotalSize());
 
-watch(searchQuery, () => {
+/** Joins virtual rows with their cue + quality issue so the template stays branch-free. */
+const renderedRows = computed(() =>
+  virtualRows.value.map((vRow) => {
+    const cue = filteredCues.value[vRow.index] ?? null;
+    return {
+      vRow,
+      cue,
+      issue: cue ? issueFor(cue.id) : null,
+      timeError: cue ? (timeErrors.value[cue.id] ?? null) : null,
+    };
+  }),
+);
+
+watch([searchQuery, filterMode], () => {
   if (filteredCues.value.length > 0) {
     rowVirtualizer.value.scrollToOffset(0);
   }
 });
+
+function buildDocFromLocal(): SubtitleDocument {
+  return {
+    cues: localCues.value.map((c) => ({ ...c })),
+    language: props.language ?? taskStore.activeProofreadDoc?.doc.language ?? null,
+    has_word_timestamps:
+      props.hasWordTimestamps ||
+      Boolean(taskStore.activeProofreadDoc?.doc.has_word_timestamps),
+  };
+}
+
+/** Fetches the single-sourced backend report; stale responses are dropped instead of overwriting. */
+async function refreshQuality(): Promise<void> {
+  const taskId = effectiveTaskId.value;
+  if (!taskId || localCues.value.length === 0) {
+    qualityReport.value = null;
+    qualityChecking.value = false;
+    return;
+  }
+  const seq = ++qualitySeq;
+  qualityChecking.value = true;
+  try {
+    const payload = hasUnsavedEdits.value ? buildDocFromLocal() : null;
+    const report = await apiClient.evaluateProofreadQuality(taskId, payload);
+    if (seq !== qualitySeq || effectiveTaskId.value !== taskId) {
+      return;
+    }
+    qualityReport.value = report;
+  } catch {
+    // Quality hints are advisory: a failed evaluation must never block proofreading.
+  } finally {
+    if (seq === qualitySeq) {
+      qualityChecking.value = false;
+    }
+  }
+}
+
+function scheduleQualityRefresh(): void {
+  if (qualityTimer !== null) {
+    clearTimeout(qualityTimer);
+  }
+  qualityTimer = setTimeout(() => {
+    qualityTimer = null;
+    void refreshQuality();
+  }, QUALITY_DEBOUNCE_MS);
+}
 
 function findCueIndexById(cueId: number): number {
   return localCues.value.findIndex((c) => c.id === cueId);
@@ -149,6 +342,7 @@ function updateSourceText(cueId: number, value: string): void {
   triggerRef(localCues);
   hasUnsavedEdits.value = true;
   savedNotice.value = false;
+  scheduleQualityRefresh();
 }
 
 function updateTargetText(cueId: number, value: string): void {
@@ -160,6 +354,7 @@ function updateTargetText(cueId: number, value: string): void {
   triggerRef(localCues);
   hasUnsavedEdits.value = true;
   savedNotice.value = false;
+  scheduleQualityRefresh();
 }
 
 function displayStartTime(cue: SubtitleCue): string {
@@ -206,6 +401,7 @@ function onTimestampInput(cueId: number, field: 'start' | 'end', raw: string): v
   triggerRef(localCues);
   hasUnsavedEdits.value = true;
   savedNotice.value = false;
+  scheduleQualityRefresh();
 }
 
 function onTimestampBlur(cueId: number): void {
@@ -266,6 +462,7 @@ function mergeWithNext(cueId: number): void {
   }
   hasUnsavedEdits.value = true;
   savedNotice.value = false;
+  scheduleQualityRefresh();
 }
 
 function deleteCue(cueId: number): void {
@@ -285,6 +482,7 @@ function deleteCue(cueId: number): void {
   }
   hasUnsavedEdits.value = true;
   savedNotice.value = false;
+  scheduleQualityRefresh();
 }
 
 async function saveChanges(): Promise<void> {
@@ -295,13 +493,7 @@ async function saveChanges(): Promise<void> {
   isEchoSave = true;
   appStore.clearError();
   try {
-    const doc: SubtitleDocument = {
-      cues: localCues.value.map((c) => ({ ...c })),
-      language: props.language ?? taskStore.activeProofreadDoc?.doc.language ?? null,
-      has_word_timestamps:
-        props.hasWordTimestamps ||
-        Boolean(taskStore.activeProofreadDoc?.doc.has_word_timestamps),
-    };
+    const doc = buildDocFromLocal();
     lastSavedCuesRef = doc.cues;
     const tid = effectiveTaskId.value;
     if (tid) {
@@ -321,18 +513,157 @@ async function saveChanges(): Promise<void> {
     await nextTick();
     isEchoSave = false;
   }
+  await refreshQuality();
 }
+
+function focusSearch(): void {
+  const input = document.querySelector<HTMLInputElement>('[data-testid="proofread-search"]');
+  input?.focus();
+  input?.select();
+}
+
+/** Issue ids currently reachable through the active filter + search combination. */
+function navigableIssueIds(): number[] {
+  const visible = new Set(filteredCues.value.map((cue) => cue.id));
+  return issueCueIds.value.filter((id) => visible.has(id));
+}
+
+function activeCueId(): number | null {
+  const el = document.activeElement as HTMLElement | null;
+  const row = el?.closest<HTMLElement>('[data-cue-id]');
+  if (!row) {
+    return null;
+  }
+  const raw = row.dataset.cueId;
+  const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+async function revealCue(cueId: number): Promise<void> {
+  const index = filteredCues.value.findIndex((cue) => cue.id === cueId);
+  if (index < 0) {
+    return;
+  }
+  rowVirtualizer.value.scrollToIndex(index, { align: 'center' });
+  await nextTick();
+  await nextTick();
+  const el = document.querySelector<HTMLTextAreaElement>(`[data-testid="cue-target-${cueId}"]`);
+  el?.focus();
+  el?.select();
+}
+
+function jumpToAdjacentIssue(direction: 1 | -1): void {
+  const ids = navigableIssueIds();
+  if (ids.length === 0) {
+    return;
+  }
+  const current = activeCueId();
+  const currentIndex = current === null ? -1 : ids.indexOf(current);
+  let nextIndex: number;
+  if (currentIndex >= 0) {
+    nextIndex = (currentIndex + direction + ids.length) % ids.length;
+  } else {
+    nextIndex = direction > 0 ? 0 : ids.length - 1;
+  }
+  void revealCue(ids[nextIndex]);
+}
+
+function focusAdjacentTarget(cueId: number, direction: 1 | -1): void {
+  const index = filteredCues.value.findIndex((cue) => cue.id === cueId);
+  if (index < 0) {
+    return;
+  }
+  const nextIndex = index + direction;
+  if (nextIndex < 0 || nextIndex >= filteredCues.value.length) {
+    return;
+  }
+  void revealCue(filteredCues.value[nextIndex].id);
+}
+
+/** `Enter` / `Tab` move between target boxes while never hijacking IME composition. */
+function onTargetKeydown(event: KeyboardEvent, cueId: number): void {
+  if (event.isComposing || event.keyCode === 229) {
+    return;
+  }
+  if (event.key === 'Enter' && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    focusAdjacentTarget(cueId, 1);
+    return;
+  }
+  if (event.key === 'Tab' && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    event.preventDefault();
+    focusAdjacentTarget(cueId, event.shiftKey ? -1 : 1);
+  }
+}
+
+function onWindowKeydown(event: KeyboardEvent): void {
+  // KeepAlive keeps cached copies of this view mounted but detached; only the visible
+  // surface may claim global shortcuts, otherwise cached tasks would all react at once.
+  if (!scrollContainerRef.value?.isConnected) {
+    return;
+  }
+  const mod = event.metaKey || event.ctrlKey;
+  if (mod && !event.altKey && event.key.toLowerCase() === 's') {
+    event.preventDefault();
+    void saveChanges();
+    return;
+  }
+  if (mod && !event.altKey && event.key.toLowerCase() === 'f') {
+    event.preventDefault();
+    focusSearch();
+    return;
+  }
+  if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+    event.preventDefault();
+    jumpToAdjacentIssue(event.key === 'ArrowDown' ? 1 : -1);
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onWindowKeydown);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onWindowKeydown);
+  if (qualityTimer !== null) {
+    clearTimeout(qualityTimer);
+    qualityTimer = null;
+  }
+  qualitySeq += 1;
+});
 </script>
 
 <template>
   <div class="clarity-card p-4 flex-1 min-h-0 flex flex-col gap-3">
     <!-- Header & Toolbar -->
     <div class="flex flex-wrap items-center justify-between gap-3 shrink-0">
-      <div class="flex flex-wrap items-center gap-2.5">
+      <div class="flex flex-wrap items-center gap-2.5 min-w-0">
         <h2 class="text-sm font-semibold text-ink">{{ t('proofread.title') }}</h2>
 
         <span class="text-xs px-2 py-0.5 rounded-full bg-surface-muted text-ink-secondary tabular-nums">
           {{ t('proofread.cueCount', { count: localCues.length }) }}
+        </span>
+
+        <span
+          v-if="qualityChecking"
+          data-testid="proofread-quality-checking"
+          class="text-xs px-2 py-0.5 rounded-full bg-surface-muted text-ink-muted"
+        >
+          {{ t('proofread.qualityChecking') }}
+        </span>
+        <span
+          v-else-if="qualityReport && issueCount === 0"
+          data-testid="proofread-quality-passed"
+          class="text-xs px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+        >
+          {{ t('proofread.qualityPassed') }}
+        </span>
+        <span
+          v-else-if="issueCount > 0"
+          data-testid="proofread-quality-summary"
+          class="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 tabular-nums"
+        >
+          {{ t('proofread.qualitySummary', { count: issueCount }) }}
         </span>
 
         <span
@@ -367,6 +698,42 @@ async function saveChanges(): Promise<void> {
       </div>
 
       <div class="flex flex-wrap items-center gap-2.5">
+        <div
+          role="group"
+          :aria-label="t('proofread.title')"
+          class="inline-flex p-0.5 rounded-[10px] bg-surface-muted border border-hairline gap-0.5 shrink-0"
+        >
+          <button
+            type="button"
+            data-testid="proofread-filter-all"
+            :aria-pressed="filterMode === 'all'"
+            class="px-2.5 py-1 rounded-[8px] text-xs whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            :class="
+              filterMode === 'all'
+                ? 'bg-surface text-ink shadow-tab font-semibold'
+                : 'text-ink-muted hover:text-ink font-medium'
+            "
+            @click="filterMode = 'all'"
+          >
+            {{ t('proofread.filterAll') }}
+          </button>
+          <button
+            type="button"
+            data-testid="proofread-filter-issues"
+            :data-issue-count="issueCount"
+            :aria-pressed="filterMode === 'issues'"
+            class="px-2.5 py-1 rounded-[8px] text-xs whitespace-nowrap tabular-nums transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            :class="
+              filterMode === 'issues'
+                ? 'bg-surface text-ink shadow-tab font-semibold'
+                : 'text-ink-muted hover:text-ink font-medium'
+            "
+            @click="filterMode = 'issues'"
+          >
+            {{ t('proofread.filterIssues', { count: issueCount }) }}
+          </button>
+        </div>
+
         <div class="relative">
           <Search class="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
@@ -401,12 +768,25 @@ async function saveChanges(): Promise<void> {
       </div>
     </div>
 
+    <p class="text-xs text-ink-muted shrink-0 -mt-1" data-testid="proofread-shortcuts-hint">
+      {{ t('proofread.shortcutsHint') }}
+    </p>
+
     <!-- Empty State -->
     <div
       v-if="localCues.length === 0"
       class="flex-1 min-h-[240px] flex items-center justify-center py-12 text-center text-sm text-ink-muted border border-dashed border-hairline rounded-[12px]"
     >
       {{ t('proofread.empty') }}
+    </div>
+
+    <!-- No rows left after filtering -->
+    <div
+      v-else-if="filteredCues.length === 0"
+      data-testid="proofread-filter-empty"
+      class="flex-1 min-h-[240px] flex items-center justify-center py-12 text-center text-sm text-ink-muted border border-dashed border-hairline rounded-[12px]"
+    >
+      {{ t('proofread.filterMatches', { count: 0 }) }}
     </div>
 
     <!-- Virtualized Bilingual Table -->
@@ -437,85 +817,108 @@ async function saveChanges(): Promise<void> {
           }"
         >
           <div
-            v-for="vRow in virtualRows"
-            :key="String(vRow.key)"
-            :data-index="vRow.index"
-            :data-cue-id="filteredCues[vRow.index]?.id"
+            v-for="row in renderedRows"
+            :key="String(row.vRow.key)"
+            :data-index="row.vRow.index"
+            :data-cue-id="row.cue?.id"
+            :data-issue-severity="row.issue?.severity"
             data-testid="cue-row"
-            class="grid grid-cols-12 gap-2 items-center px-3 py-1.5 border-b border-border-soft bg-surface hover:bg-hover-bg"
-            :class="
-              filteredCues[vRow.index] && timeErrors[filteredCues[vRow.index].id]
-                ? 'z-20'
-                : 'z-0'
-            "
+            class="grid grid-cols-12 gap-2 items-center px-3 py-1.5 border-b border-border-soft border-l-[3px] bg-surface hover:bg-hover-bg"
+            :class="[
+              row.timeError ? 'z-20' : 'z-0',
+              row.issue
+                ? row.issue.severity === 'danger'
+                  ? 'border-l-[color:var(--color-danger)]'
+                  : 'border-l-[color:var(--color-warning)]'
+                : 'border-l-transparent',
+            ]"
             :style="{
               position: 'absolute',
               top: 0,
               left: 0,
               width: '100%',
-              height: `${vRow.size}px`,
-              transform: `translateY(${vRow.start}px)`,
+              height: `${row.vRow.size}px`,
+              transform: `translateY(${row.vRow.start}px)`,
             }"
           >
-            <template v-if="filteredCues[vRow.index]">
-              <div class="col-span-1 text-xs font-medium tabular-nums text-ink-muted">
-                #{{ filteredCues[vRow.index].id }}
+            <template v-if="row.cue">
+              <div class="col-span-1 min-w-0 flex flex-col items-start gap-0.5">
+                <span class="text-xs font-medium tabular-nums text-ink-muted">
+                  #{{ row.cue.id }}
+                </span>
+                <span
+                  v-if="row.issue"
+                  :data-testid="`cue-issue-${row.cue.id}`"
+                  :title="issueTitle(row.issue)"
+                  :aria-label="issueTitle(row.issue)"
+                  class="inline-flex items-center px-1 rounded-[4px] text-xs font-medium whitespace-nowrap"
+                  :class="
+                    row.issue.severity === 'danger'
+                      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  "
+                >
+                  {{ issueShortLabel(row.issue) }}
+                  <span v-if="row.issue.reasons.length > 1" class="ml-0.5 tabular-nums">
+                    +{{ row.issue.reasons.length - 1 }}
+                  </span>
+                </span>
               </div>
 
               <div class="col-span-2 relative space-y-0.5">
                 <div class="flex items-center gap-1">
                   <input
-                    :data-testid="`cue-start-${filteredCues[vRow.index].id}`"
+                    :data-testid="`cue-start-${row.cue.id}`"
                     type="text"
                     :disabled="disabled"
                     :aria-label="t('proofread.startTime')"
-                    :value="displayStartTime(filteredCues[vRow.index])"
-                    class="w-full rounded-[6px] border px-1.5 py-0.5 text-xs tabular-nums text-ink transition-[background-color,border-color] duration-150 focus:outline-none focus:border-accent focus:bg-input-bg"
+                    :value="displayStartTime(row.cue)"
+                    class="w-full rounded-[6px] border px-1.5 py-0.5 text-xs tabular-nums text-ink focus:outline-none focus:border-accent focus:bg-input-bg"
                     :class="
-                      timeErrors[filteredCues[vRow.index].id]
+                      row.timeError
                         ? 'border-rose-500 bg-rose-500/5'
                         : 'border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70'
                     "
                     @input="
                       onTimestampInput(
-                        filteredCues[vRow.index].id,
+                        row.cue.id,
                         'start',
                         ($event.target as HTMLInputElement).value,
                       )
                     "
-                    @blur="onTimestampBlur(filteredCues[vRow.index].id)"
+                    @blur="onTimestampBlur(row.cue.id)"
                   />
                 </div>
                 <div class="flex items-center gap-1">
                   <input
-                    :data-testid="`cue-end-${filteredCues[vRow.index].id}`"
+                    :data-testid="`cue-end-${row.cue.id}`"
                     type="text"
                     :disabled="disabled"
                     :aria-label="t('proofread.endTime')"
-                    :value="displayEndTime(filteredCues[vRow.index])"
-                    class="w-full rounded-[6px] border px-1.5 py-0.5 text-xs tabular-nums text-ink transition-[background-color,border-color] duration-150 focus:outline-none focus:border-accent focus:bg-input-bg"
+                    :value="displayEndTime(row.cue)"
+                    class="w-full rounded-[6px] border px-1.5 py-0.5 text-xs tabular-nums text-ink focus:outline-none focus:border-accent focus:bg-input-bg"
                     :class="
-                      timeErrors[filteredCues[vRow.index].id]
+                      row.timeError
                         ? 'border-rose-500 bg-rose-500/5'
                         : 'border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70'
                     "
                     @input="
                       onTimestampInput(
-                        filteredCues[vRow.index].id,
+                        row.cue.id,
                         'end',
                         ($event.target as HTMLInputElement).value,
                       )
                     "
-                    @blur="onTimestampBlur(filteredCues[vRow.index].id)"
+                    @blur="onTimestampBlur(row.cue.id)"
                   />
                 </div>
                 <div
-                  v-if="timeErrors[filteredCues[vRow.index].id]"
-                  :data-testid="`cue-time-error-${filteredCues[vRow.index].id}`"
+                  v-if="row.timeError"
+                  :data-testid="`cue-time-error-${row.cue.id}`"
                   role="alert"
                   class="absolute left-0 z-20 w-max max-w-[260px] rounded-[8px] bg-surface shadow-clarity pointer-events-none"
                   :class="
-                    vRow.index > 0 && vRow.index === filteredCues.length - 1
+                    row.vRow.index > 0 && row.vRow.index === filteredCues.length - 1
                       ? 'bottom-full mb-1'
                       : 'top-full mt-1'
                   "
@@ -523,65 +926,60 @@ async function saveChanges(): Promise<void> {
                   <p
                     class="px-2.5 py-1 rounded-[8px] border border-rose-500/35 bg-rose-500/10 text-xs font-medium text-rose-600 dark:text-rose-400 leading-snug"
                   >
-                    {{ timeErrors[filteredCues[vRow.index].id] }}
+                    {{ row.timeError }}
                   </p>
                 </div>
               </div>
 
               <div class="col-span-4">
                 <textarea
-                  :data-testid="`cue-source-${filteredCues[vRow.index].id}`"
+                  :data-testid="`cue-source-${row.cue.id}`"
                   rows="2"
                   :disabled="disabled"
                   :placeholder="t('proofread.sourcePlaceholder')"
-                  :value="filteredCues[vRow.index].source_text"
-                  class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-[13px] leading-snug text-ink transition-[background-color,border-color] duration-150 disabled:opacity-60"
+                  :value="row.cue.source_text"
+                  class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-sm leading-snug text-ink disabled:opacity-60"
                   @input="
-                    updateSourceText(
-                      filteredCues[vRow.index].id,
-                      ($event.target as HTMLTextAreaElement).value,
-                    )
+                    updateSourceText(row.cue.id, ($event.target as HTMLTextAreaElement).value)
                   "
                 />
               </div>
 
               <div class="col-span-4">
                 <textarea
-                  :data-testid="`cue-target-${filteredCues[vRow.index].id}`"
+                  :data-testid="`cue-target-${row.cue.id}`"
                   rows="2"
                   :disabled="disabled"
                   :placeholder="t('proofread.targetPlaceholder')"
-                  :value="filteredCues[vRow.index].target_text ?? ''"
-                  class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-[13px] leading-snug text-ink transition-[background-color,border-color] duration-150 disabled:opacity-60"
+                  :value="row.cue.target_text ?? ''"
+                  class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-sm leading-snug text-ink disabled:opacity-60"
                   @input="
-                    updateTargetText(
-                      filteredCues[vRow.index].id,
-                      ($event.target as HTMLTextAreaElement).value,
-                    )
+                    updateTargetText(row.cue.id, ($event.target as HTMLTextAreaElement).value)
                   "
+                  @keydown="onTargetKeydown($event, row.cue.id)"
                 />
               </div>
 
               <div class="col-span-1 flex items-center justify-end gap-1">
                 <button
                   type="button"
-                  :data-testid="`cue-merge-${filteredCues[vRow.index].id}`"
-                  :disabled="disabled || filteredCues[vRow.index].id === lastCueId"
+                  :data-testid="`cue-merge-${row.cue.id}`"
+                  :disabled="disabled || row.cue.id === lastCueId"
                   :title="t('proofread.mergeNext')"
                   :aria-label="t('proofread.mergeNext')"
                   class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  @click="mergeWithNext(filteredCues[vRow.index].id)"
+                  @click="mergeWithNext(row.cue.id)"
                 >
                   <GitMerge class="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
-                  :data-testid="`cue-delete-${filteredCues[vRow.index].id}`"
+                  :data-testid="`cue-delete-${row.cue.id}`"
                   :disabled="disabled"
                   :title="t('proofread.deleteCue')"
                   :aria-label="t('proofread.deleteCue')"
                   class="p-1.5 rounded-[8px] border border-hairline text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  @click="deleteCue(filteredCues[vRow.index].id)"
+                  @click="deleteCue(row.cue.id)"
                 >
                   <Trash2 class="w-3.5 h-3.5" />
                 </button>

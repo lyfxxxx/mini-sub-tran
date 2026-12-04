@@ -127,6 +127,20 @@ async saveProofread(taskId: string, doc: SubtitleDocument, isManual: boolean) : 
 }
 },
 /**
+ * Read-only subtitle quality evaluation used by the bilingual proofreading workspace.
+ * 
+ * Loads the task's current editable document when `doc` is omitted and never mutates
+ * task status, caches, or the database.
+ */
+async evaluateProofreadQuality(taskId: string, doc: SubtitleDocument | null) : Promise<Result<SubtitleQualityReport, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("evaluate_proofread_quality", { taskId, doc }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Extracts a raw JPEG video frame at `timestamp_ms` under the task preview cache for Asset protocol display.
  */
 async extractPreviewFrame(taskId: string, timestampMs: number) : Promise<Result<string, CoreErrorPayload>> {
@@ -420,6 +434,10 @@ export type CostEstimateStage = "pre_run" | "post_asr" | "final"
  */
 export type CostUpdatedEvent = { task_id: string; cost_summary: TaskCostSummary }
 /**
+ * Cue exceeding `max_cps` characters per second.
+ */
+export type CpsViolation = { cue_id: number; cps: number; max_cps: number }
+/**
  * Input descriptor for creating one subtitle task.
  */
 export type CreateTaskRequest = { source_media_path: string; media_probe: MediaProbe | null; selected_audio_track: number; source_language: string | null; target_language: string; global_context: string | null; workflow_snapshot: WorkflowSnapshot; style_template_id: string | null; title: string | null }
@@ -444,6 +462,10 @@ export type DownloadAssetRequest = { asset_id: string; kind: AssetKind; url: str
  */
 export type DownloadProgressEvent = { asset_id: string; downloaded_bytes: number; total_bytes: number; completed: boolean }
 /**
+ * Duration outside the configured readable bounds (`< min_ms` or `> max_ms`).
+ */
+export type DurationViolation = { cue_id: number; duration_ms: number; min_ms: number; max_ms: number }
+/**
  * Availability status for external media/ASR binaries, Whisper models, and H.264 encoders.
  */
 export type EngineStatusDto = { ffmpeg_available: boolean; ffmpeg_path: string | null; ffprobe_available: boolean; ffprobe_path: string | null; whisper_bin_available: boolean; whisper_bin_path: string | null; cpu_whisper_bin_available: boolean; cpu_whisper_bin_path: string | null; whisper_model_available: boolean; whisper_model_path: string | null; whisper_model_name: string; available_encoders: HardwareEncoder[] }
@@ -467,6 +489,14 @@ export type ExportTargetKind = { kind: "subtitle_file"; format: ExportFormat; st
  * Supported H.264 video encoders ordered by hardware preference, plus test injection.
  */
 export type HardwareEncoder = "video_toolbox" | "nvenc" | "qsv" | "amf" | "vaapi" | "software_libx264" | { custom: string }
+/**
+ * Single line exceeding `max_chars` characters.
+ */
+export type LineLengthViolation = { cue_id: number; line_number: number; char_count: number; max_chars: number }
+/**
+ * Suspected LLM conversational preamble, markdown fence, JSON wrapper, or template token leak.
+ */
+export type LlmArtifactLeak = { cue_id: number; reason: string; snippet: string }
 /**
  * Configuration for a single LLM model entry under a provider.
  */
@@ -568,6 +598,10 @@ export type SubtitleCue = { id: number; start_ms: number; end_ms: number; source
  */
 export type SubtitleDocument = { cues: SubtitleCue[]; language: string | null; has_word_timestamps: boolean }
 /**
+ * Deterministic multi-language quality evaluation summary for a `SubtitleDocument`.
+ */
+export type SubtitleQualityReport = { timeline_overlaps: TimelineOverlap[]; inverted_cues: number[]; too_short_or_long_cues: DurationViolation[]; line_length_violations: LineLengthViolation[]; cps_violations: CpsViolation[]; llm_artifact_leaks: LlmArtifactLeak[]; script_mismatch_cues: number[]; glossary_hit_rate: number | null; passed_hard_gates: boolean }
+/**
  * Complete bilingual subtitle style template for ASS export, frame preview, and burn-in.
  */
 export type SubtitleStyleTemplate = { id: string; name: string; i18n_key: string | null; is_builtin: boolean; bilingual_order: BilingualOrder; margin_bottom: number; line_spacing: number; 
@@ -615,6 +649,10 @@ export type TestProviderRequest = { kind: ProviderKind; provider_id: string | nu
  * Application appearance mode.
  */
 export type ThemeMode = "system" | "light" | "dark"
+/**
+ * Overlapping interval detected between two subtitle cues.
+ */
+export type TimelineOverlap = { first_cue_id: number; second_cue_id: number; overlap_ms: number }
 /**
  * Timestamp precision supported by an ASR engine or endpoint.
  */
