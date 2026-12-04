@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   BookmarkPlus,
   Download,
@@ -18,14 +18,17 @@ import type {
   TaskRecord,
   TrackStyle,
 } from '@/bindings';
+import ToastBanner from '@/components/ToastBanner.vue';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { useTaskStore } from '@/stores/useTaskStore';
-import { formatCueTimestamp } from '@/utils/format';
+import { formatCueTimestamp, formatEncoderLabel } from '@/utils/format';
 import { cloneData, generateClientId } from '@/utils/workflow';
 
-const PREVIEW_SCALE = 0.48;
+const DEFAULT_PREVIEW_SCALE = 0.48;
+const MIN_PREVIEW_SCALE = 0.25;
+const DEFAULT_VIDEO_WIDTH = 1920;
 const MAX_CUE_OPTIONS = 200;
 
 const props = withDefaults(
@@ -101,6 +104,77 @@ const renderingPrecise = ref(false);
 
 const exporting = ref(false);
 const exportedNotice = ref<string | null>(null);
+
+const previewStageRef = ref<HTMLElement | null>(null);
+const stageWidth = ref<number>(0);
+let stageResizeObserver: ResizeObserver | null = null;
+
+function updateStageWidth(el: HTMLElement | null): void {
+  if (!el) {
+    stageWidth.value = 0;
+    return;
+  }
+  const rectWidth = el.getBoundingClientRect?.().width ?? 0;
+  const measured = rectWidth > 0 ? rectWidth : el.clientWidth || 0;
+  stageWidth.value = Number.isFinite(measured) && measured > 0 ? measured : 0;
+}
+
+watch(
+  previewStageRef,
+  (el, _prev, onCleanup) => {
+    if (stageResizeObserver) {
+      stageResizeObserver.disconnect();
+      stageResizeObserver = null;
+    }
+    updateStageWidth(el);
+    if (!el || typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const observer = new ResizeObserver((entries) => {
+      const entryWidth = entries[0]?.contentRect?.width;
+      if (typeof entryWidth === 'number' && Number.isFinite(entryWidth) && entryWidth > 0) {
+        stageWidth.value = entryWidth;
+      } else {
+        updateStageWidth(el);
+      }
+    });
+    observer.observe(el);
+    stageResizeObserver = observer;
+    onCleanup(() => {
+      observer.disconnect();
+      if (stageResizeObserver === observer) {
+        stageResizeObserver = null;
+      }
+    });
+  },
+  { immediate: true, flush: 'post' },
+);
+
+onActivated(() => {
+  updateStageWidth(previewStageRef.value);
+});
+
+onBeforeUnmount(() => {
+  stageResizeObserver?.disconnect();
+  stageResizeObserver = null;
+});
+
+const previewScale = computed<number>(() => {
+  const width = stageWidth.value;
+  if (!Number.isFinite(width) || width <= 0) {
+    return DEFAULT_PREVIEW_SCALE;
+  }
+  const rawVideoWidth = effectiveTask.value?.media_probe?.width ?? 0;
+  const baseWidth =
+    Number.isFinite(rawVideoWidth) && rawVideoWidth > 0
+      ? rawVideoWidth
+      : DEFAULT_VIDEO_WIDTH;
+  const ratio = width / baseWidth;
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    return DEFAULT_PREVIEW_SCALE;
+  }
+  return Math.max(MIN_PREVIEW_SCALE, ratio);
+});
 
 let frameLoadSeq = 0;
 let preciseLoadSeq = 0;
@@ -431,9 +505,11 @@ function hexToRgba(hex: string, opacity: number): string {
 }
 
 function buildTrackCss(track: TrackStyle): Record<string, string> {
-  const scaledFontPx = Math.max(8, track.font_size * PREVIEW_SCALE);
-  const outlinePx = Math.max(0, track.outline_width * 0.65);
-  const shadowPx = Math.max(0, track.shadow_depth * 0.75);
+  const scale = previewScale.value;
+  const scaleFactor = scale / DEFAULT_PREVIEW_SCALE;
+  const scaledFontPx = Math.max(8, track.font_size * scale);
+  const outlinePx = Math.max(0, track.outline_width * 0.65 * scaleFactor);
+  const shadowPx = Math.max(0, track.shadow_depth * 0.75 * scaleFactor);
   const shadows: string[] = [];
   if (outlinePx > 0) {
     const c = track.outline_color;
@@ -477,11 +553,16 @@ const secondaryCss = computed(() => buildTrackCss(activeStyle.value.secondary));
 
 const overlayContainerStyle = computed<Record<string, string>>(() => {
   const align = activeStyle.value.alignment;
-  const marginScaled = `${Math.max(6, Math.round(activeStyle.value.margin_bottom * PREVIEW_SCALE))}px`;
+  const scale = previewScale.value;
+  const marginScaled = `${Math.max(6, Math.round(activeStyle.value.margin_bottom * scale))}px`;
+  const rowGapScaled = Math.max(
+    0,
+    Math.round(activeStyle.value.line_spacing * 0.5 * (scale / DEFAULT_PREVIEW_SCALE)),
+  );
   return {
     paddingTop: align >= 7 ? marginScaled : '12px',
     paddingBottom: align <= 3 ? marginScaled : '12px',
-    rowGap: `${Math.max(0, Math.round(activeStyle.value.line_spacing * 0.5))}px`,
+    rowGap: `${rowGapScaled}px`,
   };
 });
 
@@ -546,23 +627,51 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
     track.background_color = '#000000';
   }
 }
+
+const trackSections = computed<
+  Array<{
+    key: 'primary' | 'secondary';
+    title: string;
+    fontTestId: string;
+    fontSizeTestId: string;
+    minFontSize: number;
+    maxFontSize: number;
+  }>
+>(() => [
+  {
+    key: 'primary',
+    title: t('styleExport.primaryTrack'),
+    fontTestId: 'style-primary-font',
+    fontSizeTestId: 'style-primary-font-size',
+    minFontSize: 16,
+    maxFontSize: 96,
+  },
+  {
+    key: 'secondary',
+    title: t('styleExport.secondaryTrack'),
+    fontTestId: 'style-secondary-font',
+    fontSizeTestId: 'style-secondary-font-size',
+    minFontSize: 12,
+    maxFontSize: 72,
+  },
+]);
 </script>
 
 <template>
   <div v-if="effectiveTask" class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-    <!-- Left / Main: Live Frame Preview Stage & Export Actions -->
-    <div class="lg:col-span-7 space-y-4">
+    <!-- Left / Main: Sticky Live Frame Preview Stage & Export Actions -->
+    <div class="lg:col-span-7 lg:sticky lg:top-16 lg:self-start space-y-4">
       <section class="clarity-card p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <ImageIcon class="w-4 h-4 text-ink-secondary" />
             <h2 class="text-sm font-semibold text-ink">{{ t('styleExport.previewTitle') }}</h2>
             <span
-              class="text-[11px] px-2 py-0.5 rounded-full"
+              class="text-xs px-2 py-0.5 rounded-full"
               :class="
                 precisePreviewUrl
                   ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-accent-soft text-ink-secondary'
+                  : 'bg-accent-soft text-accent-text'
               "
             >
               {{
@@ -578,7 +687,7 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
               type="button"
               data-testid="extract-frame-btn"
               :disabled="loadingFrame"
-              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-50"
+              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="loadRawFrame"
             >
               <RefreshCw class="w-3.5 h-3.5" :class="loadingFrame ? 'animate-spin' : ''" />
@@ -589,7 +698,7 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
               type="button"
               data-testid="precise-preview-btn"
               :disabled="renderingPrecise"
-              class="btn-accent inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="triggerPrecisePreview"
             >
               <Sparkles class="w-3.5 h-3.5" />
@@ -613,7 +722,7 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
             v-if="cueSelectOptions.length > 0"
             v-model.number="selectedCueId"
             data-testid="preview-cue-select"
-            class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-xs text-ink focus:outline-none focus:border-accent"
+            class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-1.5 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           >
             <option
               v-for="cue in cueSelectOptions"
@@ -628,6 +737,7 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
 
         <!-- 16:9 Preview Stage -->
         <div
+          ref="previewStageRef"
           data-testid="style-preview-stage"
           class="relative w-full aspect-video rounded-[12px] overflow-hidden bg-slate-900 border border-hairline select-none"
         >
@@ -693,70 +803,71 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
           <h3 class="text-sm font-semibold text-ink">{{ t('styleExport.exportActions') }}</h3>
         </div>
 
-        <div class="flex flex-wrap gap-2">
-          <button
-            type="button"
-            data-testid="export-srt-btn"
-            :disabled="exporting || effectiveCues.length === 0"
-            class="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-45"
-            @click="exportSubtitleFile('srt')"
-          >
-            <Download class="w-3.5 h-3.5" />
-            <span>{{ t('styleExport.exportSrt') }}</span>
-          </button>
+        <div class="space-y-2.5">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              data-testid="export-srt-btn"
+              :disabled="exporting || effectiveCues.length === 0"
+              class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="exportSubtitleFile('srt')"
+            >
+              <Download class="w-3.5 h-3.5" />
+              <span>{{ t('styleExport.exportSrt') }}</span>
+            </button>
 
-          <button
-            type="button"
-            data-testid="export-ass-btn"
-            :disabled="exporting || effectiveCues.length === 0"
-            class="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-45"
-            @click="exportSubtitleFile('ass')"
-          >
-            <Download class="w-3.5 h-3.5" />
-            <span>{{ t('styleExport.exportAss') }}</span>
-          </button>
+            <button
+              type="button"
+              data-testid="export-ass-btn"
+              :disabled="exporting || effectiveCues.length === 0"
+              class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="exportSubtitleFile('ass')"
+            >
+              <Download class="w-3.5 h-3.5" />
+              <span>{{ t('styleExport.exportAss') }}</span>
+            </button>
 
-          <button
-            type="button"
-            data-testid="export-soft-mkv-btn"
-            :disabled="exporting || effectiveCues.length === 0"
-            class="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-45"
-            @click="queueVideoSynthesis('soft_sub_mkv')"
-          >
-            <Film class="w-3.5 h-3.5" />
-            <span>{{ t('styleExport.synthesizeSoftMkv') }}</span>
-          </button>
+            <button
+              type="button"
+              data-testid="export-soft-mkv-btn"
+              :disabled="exporting || effectiveCues.length === 0"
+              class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="queueVideoSynthesis('soft_sub_mkv')"
+            >
+              <Film class="w-3.5 h-3.5" />
+              <span>{{ t('styleExport.synthesizeSoftMkv') }}</span>
+            </button>
 
-          <button
-            type="button"
-            data-testid="export-soft-mp4-btn"
-            :disabled="exporting || effectiveCues.length === 0"
-            class="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-45"
-            @click="queueVideoSynthesis('soft_sub_mp4')"
-          >
-            <Film class="w-3.5 h-3.5" />
-            <span>{{ t('styleExport.synthesizeSoftMp4') }}</span>
-          </button>
+            <button
+              type="button"
+              data-testid="export-soft-mp4-btn"
+              :disabled="exporting || effectiveCues.length === 0"
+              class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="queueVideoSynthesis('soft_sub_mp4')"
+            >
+              <Film class="w-3.5 h-3.5" />
+              <span>{{ t('styleExport.synthesizeSoftMp4') }}</span>
+            </button>
+          </div>
 
           <button
             type="button"
             data-testid="export-hard-mp4-btn"
             :disabled="exporting || effectiveCues.length === 0"
-            class="btn-accent inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold"
+            class="btn-accent w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-sm font-semibold shadow-clarity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="queueVideoSynthesis('hard_sub_mp4')"
           >
-            <Film class="w-3.5 h-3.5" />
+            <Film class="w-4 h-4" />
             <span>{{ t('styleExport.synthesizeHardMp4') }}</span>
           </button>
         </div>
 
-        <div
-          v-if="exportedNotice"
+        <ToastBanner
           data-testid="export-notice"
-          class="px-3 py-2 rounded-[10px] bg-emerald-500/15 text-xs text-emerald-700 dark:text-emerald-300"
-        >
-          {{ exportedNotice }}
-        </div>
+          :message="exportedNotice"
+          tone="success"
+          @close="exportedNotice = null"
+        />
 
         <!-- Live Export Jobs Progress -->
         <div v-if="taskExportJobs.length > 0" class="space-y-2 pt-1">
@@ -775,29 +886,28 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
               </span>
               <span
                 v-if="job.encoder"
-                class="text-[11px] px-2 py-0.5 rounded-full bg-surface border border-hairline text-ink-secondary"
+                class="text-xs px-2 py-0.5 rounded-full bg-surface border border-hairline text-ink-secondary"
               >
-                {{ typeof job.encoder === 'string' ? job.encoder : job.encoder.custom }}
+                {{ formatEncoderLabel(t, job.encoder) }}
               </span>
             </div>
 
             <div class="w-full h-1.5 rounded-full bg-surface overflow-hidden">
               <div
-                class="h-full transition-all"
-                style="background-color: var(--accent)"
+                class="h-full bg-[var(--accent)] transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
                 :style="{ width: `${Math.min(100, Math.round(job.progress * 100))}%` }"
               />
             </div>
 
             <div
               v-if="job.output_path"
-              class="text-[11px] text-emerald-700 dark:text-emerald-300 truncate"
+              class="text-xs text-emerald-700 dark:text-emerald-300 truncate"
             >
               {{ t('styleExport.exportSuccess', { path: job.output_path }) }}
             </div>
             <div
               v-if="job.error"
-              class="text-[11px] text-rose-600 dark:text-rose-400"
+              class="text-xs text-rose-600 dark:text-rose-400"
             >
               {{ translateCoreError(job.error) }}
             </div>
@@ -817,7 +927,7 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
           <select
             :value="activeStyle.id"
             data-testid="style-template-select"
-            class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-xs text-ink focus:outline-none focus:border-accent"
+            class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @change="selectTemplate(($event.target as HTMLSelectElement).value)"
           >
             <option
@@ -828,36 +938,9 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
               {{ translateBuiltinName(tpl.i18n_key, tpl.name) }}
             </option>
           </select>
-
-          <div class="flex flex-wrap gap-1.5 pt-1">
-            <button
-              v-for="tpl in configStore.styleTemplates"
-              :key="`pill-${tpl.id}`"
-              type="button"
-              :data-testid="`style-template-pill-${tpl.id}`"
-              class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors"
-              :style="
-                activeStyle.id === tpl.id
-                  ? {
-                      backgroundColor: 'var(--accent)',
-                      color: 'var(--accent-fg)',
-                      borderColor: 'var(--accent)',
-                    }
-                  : undefined
-              "
-              :class="
-                activeStyle.id === tpl.id
-                  ? ''
-                  : 'border-hairline bg-surface-muted text-ink-secondary hover:text-ink'
-              "
-              @click="selectTemplate(tpl.id)"
-            >
-              {{ translateBuiltinName(tpl.i18n_key, tpl.name) }}
-            </button>
-          </div>
         </div>
 
-        <div class="pt-2 border-t border-hairline space-y-1.5">
+        <div class="pt-2 border-t border-border-soft space-y-1.5">
           <span class="block text-xs font-medium text-ink-secondary">
             {{ t('styleExport.saveAsTemplate') }}
           </span>
@@ -867,28 +950,30 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
               data-testid="style-template-name-input"
               type="text"
               :placeholder="t('styleExport.templateNamePlaceholder')"
-              class="flex-1 min-w-0 rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink focus:outline-none focus:border-accent"
+              class="flex-1 min-w-0 rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             />
             <button
               type="button"
               data-testid="save-style-template-btn"
               :disabled="!newTemplateName.trim() || savingTemplate"
-              class="inline-flex items-center gap-1 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong disabled:opacity-45 shrink-0"
+              class="inline-flex items-center gap-1 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="saveAsNewTemplate"
             >
               <BookmarkPlus class="w-3.5 h-3.5" />
               <span>{{ t('styleExport.saveTemplateAction') }}</span>
             </button>
           </div>
-          <p v-if="templateSavedToast" class="text-[11px] text-emerald-600 dark:text-emerald-400">
-            {{ t('styleExport.templateSaved') }}
-          </p>
+          <ToastBanner
+            :message="templateSavedToast ? t('styleExport.templateSaved') : null"
+            tone="success"
+            @close="templateSavedToast = false"
+          />
         </div>
       </section>
 
       <!-- Layout Controls -->
       <section class="clarity-card p-4 space-y-3">
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-2 gap-3 items-center">
           <label class="block space-y-1 col-span-2">
             <span class="text-xs font-medium text-ink-secondary">
               {{ t('styleExport.bilingualOrder') }}
@@ -896,7 +981,7 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
             <select
               v-model="activeStyle.bilingual_order"
               data-testid="style-bilingual-order"
-              class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink"
+              class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             >
               <option value="target_top">{{ t('styleExport.orderOptions.target_top') }}</option>
               <option value="source_top">{{ t('styleExport.orderOptions.source_top') }}</option>
@@ -912,7 +997,7 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
             <select
               v-model.number="activeStyle.alignment"
               data-testid="style-alignment"
-              class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink"
+              class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             >
               <option
                 v-for="pos in [1, 2, 3, 4, 5, 6, 7, 8, 9]"
@@ -925,9 +1010,10 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
           </label>
 
           <label class="block space-y-1">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('styleExport.marginBottom') }} ({{ activeStyle.margin_bottom }}px)
-            </span>
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium text-ink-secondary">{{ t('styleExport.marginBottom') }}</span>
+              <span class="tabular-nums text-ink">{{ activeStyle.margin_bottom }}px</span>
+            </div>
             <input
               v-model.number="activeStyle.margin_bottom"
               data-testid="style-margin-bottom"
@@ -939,9 +1025,10 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
           </label>
 
           <label class="block space-y-1 col-span-2">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('styleExport.lineSpacing') }} ({{ activeStyle.line_spacing }}px)
-            </span>
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium text-ink-secondary">{{ t('styleExport.lineSpacing') }}</span>
+              <span class="tabular-nums text-ink">{{ activeStyle.line_spacing }}px</span>
+            </div>
             <input
               v-model.number="activeStyle.line_spacing"
               data-testid="style-line-spacing"
@@ -954,19 +1041,23 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
         </div>
       </section>
 
-      <!-- Primary Track Controls -->
-      <section class="clarity-card p-4 space-y-3">
-        <h3 class="text-xs font-semibold uppercase tracking-wide text-ink-secondary">
-          {{ t('styleExport.primaryTrack') }}
+      <!-- Primary & Secondary Track Controls -->
+      <section
+        v-for="section in trackSections"
+        :key="section.key"
+        class="clarity-card p-4 space-y-3"
+      >
+        <h3 class="text-sm font-semibold text-ink">
+          {{ section.title }}
         </h3>
 
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-2 gap-3 items-center">
           <label class="block space-y-1 col-span-2">
             <span class="text-xs font-medium text-ink-secondary">{{ t('styleExport.fontFamily') }}</span>
             <select
-              v-model="activeStyle.primary.font_name"
-              data-testid="style-primary-font"
-              class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink"
+              v-model="activeStyle[section.key].font_name"
+              :data-testid="section.fontTestId"
+              class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             >
               <option v-for="font in fontOptions" :key="font" :value="font">
                 {{ font }}
@@ -977,14 +1068,14 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
           <label class="block space-y-1 col-span-2">
             <div class="flex items-center justify-between text-xs">
               <span class="font-medium text-ink-secondary">{{ t('styleExport.fontSize') }}</span>
-              <span class="tabular-nums text-ink">{{ activeStyle.primary.font_size }}</span>
+              <span class="tabular-nums text-ink">{{ activeStyle[section.key].font_size }}</span>
             </div>
             <input
-              v-model.number="activeStyle.primary.font_size"
-              data-testid="style-primary-font-size"
+              v-model.number="activeStyle[section.key].font_size"
+              :data-testid="section.fontSizeTestId"
               type="range"
-              min="16"
-              max="96"
+              :min="section.minFontSize"
+              :max="section.maxFontSize"
               class="w-full accent-[var(--accent)]"
             />
           </label>
@@ -992,27 +1083,28 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
           <label class="flex items-center justify-between gap-2 text-xs text-ink-secondary">
             <span>{{ t('styleExport.primaryColor') }}</span>
             <input
-              v-model="activeStyle.primary.primary_color"
+              v-model="activeStyle[section.key].primary_color"
               type="color"
-              class="h-7 w-10 rounded border border-hairline bg-surface p-0.5"
+              class="h-7 w-10 rounded-[8px] border border-hairline bg-input-bg p-0.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             />
           </label>
 
           <label class="flex items-center justify-between gap-2 text-xs text-ink-secondary">
             <span>{{ t('styleExport.outlineColor') }}</span>
             <input
-              v-model="activeStyle.primary.outline_color"
+              v-model="activeStyle[section.key].outline_color"
               type="color"
-              class="h-7 w-10 rounded border border-hairline bg-surface p-0.5"
+              class="h-7 w-10 rounded-[8px] border border-hairline bg-input-bg p-0.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             />
           </label>
 
           <label class="block space-y-1">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('styleExport.outlineWidth') }} ({{ activeStyle.primary.outline_width }})
-            </span>
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium text-ink-secondary">{{ t('styleExport.outlineWidth') }}</span>
+              <span class="tabular-nums text-ink">{{ activeStyle[section.key].outline_width }}</span>
+            </div>
             <input
-              v-model.number="activeStyle.primary.outline_width"
+              v-model.number="activeStyle[section.key].outline_width"
               type="range"
               min="0"
               max="6"
@@ -1022,11 +1114,12 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
           </label>
 
           <label class="block space-y-1">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('styleExport.shadowDepth') }} ({{ activeStyle.primary.shadow_depth }})
-            </span>
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium text-ink-secondary">{{ t('styleExport.shadowDepth') }}</span>
+              <span class="tabular-nums text-ink">{{ activeStyle[section.key].shadow_depth }}</span>
+            </div>
             <input
-              v-model.number="activeStyle.primary.shadow_depth"
+              v-model.number="activeStyle[section.key].shadow_depth"
               type="range"
               min="0"
               max="6"
@@ -1038,12 +1131,12 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
           <label class="flex items-center justify-between gap-2 text-xs text-ink-secondary">
             <span>{{ t('styleExport.backgroundColor') }}</span>
             <input
-              :value="activeStyle.primary.background_color || '#000000'"
+              :value="activeStyle[section.key].background_color || '#000000'"
               type="color"
-              class="h-7 w-10 rounded border border-hairline bg-surface p-0.5"
+              class="h-7 w-10 rounded-[8px] border border-hairline bg-input-bg p-0.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @input="
                 setTrackBgColor(
-                  activeStyle.primary,
+                  activeStyle[section.key],
                   ($event.target as HTMLInputElement).value,
                 )
               "
@@ -1051,154 +1144,26 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
           </label>
 
           <label class="block space-y-1">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('styleExport.backgroundOpacity') }} ({{ Math.round(activeStyle.primary.background_opacity * 100) }}%)
-            </span>
-            <input
-              v-model.number="activeStyle.primary.background_opacity"
-              type="range"
-              min="0"
-              max="1"
-              step="0.05"
-              class="w-full accent-[var(--accent)]"
-              @input="onTrackBgOpacityInput(activeStyle.primary)"
-            />
-          </label>
-
-          <label class="inline-flex items-center gap-2 text-xs text-ink cursor-pointer">
-            <input
-              v-model="activeStyle.primary.bold"
-              type="checkbox"
-              class="rounded accent-[var(--accent)]"
-            />
-            <span>{{ t('styleExport.bold') }}</span>
-          </label>
-
-          <label class="inline-flex items-center gap-2 text-xs text-ink cursor-pointer">
-            <input
-              v-model="activeStyle.primary.italic"
-              type="checkbox"
-              class="rounded accent-[var(--accent)]"
-            />
-            <span>{{ t('styleExport.italic') }}</span>
-          </label>
-        </div>
-      </section>
-
-      <!-- Secondary Track Controls -->
-      <section class="clarity-card p-4 space-y-3">
-        <h3 class="text-xs font-semibold uppercase tracking-wide text-ink-secondary">
-          {{ t('styleExport.secondaryTrack') }}
-        </h3>
-
-        <div class="grid grid-cols-2 gap-3">
-          <label class="block space-y-1 col-span-2">
-            <span class="text-xs font-medium text-ink-secondary">{{ t('styleExport.fontFamily') }}</span>
-            <select
-              v-model="activeStyle.secondary.font_name"
-              data-testid="style-secondary-font"
-              class="w-full rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink"
-            >
-              <option v-for="font in fontOptions" :key="font" :value="font">
-                {{ font }}
-              </option>
-            </select>
-          </label>
-
-          <label class="block space-y-1 col-span-2">
             <div class="flex items-center justify-between text-xs">
-              <span class="font-medium text-ink-secondary">{{ t('styleExport.fontSize') }}</span>
-              <span class="tabular-nums text-ink">{{ activeStyle.secondary.font_size }}</span>
+              <span class="font-medium text-ink-secondary">{{ t('styleExport.backgroundOpacity') }}</span>
+              <span class="tabular-nums text-ink">
+                {{ Math.round(activeStyle[section.key].background_opacity * 100) }}%
+              </span>
             </div>
             <input
-              v-model.number="activeStyle.secondary.font_size"
-              data-testid="style-secondary-font-size"
-              type="range"
-              min="12"
-              max="72"
-              class="w-full accent-[var(--accent)]"
-            />
-          </label>
-
-          <label class="flex items-center justify-between gap-2 text-xs text-ink-secondary">
-            <span>{{ t('styleExport.primaryColor') }}</span>
-            <input
-              v-model="activeStyle.secondary.primary_color"
-              type="color"
-              class="h-7 w-10 rounded border border-hairline bg-surface p-0.5"
-            />
-          </label>
-
-          <label class="flex items-center justify-between gap-2 text-xs text-ink-secondary">
-            <span>{{ t('styleExport.outlineColor') }}</span>
-            <input
-              v-model="activeStyle.secondary.outline_color"
-              type="color"
-              class="h-7 w-10 rounded border border-hairline bg-surface p-0.5"
-            />
-          </label>
-
-          <label class="block space-y-1">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('styleExport.outlineWidth') }} ({{ activeStyle.secondary.outline_width }})
-            </span>
-            <input
-              v-model.number="activeStyle.secondary.outline_width"
-              type="range"
-              min="0"
-              max="6"
-              step="0.2"
-              class="w-full accent-[var(--accent)]"
-            />
-          </label>
-
-          <label class="block space-y-1">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('styleExport.shadowDepth') }} ({{ activeStyle.secondary.shadow_depth }})
-            </span>
-            <input
-              v-model.number="activeStyle.secondary.shadow_depth"
-              type="range"
-              min="0"
-              max="6"
-              step="0.5"
-              class="w-full accent-[var(--accent)]"
-            />
-          </label>
-
-          <label class="flex items-center justify-between gap-2 text-xs text-ink-secondary">
-            <span>{{ t('styleExport.backgroundColor') }}</span>
-            <input
-              :value="activeStyle.secondary.background_color || '#000000'"
-              type="color"
-              class="h-7 w-10 rounded border border-hairline bg-surface p-0.5"
-              @input="
-                setTrackBgColor(
-                  activeStyle.secondary,
-                  ($event.target as HTMLInputElement).value,
-                )
-              "
-            />
-          </label>
-
-          <label class="block space-y-1">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('styleExport.backgroundOpacity') }} ({{ Math.round(activeStyle.secondary.background_opacity * 100) }}%)
-            </span>
-            <input
-              v-model.number="activeStyle.secondary.background_opacity"
+              v-model.number="activeStyle[section.key].background_opacity"
               type="range"
               min="0"
               max="1"
               step="0.05"
               class="w-full accent-[var(--accent)]"
-              @input="onTrackBgOpacityInput(activeStyle.secondary)"
+              @input="onTrackBgOpacityInput(activeStyle[section.key])"
             />
           </label>
 
           <label class="inline-flex items-center gap-2 text-xs text-ink cursor-pointer">
             <input
-              v-model="activeStyle.secondary.bold"
+              v-model="activeStyle[section.key].bold"
               type="checkbox"
               class="rounded accent-[var(--accent)]"
             />
@@ -1207,7 +1172,7 @@ function onTrackBgOpacityInput(track: TrackStyle): void {
 
           <label class="inline-flex items-center gap-2 text-xs text-ink cursor-pointer">
             <input
-              v-model="activeStyle.secondary.italic"
+              v-model="activeStyle[section.key].italic"
               type="checkbox"
               class="rounded accent-[var(--accent)]"
             />

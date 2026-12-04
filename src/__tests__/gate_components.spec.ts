@@ -21,6 +21,9 @@ vi.mock('@tauri-apps/api/webview', () => ({
   }),
 }));
 import SidebarNav from '@/components/SidebarNav.vue';
+import CostSummaryPopover from '@/components/CostSummaryPopover.vue';
+import ToastBanner from '@/components/ToastBanner.vue';
+import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import PipelineStepList from '@/components/PipelineStepList.vue';
 import ProofreadTable from '@/components/ProofreadTable.vue';
@@ -520,10 +523,13 @@ describe('Phase 3 Task 4 UI component gates', () => {
     await targetInput.setValue('校对修改第一句');
     expect(wrapper.find('[data-testid="proofread-manual-badge"]').exists()).toBe(true);
 
-    // Invalid timestamp (end <= start) shows error and disables save
+    // Invalid timestamp (end <= start) shows error, lifts row z-20, and disables save
     await wrapper.get('[data-testid="cue-end-1"]').setValue('00:00.500');
     await nextTick();
     expect(wrapper.find('[data-testid="cue-time-error-1"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="cue-row"][data-cue-id="1"]').classes()).toContain('z-20');
+    expect(wrapper.get('[data-testid="cue-source-1"]').classes()).toContain('block');
+    expect(wrapper.get('[data-testid="cue-target-1"]').classes()).toContain('block');
     expect((wrapper.get('[data-testid="save-proofread-btn"]').element as HTMLButtonElement).disabled).toBe(true);
 
     // Fix timestamp (end > start)
@@ -1305,5 +1311,700 @@ describe('Phase 3 Task 4 UI component gates', () => {
     } finally {
       delete win.__TAURI_INTERNALS__;
     }
+  });
+});
+
+describe('UI redesign Task 3: shared primitives, sidebar & i18n lang sync', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('SidebarNav uses semantic active tokens without inline var(--accent) or static statusReady pill', async () => {
+    const appStore = useAppStore();
+    await appStore.refreshHistory();
+    appStore.navigateTo('presets');
+
+    const wrapper = mount(SidebarNav);
+    const presetsBtn = wrapper.get('[data-testid="nav-presets"]');
+    expect(presetsBtn.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(presetsBtn.classes()).toContain('bg-active-bg');
+    expect(presetsBtn.classes()).toContain('text-active-fg');
+
+    expect(wrapper.text()).not.toContain(useI18n().t('app.statusReady'));
+
+    const configEl = wrapper.get('[data-testid="nav-config-section"]').element;
+    const historyEl = wrapper.get('[data-testid="nav-history-section"]').element;
+    expect(configEl.compareDocumentPosition(historyEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('ToastBanner auto-emits close after 2500ms and supports manual dismiss', async () => {
+    vi.useFakeTimers();
+    try {
+      const wrapper = mount(ToastBanner, {
+        props: {
+          message: 'Saved',
+        },
+      });
+      expect(wrapper.text()).toContain('Saved');
+
+      vi.advanceTimersByTime(2499);
+      expect(wrapper.emitted('close')).toBeUndefined();
+
+      vi.advanceTimersByTime(1);
+      expect(wrapper.emitted('close')).toHaveLength(1);
+
+      const dismissBtn = wrapper.get('button[aria-label]');
+      await dismissBtn.trigger('click');
+      expect(wrapper.emitted('close')).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('WorkspaceHeader renders title, optional subtitle, meta slot, and actions slot', () => {
+    const wrapper = mount(WorkspaceHeader, {
+      props: {
+        title: 'Models & Engines',
+        subtitle: 'Configure LLM and ASR providers',
+      },
+      slots: {
+        meta: '<span data-testid="header-meta">2 active</span>',
+        actions: '<button data-testid="header-action">Save</button>',
+      },
+    });
+    expect(wrapper.text()).toContain('Models & Engines');
+    expect(wrapper.text()).toContain('Configure LLM and ASR providers');
+    expect(wrapper.find('[data-testid="header-meta"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="header-action"]').exists()).toBe(true);
+  });
+
+  it('useI18n().setUiLanguage syncs document.documentElement.lang accurately', () => {
+    const i18n = useI18n();
+    i18n.setUiLanguage('ja-JP');
+    expect(document.documentElement.lang).toBe('ja');
+
+    i18n.setUiLanguage('en-US');
+    expect(document.documentElement.lang).toBe('en');
+
+    i18n.setUiLanguage('zh-TW');
+    expect(document.documentElement.lang).toBe('zh-TW');
+
+    i18n.setUiLanguage('zh-CN');
+    expect(document.documentElement.lang).toBe('zh-CN');
+  });
+});
+
+describe('UI redesign Task 4: TargetLanguageSelector, NewTaskView, BatchView & SettingsView', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('TargetLanguageSelector hides custom input for preset languages and shows it immediately when __custom__ is chosen', async () => {
+    const wrapper = mount(TargetLanguageSelector, {
+      props: {
+        modelValue: 'zh-CN',
+        selectTestId: 'target-select',
+        customInputTestId: 'target-custom',
+      },
+    });
+
+    expect(wrapper.find('[data-testid="target-custom"]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="target-select"]').setValue('__custom__');
+    expect(wrapper.find('[data-testid="target-custom"]').exists()).toBe(true);
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['']);
+  });
+
+  it('SettingsView standalone renders WorkspaceHeader, tracks unsaved changes on default_export_format, and uses floating segmented theme buttons', async () => {
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(SettingsView);
+    await flushPromises();
+
+    expect(wrapper.findComponent(WorkspaceHeader).exists()).toBe(true);
+    expect(wrapper.find('[data-testid="settings-unsaved-hint"]').exists()).toBe(false);
+
+    const systemBtn = wrapper.get('[data-testid="theme-mode-system"]');
+    expect(systemBtn.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(systemBtn.classes()).toContain('bg-surface');
+    expect(systemBtn.classes()).toContain('shadow-tab');
+
+    const exportFormatSelect = wrapper
+      .findAll('select')
+      .find((s) => s.find('option[value="srt"]').exists());
+    expect(exportFormatSelect).toBeDefined();
+    await exportFormatSelect!.setValue('srt');
+    await nextTick();
+
+    const unsavedHint = wrapper.get('[data-testid="settings-unsaved-hint"]');
+    expect(unsavedHint.text()).toContain(useI18n().t('settings.unsavedChanges'));
+
+    const saveBtn = wrapper.get('[data-testid="save-settings-btn"]');
+    expect(saveBtn.classes()).toContain('btn-accent');
+    await saveBtn.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="settings-unsaved-hint"]').exists()).toBe(false);
+    expect(wrapper.findComponent(ToastBanner).exists()).toBe(true);
+
+    // Changing default_target_language also surfaces settings-unsaved-hint
+    await wrapper.get('[data-testid="settings-target-language"]').setValue('en');
+    await nextTick();
+    expect(wrapper.get('[data-testid="settings-unsaved-hint"]').text()).toContain(
+      useI18n().t('settings.unsavedChanges'),
+    );
+    await saveBtn.trigger('click');
+    await flushPromises();
+    expect(configStore.settings.default_target_language).toBe('en');
+    expect(wrapper.find('[data-testid="settings-unsaved-hint"]').exists()).toBe(false);
+  });
+
+  it('NewTaskView and BatchView render WorkspaceHeader and BatchView uses ToastBanner for export notice', async () => {
+    const mock = createMockApiClient();
+    setApiClient(mock);
+
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    await configStore.loadAll();
+
+    const newTaskWrapper = mount(NewTaskView);
+    await flushPromises();
+    expect(newTaskWrapper.findComponent(WorkspaceHeader).exists()).toBe(true);
+
+    const defaultPreset = configStore.workflowPresets[1];
+    const created = await apiClient.createTasks(
+      [
+        {
+          source_media_path: '/mock/media/t4_clip.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: defaultPreset.id,
+            preset_name: defaultPreset.name,
+            nodes: cloneData(defaultPreset.nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'T4 Clip',
+        },
+      ],
+      'T4 Batch',
+      true,
+    );
+    await appStore.refreshHistory();
+    appStore.openBatch(created.batch_id!);
+
+    const batchWrapper = mount(BatchView);
+    await flushPromises();
+
+    const header = batchWrapper.findComponent(WorkspaceHeader);
+    expect(header.exists()).toBe(true);
+    expect(header.find('[data-testid="batch-export-btn"]').exists()).toBe(true);
+
+    const taskId = created.task_ids[0];
+    await batchWrapper.get(`[data-testid="batch-select-${taskId}"]`).setValue(true);
+    await batchWrapper.get('[data-testid="batch-export-btn"]').trigger('click');
+    await batchWrapper.get('[data-testid="batch-export-submit-btn"]').trigger('click');
+    await flushPromises();
+
+    const toast = batchWrapper.findComponent(ToastBanner);
+    expect(toast.exists()).toBe(true);
+    expect(toast.attributes('data-testid')).toBe('batch-export-notice');
+  });
+});
+
+describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable & StylePreviewPanel', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('TaskDetailView uses WorkspaceHeader, floating shadow-tab styling without var(--accent), and handles next-step from ProofreadTable', async () => {
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    await configStore.loadAll();
+    await appStore.refreshHistory();
+    appStore.openTask('task-1');
+
+    const wrapper = mount(TaskDetailView);
+    await flushPromises();
+
+    expect(wrapper.findComponent(WorkspaceHeader).exists()).toBe(true);
+    expect(wrapper.get('[data-testid="task-detail-title"]').text()).toBe('TED_Talk_Demo.mp4');
+
+    const tabs = wrapper.findAll('[role="tab"]');
+    expect(tabs).toHaveLength(3);
+
+    const pipelineTab = wrapper.get('[data-testid="tab-pipeline"]');
+    const proofreadTab = wrapper.get('[data-testid="tab-proofread"]');
+    const styleTab = wrapper.get('[data-testid="tab-style"]');
+
+    expect(pipelineTab.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(pipelineTab.classes()).toContain('bg-surface');
+    expect(pipelineTab.classes()).toContain('shadow-tab');
+    expect(pipelineTab.classes()).toContain('text-ink');
+    expect(proofreadTab.classes()).toContain('text-ink-muted');
+    expect(proofreadTab.classes()).not.toContain('shadow-tab');
+
+    await proofreadTab.trigger('click');
+    await flushPromises();
+    expect(proofreadTab.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(proofreadTab.classes()).toContain('bg-surface');
+    expect(proofreadTab.classes()).toContain('shadow-tab');
+
+    await wrapper.get('[data-testid="proofread-next-style-btn"]').trigger('click');
+    await flushPromises();
+    expect(styleTab.attributes('aria-selected')).toBe('true');
+    expect(styleTab.classes()).toContain('shadow-tab');
+    expect(wrapper.find('[data-testid="style-preview-stage"]').exists()).toBe(true);
+  });
+
+  it('PipelineStepList renders single expandable task-cost-header without duplicate CostSummaryPopover or raw node.kind pills', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(PipelineStepList);
+    await flushPromises();
+
+    const costHeaders = wrapper.findAll('[data-testid="task-cost-header"]');
+    expect(costHeaders).toHaveLength(1);
+    expect(wrapper.findComponent(CostSummaryPopover).exists()).toBe(false);
+
+    const costHeader = costHeaders[0];
+    expect(costHeader.find('[data-testid="task-cache-hit-rate"]').exists()).toBe(true);
+    const toggleBtn = costHeader.get('[data-testid="cost-breakdown-toggle"]');
+    expect(costHeader.find('[data-testid="cost-step-translate"]').exists()).toBe(false);
+
+    await toggleBtn.trigger('click');
+    await nextTick();
+    expect(costHeader.find('[data-testid="cost-step-translate"]').exists()).toBe(true);
+
+    const text = wrapper.text();
+    expect(text).not.toContain('extract_audio');
+    expect(text).not.toContain('llm_transform');
+    expect(text).not.toContain('smart_split');
+
+    await wrapper.get('[data-testid="task-global-context"]').setValue('Updated glossary');
+    await wrapper.get('[data-testid="save-snapshot-btn"]').trigger('click');
+    await flushPromises();
+    const toast = wrapper.findComponent(ToastBanner);
+    expect(toast.exists()).toBe(true);
+    expect(toast.text()).toContain(useI18n().t('taskDetail.snapshotSaved'));
+  });
+
+  it('ProofreadTable exposes proofread-next-style-btn emitting next-step, avoids fixed h-[600px], and bounds 10k cue DOM rows', async () => {
+    const cues = Array.from({ length: 10_000 }, (_, i) => ({
+      id: i + 1,
+      start_ms: i * 1000,
+      end_ms: i * 1000 + 800,
+      source_text: `Source ${i + 1}`,
+      target_text: `译文 ${i + 1}`,
+      words: null,
+    }));
+
+    const wrapper = mount(ProofreadTable, { props: { cues } });
+    await flushPromises();
+    await nextTick();
+
+    const rows = wrapper.findAll('[data-testid="cue-row"]');
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.length).toBeLessThan(80);
+
+    const scrollContainer = wrapper.get('[data-testid="proofread-scroll-container"]');
+    expect(scrollContainer.classes()).not.toContain('h-[600px]');
+    expect(scrollContainer.classes()).toContain('flex-1');
+
+    const nextBtn = wrapper.get('[data-testid="proofread-next-style-btn"]');
+    await nextBtn.trigger('click');
+    expect(wrapper.emitted('next-step')).toHaveLength(1);
+  });
+
+  it('StylePreviewPanel clamps previewScale in jsdom 0-width / null media_probe, removes duplicate template pills, and groups export controls', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(StylePreviewPanel);
+    await flushPromises();
+
+    // jsdom reports width = 0; fontSize must remain finite and > 8px
+    const primaryLine = wrapper.get('[data-testid="preview-primary-line"]').element as HTMLElement;
+    const fontPx = Number.parseFloat(primaryLine.style.fontSize);
+    expect(Number.isFinite(fontPx)).toBe(true);
+    expect(fontPx).toBeGreaterThan(8);
+
+    // No duplicate pill buttons; keep select + all 5 export buttons
+    expect(wrapper.findAll('[data-testid^="style-template-pill-"]')).toHaveLength(0);
+    expect(wrapper.find('[data-testid="style-template-select"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-srt-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-ass-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-soft-mkv-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-soft-mp4-btn"]').exists()).toBe(true);
+
+    const hardBtn = wrapper.get('[data-testid="export-hard-mp4-btn"]');
+    expect(hardBtn.classes()).toContain('btn-accent');
+    expect(wrapper.get('[data-testid="precise-preview-btn"]').classes()).not.toContain('btn-accent');
+
+    // Also verify null media_probe and narrow ResizeObserver width clamp (>= 0.25)
+    const origResizeObserver = globalThis.ResizeObserver;
+    const resizeState: {
+      cb: ((entries: Array<{ contentRect: { width: number } }>) => void) | null;
+    } = { cb: null };
+    globalThis.ResizeObserver = class {
+      constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) {
+        resizeState.cb = cb;
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const taskNoProbe = cloneData(taskStore.activeTaskDetail!.task);
+      taskNoProbe.media_probe = null;
+      const wrapper2 = mount(StylePreviewPanel, {
+        props: {
+          task: taskNoProbe,
+          cues: taskStore.activeProofreadDoc!.doc.cues,
+        },
+      });
+      await flushPromises();
+
+      expect(resizeState.cb).not.toBeNull();
+      // Trigger tiny width (100px / 1920px < 0.25) -> clamped to 0.25 -> 52 * 0.25 = 13px > 8px
+      resizeState.cb!([{ contentRect: { width: 100 } }]);
+      await nextTick();
+      const clampedPx = Number.parseFloat(
+        (wrapper2.get('[data-testid="preview-primary-line"]').element as HTMLElement).style.fontSize,
+      );
+      expect(Number.isFinite(clampedPx)).toBe(true);
+      expect(clampedPx).toBeGreaterThanOrEqual(13);
+
+      // Trigger width = 0 -> falls back safely to 0.48 -> > 20px
+      resizeState.cb!([{ contentRect: { width: 0 } }]);
+      await nextTick();
+      const zeroFallbackPx = Number.parseFloat(
+        (wrapper2.get('[data-testid="preview-primary-line"]').element as HTMLElement).style.fontSize,
+      );
+      expect(Number.isFinite(zeroFallbackPx)).toBe(true);
+      expect(zeroFallbackPx).toBeGreaterThan(20);
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver;
+    }
+  });
+});
+
+describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSummaryPopover', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('ModelsEnginesView hides Set Active and renders empty-state guidance when asrProviders is empty, opening form on Add', async () => {
+    const base = createMockApiClient();
+    const saveSettingsSpy = vi.spyOn(base, 'saveSettings');
+    setApiClient({
+      ...base,
+      listProviders: async () => {
+        const providers = await base.listProviders();
+        return {
+          ...providers,
+          asr_providers: [],
+        };
+      },
+    });
+
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(ModelsEnginesView);
+    await flushPromises();
+
+    expect(wrapper.findComponent(WorkspaceHeader).exists()).toBe(true);
+    const llmTab = wrapper.get('[data-testid="models-tab-llm"]');
+    expect(llmTab.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(llmTab.classes()).toContain('bg-surface');
+    expect(llmTab.classes()).toContain('shadow-tab');
+
+    await wrapper.get('[data-testid="models-tab-cloud-asr"]').trigger('click');
+    await nextTick();
+
+    const setActiveLabel = useI18n().t('models.setActive');
+    const setActiveButtons = wrapper
+      .findAll('button')
+      .filter((btn) => btn.text().includes(setActiveLabel));
+    expect(setActiveButtons).toHaveLength(0);
+    expect(wrapper.find('[data-testid="set-active-asr-btn"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain(useI18n().t('models.emptyAsrProviders'));
+    expect(wrapper.find('[data-testid="asr-provider-name"]').exists()).toBe(false);
+    expect(saveSettingsSpy).not.toHaveBeenCalled();
+
+    await wrapper.get('[data-testid="add-asr-provider-btn"]').trigger('click');
+    await nextTick();
+
+    expect(wrapper.find('[data-testid="asr-provider-name"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="set-active-asr-btn"]').exists()).toBe(false);
+  });
+
+  it('ModelsEnginesView engines tab renders localized encoder names, collapsible SHA-256, and zero mock-mode phrasing', async () => {
+    const base = createMockApiClient();
+    setApiClient({
+      ...base,
+      getEngineStatus: async () => ({
+        ...(await base.getEngineStatus()),
+        available_encoders: ['nvenc', 'qsv', 'amf', 'video_toolbox', 'vaapi', 'software_libx264'],
+      }),
+    });
+
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(ModelsEnginesView);
+    await flushPromises();
+
+    await wrapper.get('[data-testid="models-tab-engines"]').trigger('click');
+    await nextTick();
+
+    const text = wrapper.text();
+    expect(text).toContain(useI18n().t('models.encoders.software_libx264'));
+    expect(text).toContain(useI18n().t('models.encoders.nvenc'));
+    expect(text).toContain(useI18n().t('models.encoders.video_toolbox'));
+    expect(text).not.toContain('software_libx264');
+    expect(text).not.toMatch(/模拟模式|mock mode/i);
+
+    const details = wrapper.find('details');
+    expect(details.exists()).toBe(true);
+    expect(details.text()).toContain(useI18n().t('models.advancedSha256'));
+    expect(details.find('[data-testid="asset-sha256-input"]').exists()).toBe(true);
+    expect(wrapper.find('[title="/mock/bin/ffmpeg"]').exists()).toBe(true);
+    expect(wrapper.find('[title="/mock/bin/ffprobe"]').exists()).toBe(true);
+  });
+
+  it('WorkflowPresetsView uses WorkspaceHeader, bg-active-bg selection, ToastBanner, and hides raw node.kind pills', async () => {
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(WorkflowPresetsView);
+    await flushPromises();
+
+    const header = wrapper.findComponent(WorkspaceHeader);
+    expect(header.exists()).toBe(true);
+    expect(header.find('[data-testid="create-preset-btn"]').exists()).toBe(true);
+
+    const selectedItem = wrapper.get('[data-testid="preset-item-preset-default"]');
+    expect(selectedItem.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(selectedItem.classes()).toContain('bg-active-bg');
+    expect(selectedItem.classes()).toContain('text-active-fg');
+
+    const text = wrapper.text();
+    expect(text).not.toContain('extract_audio');
+    expect(text).not.toContain('llm_transform');
+    expect(text).not.toContain('smart_split');
+    expect(text).toContain(useI18n().t('workflow.node.extract_audio'));
+    expect(text).toContain(useI18n().t('workflow.node.translate'));
+
+    const translateToggle = wrapper
+      .get('[data-testid="preset-node-translate"]')
+      .get('button[aria-expanded]');
+    expect(translateToggle.attributes('aria-expanded')).toBe('false');
+    await translateToggle.trigger('click');
+    await nextTick();
+    expect(translateToggle.attributes('aria-expanded')).toBe('true');
+
+    await wrapper.get('[data-testid="duplicate-preset-btn"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="save-preset-btn"]').trigger('click');
+    await flushPromises();
+
+    const toast = wrapper.findComponent(ToastBanner);
+    expect(toast.exists()).toBe(true);
+    expect(toast.text()).toContain(useI18n().t('presets.savedToast'));
+  });
+
+  it('final review fixes: accent budget, SHA-256 details toggle, localized preset descriptions, and encoder labels', async () => {
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+
+    // 1. ModelsEnginesView engines tab has single .btn-accent and reactive <details> toggle
+    const modelsWrapper = mount(ModelsEnginesView);
+    await flushPromises();
+    await modelsWrapper.get('[data-testid="models-tab-engines"]').trigger('click');
+    await nextTick();
+
+    expect(modelsWrapper.findAll('.btn-accent')).toHaveLength(1);
+    const details = modelsWrapper.find('details');
+    (details.element as HTMLDetailsElement).open = true;
+    await details.trigger('toggle');
+    await modelsWrapper.get('[data-testid="asset-sha256-input"]').setValue('bad-sha');
+    await nextTick();
+    expect((details.element as HTMLDetailsElement).open).toBe(true);
+
+    await modelsWrapper.get('[data-testid="download-ffmpeg-btn"]').trigger('click');
+    await flushPromises();
+    expect(modelsWrapper.find('[data-testid="sha256-validation-error"]').exists()).toBe(true);
+    expect((details.element as HTMLDetailsElement).open).toBe(true);
+
+    // 2. WorkflowPresetsView demotes create-preset-btn and localizes built-in descriptions
+    const presetsWrapper = mount(WorkflowPresetsView);
+    await flushPromises();
+    expect(presetsWrapper.get('[data-testid="create-preset-btn"]').classes()).not.toContain('btn-accent');
+    expect(presetsWrapper.findAll('.btn-accent')).toHaveLength(0);
+    expect(presetsWrapper.text()).toContain(useI18n().t('workflow.presetDesc.default'));
+    expect(
+      (presetsWrapper.get('[data-testid="preset-description-input"]').element as HTMLInputElement).value,
+    ).toBe(useI18n().t('workflow.presetDesc.default'));
+
+    useI18n().setUiLanguage('ja-JP');
+    await nextTick();
+    expect(presetsWrapper.text()).toContain(useI18n().t('workflow.presetDesc.default'));
+    expect(
+      (presetsWrapper.get('[data-testid="preset-description-input"]').element as HTMLInputElement).value,
+    ).toBe(useI18n().t('workflow.presetDesc.default'));
+
+    await presetsWrapper.get('[data-testid="duplicate-preset-btn"]').trigger('click');
+    await nextTick();
+    expect(presetsWrapper.findAll('.btn-accent')).toHaveLength(1);
+
+    // 3. StylePreviewPanel formats encoder labels in export job progress without raw enums
+    useI18n().setUiLanguage('en-US');
+    await taskStore.selectTask('task-1');
+    const styleWrapper = mount(StylePreviewPanel);
+    await flushPromises();
+    appStore.exportJobs['job-enc-test'] = {
+      job_id: 'job-enc-test',
+      task_id: 'task-1',
+      progress: 0.5,
+      encoder: 'software_libx264',
+      completed: false,
+      output_path: null,
+      error: null,
+    };
+    await nextTick();
+    const jobEl = styleWrapper.get('[data-testid="export-job-job-enc-test"]');
+    expect(jobEl.text()).toContain(useI18n().t('models.encoders.software_libx264'));
+    expect(jobEl.text()).not.toContain('software_libx264');
+
+    // 4. PipelineStepList omits trailing separator when local_asr.model_name is blank
+    configStore.settings.active_asr_mode = 'local';
+    configStore.settings.local_asr.model_name = '';
+    const detail = await apiClient.getTaskDetail('task-1');
+    detail.node_runs = [];
+    taskStore.activeTaskDetail = detail;
+    const pipelineWrapper = mount(PipelineStepList);
+    await flushPromises();
+    const asrStep = pipelineWrapper.get('[data-testid="step-card-asr"]');
+    expect(asrStep.text()).toContain(useI18n().t('models.asrModes.local'));
+    expect(asrStep.text()).not.toContain(`${useI18n().t('models.asrModes.local')} ·`);
+
+    // 5. SidebarNav active history task subtitle omits opacity-75 for contrast
+    await appStore.refreshHistory();
+    appStore.openTask('task-1');
+    const sidebarWrapper = mount(SidebarNav);
+    const activeTaskItem = sidebarWrapper.get('[data-testid="history-task-task-1"]');
+    expect(activeTaskItem.findAll('.opacity-75').filter((el) => el.text().includes('→'))).toHaveLength(0);
+  });
+
+  it('CostSummaryPopover renders badges and hints without sub-12px font classes', async () => {
+    const wrapper = mount(CostSummaryPopover, {
+      props: {
+        summary: {
+          stage: 'pre_run',
+          steps: [
+            {
+              node_id: 'translate',
+              node_name: 'Translate',
+              price_state: { kind: 'estimated_range', min: 0.01, max: 0.02 },
+              currency: 'usd',
+              estimated_tokens_min: 100,
+              estimated_tokens_max: 200,
+              usage: null,
+              actual_cost: null,
+              cache_hit_rate: 0.25,
+              cache_savings: null,
+            },
+          ],
+          total_usage: {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: null,
+            reasoning_tokens: null,
+          },
+          overall_cache_hit_rate: null,
+          totals_by_currency: [
+            {
+              currency: 'usd',
+              estimated_min: 0.01,
+              estimated_max: 0.02,
+              actual_spent: 0,
+              cache_savings: 0,
+            },
+          ],
+          has_unconfigured_pricing: true,
+        },
+        defaultExpanded: true,
+      },
+    });
+
+    expect(wrapper.html()).not.toContain('text-[11px]');
+    expect(wrapper.html()).not.toContain('text-[10px]');
+
+    await wrapper.setProps({
+      summary: {
+        stage: 'final',
+        steps: [
+          {
+            node_id: 'asr',
+            node_name: 'Speech Recognition',
+            price_state: { kind: 'local_free' },
+            currency: null,
+            estimated_tokens_min: null,
+            estimated_tokens_max: null,
+            usage: null,
+            actual_cost: 0,
+            cache_hit_rate: null,
+            cache_savings: null,
+          },
+        ],
+        total_usage: {
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          cached_tokens: null,
+          reasoning_tokens: null,
+        },
+        overall_cache_hit_rate: null,
+        totals_by_currency: [],
+        has_unconfigured_pricing: false,
+      },
+    });
+
+    expect(wrapper.find('[data-testid="cost-local-free-badge"]').exists()).toBe(true);
+    expect(wrapper.html()).not.toContain('text-[11px]');
+    expect(wrapper.html()).not.toContain('text-[10px]');
   });
 });

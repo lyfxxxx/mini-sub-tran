@@ -1,6 +1,7 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import {
   ACCENT_PRESETS,
+  computeAccessibleAccentText,
   computeAccessibleForeground,
   computeAccentSoft,
   contrastRatio,
@@ -104,5 +105,49 @@ describe('useTheme & Native Clarity accent contrast', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('derives WCAG AA --accent-text (>= 4.5:1) in light and dark modes for all presets and edge colors', () => {
+    const colors = [
+      ...ACCENT_PRESETS.map((p) => p.hex),
+      '#FACC15',
+      '#E5E7EB',
+      '#FFFFFF',
+      '#000000',
+    ];
+
+    for (const hex of colors) {
+      const lightText = computeAccessibleAccentText(hex, 'light');
+      expect(contrastRatio(lightText, '#FFFFFF')).toBeGreaterThanOrEqual(4.5);
+
+      const darkText = computeAccessibleAccentText(hex, 'dark');
+      expect(contrastRatio(darkText, '#2C2C2E')).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('applyTheme writes --accent-text, --active-fg, and --active-bg in dark mode without altering --accent', () => {
+    const { applyTheme } = useTheme();
+    applyTheme('dark', '#FACC15');
+
+    const style = document.documentElement.style;
+    expect(style.getPropertyValue('--accent')).toBe('#FACC15');
+    expect(style.getPropertyValue('--accent-fg')).toBe('#111827');
+
+    const accentText = style.getPropertyValue('--accent-text');
+    const activeFg = style.getPropertyValue('--active-fg');
+    expect(accentText).toBe(activeFg);
+    expect(contrastRatio(accentText, '#2C2C2E')).toBeGreaterThanOrEqual(4.5);
+    expect(style.getPropertyValue('--active-bg')).toBe('rgba(250, 204, 21, 0.2)');
+  });
+
+  it('applyTheme writes WCAG AA --accent-text and --active-bg in light mode for bright presets', () => {
+    const { applyTheme } = useTheme();
+    applyTheme('light', '#34C759');
+
+    const style = document.documentElement.style;
+    const accentText = style.getPropertyValue('--accent-text');
+    expect(contrastRatio(accentText, '#FFFFFF')).toBeGreaterThanOrEqual(4.5);
+    expect(style.getPropertyValue('--active-fg')).toBe(accentText);
+    expect(style.getPropertyValue('--active-bg')).toBe('rgba(52, 199, 89, 0.11)');
   });
 });

@@ -194,7 +194,8 @@
     "endTime": "結束",
     "invalidTimeRange": "時間戳格式無效或開始時間大於等於結束時間",
     "sourcePlaceholder": "輸入原文字幕...",
-    "targetPlaceholder": "輸入譯文..."
+    "targetPlaceholder": "輸入譯文...",
+    "nextToStyle": "下一步：字幕樣式與匯出"
   },
   "styleExport": {
     "title": "字幕樣式預覽與匯出",
@@ -288,6 +289,7 @@
     "save": "儲存範本",
     "delete": "刪除範本",
     "cannotDeleteBuiltin": "內建範本不可刪除",
+    "builtinReadonlyTitle": "內建範本唯讀保護",
     "builtinReadonlyHint": "內建範本受唯讀保護，點擊「複製為新範本」後即可自由增刪或調整節點參數。",
     "addNode": "新增自訂節點",
     "addSmartSplit": "新增智慧斷句",
@@ -420,9 +422,20 @@
     "mirrorsSaved": "鏡像與代理設定已儲存",
     "hardwareEncoders": "可用 H.264 硬體編碼器",
     "noEncoders": "暫無可用硬體編碼器",
+    "encoders": {
+      "nvenc": "NVIDIA NVENC 硬體編碼",
+      "qsv": "Intel Quick Sync (QSV) 硬體編碼",
+      "amf": "AMD AMF 硬體編碼",
+      "videotoolbox": "Apple VideoToolbox 硬體編碼",
+      "video_toolbox": "Apple VideoToolbox 硬體編碼",
+      "vaapi": "VA-API 硬體編碼",
+      "software_libx264": "軟體編碼 (libx264)"
+    },
+    "emptyAsrProviders": "暫無雲端語音辨識供應商，點擊上方「新增供應商」新增",
     "refreshStatus": "重新整理",
+    "advancedSha256": "進階校驗（SHA-256）",
     "expectedSha256": "預期 SHA-256 校驗值（64 位十六進位）",
-    "sha256Placeholder": "模擬模式可留空；真實下載需填寫 64 位 SHA-256",
+    "sha256Placeholder": "輸入 64 位十六進位 SHA-256 校驗值（可選）",
     "sha256InvalidError": "開始真實下載前請輸入有效的 64 位十六進位 SHA-256 校驗值"
   },
   "settings": {
@@ -466,13 +479,19 @@
     "cacheTaskCount": "{count} 個任務目錄",
     "clearAllCache": "一鍵清理全部快取",
     "saveSettings": "儲存設定",
-    "savedToast": "設定已儲存"
+    "savedToast": "設定已儲存",
+    "unsavedChanges": "有未儲存的變更"
   },
   "workflow": {
     "preset": {
       "fast": "極速直譯",
       "default": "預設精翻",
       "reflection": "高品質反思精翻"
+    },
+    "presetDesc": {
+      "fast": "提取音訊並語音辨識後直接單輪直譯。",
+      "default": "智慧斷句 + 原文文本糾錯 + 標準單輪翻譯。",
+      "reflection": "智慧斷句 + 原文文本糾錯 + 兩輪反思精翻。"
     },
     "node": {
       "extract_audio": "音訊提取",

@@ -90,6 +90,8 @@ try {
 
     function Invoke-Phase3 {
         Invoke-GateStep "G3-1 specta & app tests" { & cargo test -p mini-sub-tran-app }
+        Invoke-GateStep "G3-UI check:ui" { & pnpm.cmd check:ui }
+        Invoke-GateStep "G3-WF check:workflow" { & pnpm.cmd check:workflow }
         Invoke-GateStep "pnpm typecheck" { & pnpm.cmd typecheck }
         Invoke-GateStep "pnpm test:unit" { & pnpm.cmd test:unit }
         Invoke-GateStep "pnpm test:e2e" { & pnpm.cmd test:e2e }
@@ -112,6 +114,8 @@ try {
         Assert-CoreZeroTauriDep
         Invoke-GateStep "cargo test --lib" { & cargo test -p mini-sub-core --lib }
         if (Test-Path "package.json") {
+            Invoke-GateStep "G3-UI check:ui" { & pnpm.cmd check:ui }
+            Invoke-GateStep "G3-WF check:workflow" { & pnpm.cmd check:workflow }
             Invoke-GateStep "pnpm test:unit" { & pnpm.cmd test:unit }
         }
         exit 0

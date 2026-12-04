@@ -61,6 +61,8 @@ run_phase2() {
 
 run_phase3() {
   run_step "G3-1 specta & app tests" cargo test -p mini-sub-tran-app
+  run_step "G3-UI check:ui" pnpm check:ui
+  run_step "G3-WF check:workflow" pnpm check:workflow
   run_step "pnpm typecheck" pnpm typecheck
   run_step "pnpm test:unit" pnpm test:unit
   run_step "pnpm test:e2e" pnpm test:e2e
@@ -84,6 +86,8 @@ case "$TARGET" in
     check_core_zero_tauri
     run_step "cargo test --lib" cargo test -p mini-sub-core --lib
     if [ -f "package.json" ]; then
+      run_step "G3-UI check:ui" pnpm check:ui
+      run_step "G3-WF check:workflow" pnpm check:workflow
       run_step "pnpm test:unit" pnpm test:unit
     fi
     ;;

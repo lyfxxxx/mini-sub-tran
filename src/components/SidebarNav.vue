@@ -10,14 +10,23 @@ import {
   Settings,
   Sliders,
 } from 'lucide-vue-next';
-import type { TaskHistoryItem } from '@/bindings';
+import type { TaskHistoryItem, TaskStatus } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore, type WorkspaceView } from '@/stores/useAppStore';
-import { statusBadgeClass } from '@/utils/format';
 
 type HistoryEntry =
   | { kind: 'standalone'; item: TaskHistoryItem }
   | { kind: 'batch'; batchId: string; batchName: string | null; items: TaskHistoryItem[] };
+
+const STATUS_DOT_CLASSES: Record<TaskStatus, string> = {
+  pending: 'bg-ink-muted/60',
+  running: 'bg-accent animate-pulse',
+  paused: 'bg-amber-500',
+  awaiting_review: 'bg-sky-500',
+  completed: 'bg-emerald-500',
+  failed: 'bg-rose-500',
+  cancelled: 'bg-ink-muted',
+};
 
 const { t } = useI18n();
 const appStore = useAppStore();
@@ -65,27 +74,25 @@ function formatLangPair(item: TaskHistoryItem): string {
   const src = item.source_language?.trim() || 'auto';
   return `${src.toUpperCase()} → ${item.target_language}`;
 }
+
+function statusDotClass(status: TaskStatus): string {
+  return STATUS_DOT_CLASSES[status] ?? STATUS_DOT_CLASSES.pending;
+}
 </script>
 
 <template>
   <aside
-    class="w-[264px] shrink-0 h-full flex flex-col bg-sidebar border-r border-hairline select-none"
+    class="w-[236px] shrink-0 h-full flex flex-col bg-sidebar border-r border-hairline select-none"
   >
     <div class="p-3.5 pb-2 space-y-3 border-b border-hairline">
-      <div class="flex items-center justify-between px-1">
+      <div class="flex items-center px-1">
         <span class="text-sm font-semibold tracking-tight text-ink">{{ t('app.name') }}</span>
-        <span
-          class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-accent-soft text-ink-secondary"
-        >
-          {{ t('app.statusReady') }}
-        </span>
       </div>
 
       <button
         type="button"
         data-testid="nav-new-task"
         class="btn-accent w-full flex items-center justify-center gap-2 px-3.5 py-2.5 text-sm font-medium shadow-clarity"
-        :class="appStore.activeView === 'new-task' ? 'ring-2 ring-hairline-strong' : ''"
         @click="appStore.navigateTo('new-task')"
       >
         <Plus class="w-4 h-4 shrink-0" />
@@ -93,23 +100,18 @@ function formatLangPair(item: TaskHistoryItem): string {
       </button>
 
       <nav data-testid="nav-config-section" class="space-y-1 pt-1">
-        <div class="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-ink-muted">
+        <div class="px-2 pb-1 text-xs font-medium text-ink-muted">
           {{ t('nav.configSection') }}
         </div>
 
         <button
           type="button"
           data-testid="nav-presets"
-          class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-sm font-medium transition-colors"
-          :style="
-            isConfigActive('presets')
-              ? { backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }
-              : undefined
-          "
+          class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-[13px] transition-colors"
           :class="
             isConfigActive('presets')
-              ? 'shadow-clarity'
-              : 'text-ink-secondary hover:bg-surface-muted hover:text-ink'
+              ? 'bg-active-bg text-active-fg font-medium'
+              : 'text-ink-secondary hover:bg-hover-bg hover:text-ink'
           "
           @click="appStore.navigateTo('presets')"
         >
@@ -120,16 +122,11 @@ function formatLangPair(item: TaskHistoryItem): string {
         <button
           type="button"
           data-testid="nav-models"
-          class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-sm font-medium transition-colors"
-          :style="
-            isConfigActive('models')
-              ? { backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }
-              : undefined
-          "
+          class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-[13px] transition-colors"
           :class="
             isConfigActive('models')
-              ? 'shadow-clarity'
-              : 'text-ink-secondary hover:bg-surface-muted hover:text-ink'
+              ? 'bg-active-bg text-active-fg font-medium'
+              : 'text-ink-secondary hover:bg-hover-bg hover:text-ink'
           "
           @click="appStore.navigateTo('models')"
         >
@@ -140,16 +137,11 @@ function formatLangPair(item: TaskHistoryItem): string {
         <button
           type="button"
           data-testid="nav-settings"
-          class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-sm font-medium transition-colors"
-          :style="
-            isConfigActive('settings')
-              ? { backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }
-              : undefined
-          "
+          class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-[13px] transition-colors"
           :class="
             isConfigActive('settings')
-              ? 'shadow-clarity'
-              : 'text-ink-secondary hover:bg-surface-muted hover:text-ink'
+              ? 'bg-active-bg text-active-fg font-medium'
+              : 'text-ink-secondary hover:bg-hover-bg hover:text-ink'
           "
           @click="appStore.navigateTo('settings')"
         >
@@ -161,9 +153,9 @@ function formatLangPair(item: TaskHistoryItem): string {
 
     <section
       data-testid="nav-history-section"
-      class="flex-1 min-h-0 overflow-y-auto p-3 space-y-2"
+      class="flex-1 min-h-0 overflow-y-auto thin-scroll p-3 space-y-2"
     >
-      <div class="px-2 text-[11px] font-medium uppercase tracking-wider text-ink-muted">
+      <div class="px-2 text-xs font-medium text-ink-muted">
         {{ t('nav.historySection') }}
       </div>
 
@@ -189,7 +181,7 @@ function formatLangPair(item: TaskHistoryItem): string {
                 type="button"
                 :data-testid="`toggle-batch-${entry.batchId}`"
                 :aria-label="isBatchCollapsed(entry.batchId) ? t('nav.expand') : t('nav.collapse')"
-                class="p-1 rounded-[8px] text-ink-muted hover:text-ink hover:bg-surface-muted"
+                class="p-1 rounded-[8px] text-ink-muted hover:text-ink hover:bg-hover-bg"
                 @click.stop="toggleBatchCollapse(entry.batchId)"
               >
                 <ChevronRight v-if="isBatchCollapsed(entry.batchId)" class="w-3.5 h-3.5" />
@@ -199,16 +191,11 @@ function formatLangPair(item: TaskHistoryItem): string {
               <button
                 type="button"
                 :data-testid="`history-batch-${entry.batchId}`"
-                class="flex-1 min-w-0 flex items-center justify-between gap-2 px-2 py-1 rounded-[8px] text-left text-xs font-medium transition-colors"
-                :style="
-                  appStore.activeView === 'batch' && appStore.selectedBatchId === entry.batchId
-                    ? { backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }
-                    : undefined
-                "
+                class="flex-1 min-w-0 flex items-center justify-between gap-2 px-2 py-1 rounded-[8px] text-left text-xs transition-colors"
                 :class="
                   appStore.activeView === 'batch' && appStore.selectedBatchId === entry.batchId
-                    ? ''
-                    : 'text-ink hover:bg-surface-muted'
+                    ? 'bg-active-bg text-active-fg font-medium'
+                    : 'text-ink font-medium hover:bg-hover-bg'
                 "
                 @click="appStore.openBatch(entry.batchId)"
               >
@@ -218,7 +205,7 @@ function formatLangPair(item: TaskHistoryItem): string {
                     {{ entry.batchName || t('nav.batchGroup', { count: entry.items.length }) }}
                   </span>
                 </span>
-                <span class="tabular-nums text-[11px] opacity-80 shrink-0">
+                <span class="tabular-nums text-xs opacity-80 shrink-0">
                   {{ entry.items.length }}
                 </span>
               </button>
@@ -231,30 +218,35 @@ function formatLangPair(item: TaskHistoryItem): string {
                 type="button"
                 :data-testid="`history-task-${child.id}`"
                 class="w-full flex flex-col gap-1 px-2.5 py-1.5 rounded-[10px] text-left transition-colors"
-                :style="
-                  appStore.activeView === 'task-detail' && appStore.selectedTaskId === child.id
-                    ? { backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }
-                    : undefined
-                "
                 :class="
                   appStore.activeView === 'task-detail' && appStore.selectedTaskId === child.id
-                    ? ''
-                    : 'hover:bg-surface-muted text-ink'
+                    ? 'bg-active-bg text-active-fg font-medium'
+                    : 'hover:bg-hover-bg text-ink'
                 "
                 @click="appStore.openTask(child.id)"
               >
-                <span class="text-xs font-medium truncate">{{ child.title }}</span>
-                <span class="flex items-center justify-between gap-1 text-[11px]">
-                  <span class="opacity-75 truncate tabular-nums">{{ formatLangPair(child) }}</span>
+                <span class="text-[13px] font-medium truncate">{{ child.title }}</span>
+                <span class="flex items-center justify-between gap-1 text-xs">
                   <span
-                    class="px-1.5 py-0.5 rounded-full border text-[10px] font-medium shrink-0"
+                    class="truncate tabular-nums"
                     :class="
                       appStore.activeView === 'task-detail' && appStore.selectedTaskId === child.id
-                        ? 'border-current/30 bg-black/10'
-                        : statusBadgeClass(child.status)
+                        ? ''
+                        : 'text-ink-secondary'
                     "
                   >
-                    {{ t(`status.${child.status}`) }}
+                    {{ formatLangPair(child) }}
+                  </span>
+                  <span
+                    class="inline-flex items-center shrink-0"
+                    :title="t(`status.${child.status}`)"
+                  >
+                    <span
+                      class="w-2 h-2 rounded-full"
+                      :class="statusDotClass(child.status)"
+                      aria-hidden="true"
+                    />
+                    <span class="sr-only">{{ t(`status.${child.status}`) }}</span>
                   </span>
                 </span>
               </button>
@@ -267,38 +259,38 @@ function formatLangPair(item: TaskHistoryItem): string {
             type="button"
             :data-testid="`history-task-${entry.item.id}`"
             class="w-full flex flex-col gap-1 px-3 py-2 rounded-[12px] border text-left transition-colors"
-            :style="
-              appStore.activeView === 'task-detail' && appStore.selectedTaskId === entry.item.id
-                ? {
-                    backgroundColor: 'var(--accent)',
-                    color: 'var(--accent-fg)',
-                    borderColor: 'var(--accent)',
-                  }
-                : undefined
-            "
             :class="
               appStore.activeView === 'task-detail' && appStore.selectedTaskId === entry.item.id
-                ? 'shadow-clarity'
-                : 'border-hairline bg-surface/70 hover:bg-surface-muted text-ink'
+                ? 'bg-active-bg text-active-fg font-medium border-border-soft'
+                : 'border-hairline bg-surface/70 hover:bg-hover-bg text-ink'
             "
             @click="appStore.openTask(entry.item.id)"
           >
             <span class="flex items-center gap-1.5 min-w-0">
               <Film class="w-3.5 h-3.5 shrink-0 opacity-75" />
-              <span class="text-xs font-medium truncate">{{ entry.item.title }}</span>
+              <span class="text-[13px] font-medium truncate">{{ entry.item.title }}</span>
             </span>
-            <span class="flex items-center justify-between gap-2 text-[11px]">
-              <span class="opacity-75 truncate tabular-nums">{{ formatLangPair(entry.item) }}</span>
+            <span class="flex items-center justify-between gap-2 text-xs">
               <span
-                class="px-1.5 py-0.5 rounded-full border text-[10px] font-medium shrink-0"
+                class="truncate tabular-nums"
                 :class="
-                  appStore.activeView === 'task-detail' &&
-                  appStore.selectedTaskId === entry.item.id
-                    ? 'border-current/30 bg-black/10'
-                    : statusBadgeClass(entry.item.status)
+                  appStore.activeView === 'task-detail' && appStore.selectedTaskId === entry.item.id
+                    ? ''
+                    : 'text-ink-secondary'
                 "
               >
-                {{ t(`status.${entry.item.status}`) }}
+                {{ formatLangPair(entry.item) }}
+              </span>
+              <span
+                class="inline-flex items-center shrink-0"
+                :title="t(`status.${entry.item.status}`)"
+              >
+                <span
+                  class="w-2 h-2 rounded-full"
+                  :class="statusDotClass(entry.item.status)"
+                  aria-hidden="true"
+                />
+                <span class="sr-only">{{ t(`status.${entry.item.status}`) }}</span>
               </span>
             </span>
           </button>

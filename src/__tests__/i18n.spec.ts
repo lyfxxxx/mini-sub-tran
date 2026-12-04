@@ -155,4 +155,33 @@ describe('i18n locale parity, CoreError mapping & system locale detection', () =
     expect(i18n.translateBuiltinName(null, 'Custom Preset')).toBe('Custom Preset');
     expect(i18n.translateBuiltinName('nonexistent.key', 'Custom Node')).toBe('Custom Node');
   });
+
+  it('includes Task 3 UI redesign keys across all 4 locales and contains no mock-mode phrasing', () => {
+    const requiredNewKeys = [
+      'models.emptyAsrProviders',
+      'models.advancedSha256',
+      'models.encoders.nvenc',
+      'models.encoders.qsv',
+      'models.encoders.amf',
+      'models.encoders.videotoolbox',
+      'models.encoders.vaapi',
+      'models.encoders.software_libx264',
+      'settings.unsavedChanges',
+      'proofread.nextToStyle',
+      'presets.builtinReadonlyTitle',
+    ];
+
+    for (const locale of SUPPORTED_UI_LOCALES) {
+      const flat = packs[locale];
+      for (const key of requiredNewKeys) {
+        expect(flat[key], `${locale} missing ${key}`).toBeTruthy();
+      }
+      for (const [key, val] of Object.entries(flat)) {
+        expect(val, `${locale}:${key} contains forbidden mock phrasing`).not.toMatch(
+          /模拟模式|模擬模式|mock mode|モック/i,
+        );
+      }
+    }
+    expect(packs['zh-CN']['cost.estimatedRange']).toBe('{min}–{max}');
+  });
 });

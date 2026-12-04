@@ -5,6 +5,7 @@ import { CoreClientError } from '@/api/client';
 import PipelineStepList from '@/components/PipelineStepList.vue';
 import ProofreadTable from '@/components/ProofreadTable.vue';
 import StylePreviewPanel from '@/components/StylePreviewPanel.vue';
+import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useTaskStore } from '@/stores/useTaskStore';
@@ -25,6 +26,12 @@ const activeTab = ref<DetailTab>('pipeline');
 const togglingExecution = ref(false);
 const resumeConfirmOpen = ref(false);
 let pipelineExposed: PipelineExposedApi | null = null;
+
+const tabs = computed<Array<{ id: DetailTab; label: string }>>(() => [
+  { id: 'pipeline', label: t('taskDetail.tabs.pipeline') },
+  { id: 'proofread', label: t('taskDetail.tabs.proofread') },
+  { id: 'style', label: t('taskDetail.tabs.styleExport') },
+]);
 
 function registerPipelineRef(el: unknown): void {
   if (el && typeof el === 'object' && 'flushPendingSnapshot' in el) {
@@ -108,181 +115,142 @@ async function handleResume(allowOverwrite = false): Promise<void> {
 </script>
 
 <template>
-  <div data-testid="task-detail-view" class="max-w-6xl mx-auto p-6 space-y-5">
-    <div v-if="taskStore.loadingTask && !task" class="clarity-card p-8 text-center text-sm text-ink-muted">
-      {{ t('common.loading') }}
+  <div
+    data-testid="task-detail-view"
+    :class="activeTab === 'proofread' ? 'h-full flex flex-col' : 'min-h-full flex flex-col'"
+  >
+    <div v-if="taskStore.loadingTask && !task" class="max-w-7xl w-full mx-auto p-6">
+      <div class="clarity-card p-8 text-center text-sm text-ink-muted">
+        {{ t('common.loading') }}
+      </div>
     </div>
 
-    <div
-      v-else-if="!task"
-      class="clarity-card p-8 text-center text-sm text-ink-muted"
-    >
-      {{ t('taskDetail.noTaskSelected') }}
+    <div v-else-if="!task" class="max-w-7xl w-full mx-auto p-6">
+      <div class="clarity-card p-8 text-center text-sm text-ink-muted">
+        {{ t('taskDetail.noTaskSelected') }}
+      </div>
     </div>
 
     <template v-else>
-      <!-- Task Header -->
-      <header class="clarity-card p-4 space-y-4">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex flex-wrap items-center gap-2.5 min-w-0">
+      <WorkspaceHeader :title="task.title" title-test-id="task-detail-title">
+        <template #leading>
+          <button
+            v-if="task.batch_id"
+            type="button"
+            data-testid="back-to-batch-btn"
+            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            @click="appStore.openBatch(task.batch_id)"
+          >
+            <ArrowLeft class="w-3.5 h-3.5" />
+            <span>{{ t('taskDetail.backToBatch') }}</span>
+          </button>
+        </template>
+
+        <template #meta>
+          <span
+            data-testid="task-detail-status"
+            class="px-2.5 py-0.5 rounded-full border text-xs font-medium shrink-0"
+            :class="statusBadgeClass(task.status)"
+          >
+            {{ t(`status.${task.status}`) }}
+          </span>
+
+          <span
+            class="hidden sm:inline-flex px-2 py-0.5 rounded-[8px] bg-surface-muted text-xs font-medium text-ink-secondary tabular-nums shrink-0"
+          >
+            {{ (task.source_language || 'auto').toUpperCase() }} → {{ task.target_language }}
+          </span>
+
+          <span
+            v-if="task.media_probe"
+            class="hidden md:inline-flex px-2 py-0.5 rounded-[8px] bg-surface-muted text-xs text-ink-muted tabular-nums shrink-0"
+          >
+            {{ formatMediaDuration(task.media_probe.duration_ms) }}
+          </span>
+        </template>
+
+        <template #actions>
+          <div
+            role="tablist"
+            class="inline-flex p-1 rounded-[10px] bg-surface-muted border border-hairline gap-0.5"
+          >
             <button
-              v-if="task.batch_id"
+              v-for="tab in tabs"
+              :key="tab.id"
               type="button"
-              data-testid="back-to-batch-btn"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong"
-              @click="appStore.openBatch(task.batch_id)"
+              role="tab"
+              :data-testid="`tab-${tab.id}`"
+              :aria-selected="activeTab === tab.id"
+              class="px-3 py-1 rounded-[8px] text-[13px] transition-[background-color,color,box-shadow] duration-[150ms] ease-[cubic-bezier(0.22,1,0.36,1)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              :class="
+                activeTab === tab.id
+                  ? 'bg-surface text-ink shadow-tab font-semibold'
+                  : 'text-ink-muted hover:text-ink font-medium'
+              "
+              @click="activeTab = tab.id"
             >
-              <ArrowLeft class="w-3.5 h-3.5" />
-              <span>{{ t('taskDetail.backToBatch') }}</span>
-            </button>
-
-            <h1 data-testid="task-detail-title" class="text-lg font-semibold text-ink truncate">
-              {{ task.title }}
-            </h1>
-
-            <span
-              data-testid="task-detail-status"
-              class="px-2.5 py-0.5 rounded-full border text-xs font-medium"
-              :class="statusBadgeClass(task.status)"
-            >
-              {{ t(`status.${task.status}`) }}
-            </span>
-          </div>
-
-          <div class="flex flex-wrap items-center gap-2 shrink-0">
-            <span class="px-2.5 py-1 rounded-[8px] bg-surface-muted text-xs font-medium text-ink-secondary tabular-nums">
-              {{ (task.source_language || 'auto').toUpperCase() }} → {{ task.target_language }}
-            </span>
-
-            <span
-              v-if="task.media_probe"
-              class="px-2.5 py-1 rounded-[8px] bg-surface-muted text-xs text-ink-muted tabular-nums"
-            >
-              {{ formatMediaDuration(task.media_probe.duration_ms) }}
-            </span>
-
-            <button
-              v-if="task.status === 'running'"
-              type="button"
-              data-testid="task-pause-btn"
-              :disabled="togglingExecution"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-surface-muted"
-              @click="handlePause"
-            >
-              <Pause class="w-3.5 h-3.5" />
-              <span>{{ t('taskDetail.pause') }}</span>
-            </button>
-
-            <button
-              v-else-if="canResumeTask"
-              type="button"
-              data-testid="task-resume-btn"
-              :disabled="togglingExecution"
-              class="btn-accent inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold"
-              @click="handleResume(false)"
-            >
-              <Play class="w-3.5 h-3.5" />
-              <span>{{ t('taskDetail.resume') }}</span>
+              {{ tab.label }}
             </button>
           </div>
-        </div>
 
-        <!-- Three Native Clarity Workspace Tabs -->
-        <div
-          role="tablist"
-          class="inline-flex p-1 rounded-[12px] bg-surface-muted border border-hairline gap-1"
-        >
           <button
+            v-if="task.status === 'running'"
             type="button"
-            role="tab"
-            data-testid="tab-pipeline"
-            :aria-selected="activeTab === 'pipeline'"
-            class="px-4 py-1.5 rounded-[9px] text-xs font-semibold transition-colors"
-            :style="
-              activeTab === 'pipeline'
-                ? { backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }
-                : undefined
-            "
-            :class="
-              activeTab === 'pipeline'
-                ? 'shadow-clarity'
-                : 'text-ink-secondary hover:text-ink'
-            "
-            @click="activeTab = 'pipeline'"
+            data-testid="task-pause-btn"
+            :disabled="togglingExecution"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            @click="handlePause"
           >
-            {{ t('taskDetail.tabs.pipeline') }}
+            <Pause class="w-3.5 h-3.5" />
+            <span>{{ t('taskDetail.pause') }}</span>
           </button>
 
           <button
+            v-else-if="canResumeTask"
             type="button"
-            role="tab"
-            data-testid="tab-proofread"
-            :aria-selected="activeTab === 'proofread'"
-            class="px-4 py-1.5 rounded-[9px] text-xs font-semibold transition-colors"
-            :style="
-              activeTab === 'proofread'
-                ? { backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }
-                : undefined
-            "
-            :class="
-              activeTab === 'proofread'
-                ? 'shadow-clarity'
-                : 'text-ink-secondary hover:text-ink'
-            "
-            @click="activeTab = 'proofread'"
+            data-testid="task-resume-btn"
+            :disabled="togglingExecution"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-active-bg text-active-fg text-xs font-semibold hover:brightness-95 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            @click="handleResume(false)"
           >
-            {{ t('taskDetail.tabs.proofread') }}
+            <Play class="w-3.5 h-3.5" />
+            <span>{{ t('taskDetail.resume') }}</span>
           </button>
-
-          <button
-            type="button"
-            role="tab"
-            data-testid="tab-style"
-            :aria-selected="activeTab === 'style'"
-            class="px-4 py-1.5 rounded-[9px] text-xs font-semibold transition-colors"
-            :style="
-              activeTab === 'style'
-                ? { backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }
-                : undefined
-            "
-            :class="
-              activeTab === 'style'
-                ? 'shadow-clarity'
-                : 'text-ink-secondary hover:text-ink'
-            "
-            @click="activeTab = 'style'"
-          >
-            {{ t('taskDetail.tabs.styleExport') }}
-          </button>
-        </div>
-      </header>
+        </template>
+      </WorkspaceHeader>
 
       <!-- Tab Content -->
-      <KeepAlive :max="3">
-        <PipelineStepList
-          v-if="activeTab === 'pipeline'"
-          :key="`pipeline-${task.id}`"
-          :ref="registerPipelineRef"
-        />
+      <div
+        class="max-w-7xl w-full mx-auto p-6"
+        :class="activeTab === 'proofread' ? 'flex-1 min-h-0 flex flex-col' : 'space-y-5'"
+      >
+        <KeepAlive :max="3">
+          <PipelineStepList
+            v-if="activeTab === 'pipeline'"
+            :key="`pipeline-${task.id}`"
+            :ref="registerPipelineRef"
+          />
 
-        <ProofreadTable
-          v-else-if="activeTab === 'proofread'"
-          :key="`proofread-${task.id}`"
-          :cues="proofreadDoc?.doc.cues"
-          :task-id="task.id"
-          :language="proofreadDoc?.doc.language ?? task.source_language"
-          :has-word-timestamps="proofreadDoc?.doc.has_word_timestamps ?? false"
-          :is-manual="proofreadDoc?.is_manual ?? false"
-          :disabled="task.status === 'running'"
-        />
+          <ProofreadTable
+            v-else-if="activeTab === 'proofread'"
+            :key="`proofread-${task.id}`"
+            :cues="proofreadDoc?.doc.cues"
+            :task-id="task.id"
+            :language="proofreadDoc?.doc.language ?? task.source_language"
+            :has-word-timestamps="proofreadDoc?.doc.has_word_timestamps ?? false"
+            :is-manual="proofreadDoc?.is_manual ?? false"
+            :disabled="task.status === 'running'"
+            @next-step="activeTab = 'style'"
+          />
 
-        <StylePreviewPanel
-          v-else
-          :key="`style-${task.id}`"
-          :task="task"
-          :cues="proofreadDoc?.doc.cues"
-        />
-      </KeepAlive>
+          <StylePreviewPanel
+            v-else
+            :key="`style-${task.id}`"
+            :task="task"
+            :cues="proofreadDoc?.doc.cues"
+          />
+        </KeepAlive>
+      </div>
 
       <!-- Header Resume Proofread Overwrite Confirmation Modal -->
       <div
@@ -313,7 +281,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
           <div class="flex items-center justify-end gap-2 pt-1">
             <button
               type="button"
-              class="px-3.5 py-2 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-surface-muted"
+              class="px-3.5 py-2 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="resumeConfirmOpen = false"
             >
               {{ t('taskDetail.rerunConfirmCancel') }}
@@ -321,7 +289,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
             <button
               type="button"
               :disabled="togglingExecution"
-              class="btn-accent px-4 py-2 text-xs font-semibold"
+              class="btn-accent px-4 py-2 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="handleResume(true)"
             >
               {{ t('taskDetail.rerunConfirmContinue') }}

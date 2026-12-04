@@ -5,7 +5,7 @@ import {
   useVirtualizer,
   type Virtualizer,
 } from '@tanstack/vue-virtual';
-import { GitMerge, Save, Search, Trash2 } from 'lucide-vue-next';
+import { ArrowRight, GitMerge, Save, Search, Trash2 } from 'lucide-vue-next';
 import { apiClient } from '@/api/client';
 import type { SubtitleCue, SubtitleDocument } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
@@ -13,7 +13,7 @@ import { useAppStore } from '@/stores/useAppStore';
 import { useTaskStore } from '@/stores/useTaskStore';
 import { formatCueTimestamp, parseCueTimestamp } from '@/utils/format';
 
-const ROW_HEIGHT = 96;
+const ROW_HEIGHT = 64;
 
 const props = withDefaults(
   defineProps<{
@@ -36,6 +36,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: 'save', doc: SubtitleDocument): void;
+  (e: 'next-step'): void;
 }>();
 
 const { t } = useI18n();
@@ -324,9 +325,9 @@ async function saveChanges(): Promise<void> {
 </script>
 
 <template>
-  <div class="clarity-card p-4 space-y-4">
+  <div class="clarity-card p-4 flex-1 min-h-0 flex flex-col gap-3">
     <!-- Header & Toolbar -->
-    <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="flex flex-wrap items-center justify-between gap-3 shrink-0">
       <div class="flex flex-wrap items-center gap-2.5">
         <h2 class="text-sm font-semibold text-ink">{{ t('proofread.title') }}</h2>
 
@@ -336,7 +337,7 @@ async function saveChanges(): Promise<void> {
 
         <span
           v-if="searchQuery.trim()"
-          class="text-xs px-2 py-0.5 rounded-full bg-accent-soft text-ink tabular-nums"
+          class="text-xs px-2 py-0.5 rounded-full bg-accent-soft text-accent-text tabular-nums"
         >
           {{ t('proofread.filterMatches', { count: filteredCues.length }) }}
         </span>
@@ -373,7 +374,7 @@ async function saveChanges(): Promise<void> {
             data-testid="proofread-search"
             type="search"
             :placeholder="t('proofread.searchPlaceholder')"
-            class="pl-8 pr-3 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs text-ink w-56 focus:outline-none focus:border-accent"
+            class="pl-8 pr-3 py-1.5 rounded-[10px] border border-hairline bg-input-bg text-xs text-ink w-56 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           />
         </div>
 
@@ -381,11 +382,21 @@ async function saveChanges(): Promise<void> {
           type="button"
           data-testid="save-proofread-btn"
           :disabled="disabled || saving || hasTimeErrors || localCues.length === 0"
-          class="btn-accent inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold"
+          class="btn-accent inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           @click="saveChanges"
         >
           <Save class="w-3.5 h-3.5" />
           <span>{{ t('proofread.save') }}</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="proofread-next-style-btn"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          @click="emit('next-step')"
+        >
+          <span>{{ t('proofread.nextToStyle') }}</span>
+          <ArrowRight class="w-3.5 h-3.5" />
         </button>
       </div>
     </div>
@@ -393,15 +404,18 @@ async function saveChanges(): Promise<void> {
     <!-- Empty State -->
     <div
       v-if="localCues.length === 0"
-      class="py-12 text-center text-sm text-ink-muted border border-dashed border-hairline rounded-[12px]"
+      class="flex-1 min-h-[240px] flex items-center justify-center py-12 text-center text-sm text-ink-muted border border-dashed border-hairline rounded-[12px]"
     >
       {{ t('proofread.empty') }}
     </div>
 
     <!-- Virtualized Bilingual Table -->
-    <div v-else class="rounded-[12px] border border-hairline overflow-hidden bg-surface">
+    <div
+      v-else
+      class="flex-1 min-h-0 flex flex-col rounded-[12px] border border-hairline overflow-hidden bg-surface"
+    >
       <div
-        class="grid grid-cols-12 gap-2 px-3 py-2 bg-surface-muted/80 border-b border-hairline text-[11px] font-semibold uppercase tracking-wide text-ink-muted"
+        class="grid grid-cols-12 gap-2 px-3 py-2 bg-surface-muted/80 border-b border-hairline text-[13px] font-medium text-ink-muted shrink-0"
       >
         <div class="col-span-1">{{ t('proofread.colIndex') }}</div>
         <div class="col-span-2">{{ t('proofread.colTime') }}</div>
@@ -413,7 +427,7 @@ async function saveChanges(): Promise<void> {
       <div
         ref="scrollContainerRef"
         data-testid="proofread-scroll-container"
-        class="h-[600px] overflow-y-auto relative"
+        class="flex-1 min-h-[360px] overflow-y-auto thin-scroll relative"
       >
         <div
           :style="{
@@ -428,7 +442,12 @@ async function saveChanges(): Promise<void> {
             :data-index="vRow.index"
             :data-cue-id="filteredCues[vRow.index]?.id"
             data-testid="cue-row"
-            class="grid grid-cols-12 gap-2 items-center px-3 py-2 border-b border-hairline bg-surface hover:bg-surface-muted/35"
+            class="grid grid-cols-12 gap-2 items-center px-3 py-1.5 border-b border-border-soft bg-surface hover:bg-hover-bg"
+            :class="
+              filteredCues[vRow.index] && timeErrors[filteredCues[vRow.index].id]
+                ? 'z-20'
+                : 'z-0'
+            "
             :style="{
               position: 'absolute',
               top: 0,
@@ -443,7 +462,7 @@ async function saveChanges(): Promise<void> {
                 #{{ filteredCues[vRow.index].id }}
               </div>
 
-              <div class="col-span-2 space-y-1">
+              <div class="col-span-2 relative space-y-0.5">
                 <div class="flex items-center gap-1">
                   <input
                     :data-testid="`cue-start-${filteredCues[vRow.index].id}`"
@@ -451,11 +470,11 @@ async function saveChanges(): Promise<void> {
                     :disabled="disabled"
                     :aria-label="t('proofread.startTime')"
                     :value="displayStartTime(filteredCues[vRow.index])"
-                    class="w-full rounded-[8px] border px-2 py-1 text-[11px] font-mono tabular-nums bg-surface text-ink focus:outline-none focus:border-accent"
+                    class="w-full rounded-[6px] border px-1.5 py-0.5 text-xs tabular-nums text-ink transition-[background-color,border-color] duration-150 focus:outline-none focus:border-accent focus:bg-input-bg"
                     :class="
                       timeErrors[filteredCues[vRow.index].id]
-                        ? 'border-rose-500'
-                        : 'border-hairline'
+                        ? 'border-rose-500 bg-rose-500/5'
+                        : 'border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70'
                     "
                     @input="
                       onTimestampInput(
@@ -474,11 +493,11 @@ async function saveChanges(): Promise<void> {
                     :disabled="disabled"
                     :aria-label="t('proofread.endTime')"
                     :value="displayEndTime(filteredCues[vRow.index])"
-                    class="w-full rounded-[8px] border px-2 py-1 text-[11px] font-mono tabular-nums bg-surface text-ink focus:outline-none focus:border-accent"
+                    class="w-full rounded-[6px] border px-1.5 py-0.5 text-xs tabular-nums text-ink transition-[background-color,border-color] duration-150 focus:outline-none focus:border-accent focus:bg-input-bg"
                     :class="
                       timeErrors[filteredCues[vRow.index].id]
-                        ? 'border-rose-500'
-                        : 'border-hairline'
+                        ? 'border-rose-500 bg-rose-500/5'
+                        : 'border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70'
                     "
                     @input="
                       onTimestampInput(
@@ -490,13 +509,23 @@ async function saveChanges(): Promise<void> {
                     @blur="onTimestampBlur(filteredCues[vRow.index].id)"
                   />
                 </div>
-                <p
+                <div
                   v-if="timeErrors[filteredCues[vRow.index].id]"
                   :data-testid="`cue-time-error-${filteredCues[vRow.index].id}`"
-                  class="text-[10px] text-rose-600 dark:text-rose-400 leading-tight truncate"
+                  role="alert"
+                  class="absolute left-0 z-20 w-max max-w-[260px] rounded-[8px] bg-surface shadow-clarity pointer-events-none"
+                  :class="
+                    vRow.index > 0 && vRow.index === filteredCues.length - 1
+                      ? 'bottom-full mb-1'
+                      : 'top-full mt-1'
+                  "
                 >
-                  {{ timeErrors[filteredCues[vRow.index].id] }}
-                </p>
+                  <p
+                    class="px-2.5 py-1 rounded-[8px] border border-rose-500/35 bg-rose-500/10 text-xs font-medium text-rose-600 dark:text-rose-400 leading-snug"
+                  >
+                    {{ timeErrors[filteredCues[vRow.index].id] }}
+                  </p>
+                </div>
               </div>
 
               <div class="col-span-4">
@@ -506,7 +535,7 @@ async function saveChanges(): Promise<void> {
                   :disabled="disabled"
                   :placeholder="t('proofread.sourcePlaceholder')"
                   :value="filteredCues[vRow.index].source_text"
-                  class="w-full resize-none rounded-[8px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink focus:outline-none focus:border-accent disabled:opacity-60"
+                  class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-[13px] leading-snug text-ink transition-[background-color,border-color] duration-150 disabled:opacity-60"
                   @input="
                     updateSourceText(
                       filteredCues[vRow.index].id,
@@ -523,7 +552,7 @@ async function saveChanges(): Promise<void> {
                   :disabled="disabled"
                   :placeholder="t('proofread.targetPlaceholder')"
                   :value="filteredCues[vRow.index].target_text ?? ''"
-                  class="w-full resize-none rounded-[8px] border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink focus:outline-none focus:border-accent disabled:opacity-60"
+                  class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-[13px] leading-snug text-ink transition-[background-color,border-color] duration-150 disabled:opacity-60"
                   @input="
                     updateTargetText(
                       filteredCues[vRow.index].id,
@@ -540,7 +569,7 @@ async function saveChanges(): Promise<void> {
                   :disabled="disabled || filteredCues[vRow.index].id === lastCueId"
                   :title="t('proofread.mergeNext')"
                   :aria-label="t('proofread.mergeNext')"
-                  class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-surface-muted disabled:opacity-35"
+                  class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                   @click="mergeWithNext(filteredCues[vRow.index].id)"
                 >
                   <GitMerge class="w-3.5 h-3.5" />
@@ -551,7 +580,7 @@ async function saveChanges(): Promise<void> {
                   :disabled="disabled"
                   :title="t('proofread.deleteCue')"
                   :aria-label="t('proofread.deleteCue')"
-                  class="p-1.5 rounded-[8px] border border-hairline text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-35"
+                  class="p-1.5 rounded-[8px] border border-hairline text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                   @click="deleteCue(filteredCues[vRow.index].id)"
                 >
                   <Trash2 class="w-3.5 h-3.5" />

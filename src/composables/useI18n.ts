@@ -100,8 +100,22 @@ function interpolate(
   });
 }
 
+const HTML_LANG_MAP: Record<UiLocale, string> = {
+  'zh-CN': 'zh-CN',
+  'zh-TW': 'zh-TW',
+  'en-US': 'en',
+  'ja-JP': 'ja',
+};
+
+function syncDocumentLang(locale: UiLocale): void {
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = HTML_LANG_MAP[locale];
+  }
+}
+
 const uiPreference = ref<string>('system');
 const currentLocale = ref<UiLocale>(resolveSystemLocale());
+syncDocumentLang(currentLocale.value);
 
 /**
  * Reactive 4-locale i18n composable with live switching, CoreError mapping, and built-in key lookup.
@@ -111,9 +125,7 @@ export function useI18n() {
     uiPreference.value = pref || 'system';
     const resolved = resolveUiLanguagePreference(uiPreference.value);
     currentLocale.value = resolved;
-    if (typeof document !== 'undefined') {
-      document.documentElement.lang = resolved;
-    }
+    syncDocumentLang(resolved);
     return resolved;
   }
 

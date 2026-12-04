@@ -9,6 +9,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "typecheck": "vue-tsc --noEmit",
+    "check:ui": "node scripts/check-ui-standards.mjs",
+    "check:workflow": "node scripts/check-dev-workflow.mjs",
     "test:unit": "vitest run",
     "test:e2e": "playwright test -c e2e/playwright.config.ts"
   },

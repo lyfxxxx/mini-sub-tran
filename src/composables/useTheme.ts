@@ -101,10 +101,65 @@ export function computeAccentSoft(hex: string, alpha = 0.14): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+const LIGHT_SURFACE_HEX = '#FFFFFF';
+const DARK_CARD_HEX = '#2C2C2E';
+
+function mixRgbToHex(from: RgbColor, to: RgbColor, t: number): string {
+  const r = Math.round(from.r + (to.r - from.r) * t)
+    .toString(16)
+    .padStart(2, '0');
+  const g = Math.round(from.g + (to.g - from.g) * t)
+    .toString(16)
+    .padStart(2, '0');
+  const b = Math.round(from.b + (to.b - from.b) * t)
+    .toString(16)
+    .padStart(2, '0');
+  return `#${r}${g}${b}`.toUpperCase();
+}
+
+/**
+ * Derives an accent text hex that meets WCAG 2.1 AA (`>= 4.5:1`) against `#FFFFFF` (light)
+ * or `#2C2C2E` (dark) while preserving the accent hue as closely as possible.
+ */
+export function computeAccessibleAccentText(hex: string, resolved: 'light' | 'dark'): string {
+  const normalized = normalizeHexColor(hex);
+  const bgHex = resolved === 'light' ? LIGHT_SURFACE_HEX : DARK_CARD_HEX;
+  const bgLum = relativeLuminance(bgHex);
+
+  if (
+    contrastRatio(normalized, bgHex) >= 4.5 &&
+    (resolved === 'light' || relativeLuminance(normalized) > bgLum)
+  ) {
+    return normalized;
+  }
+
+  const srcRgb = hexToRgb(normalized);
+  const targetRgb: RgbColor =
+    resolved === 'light' ? { r: 0, g: 0, b: 0 } : { r: 255, g: 255, b: 255 };
+  let best = resolved === 'light' ? '#000000' : '#FFFFFF';
+
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 24; i += 1) {
+    const mid = (lo + hi) / 2;
+    const candidate = mixRgbToHex(srcRgb, targetRgb, mid);
+    const lumOk = resolved === 'light' || relativeLuminance(candidate) > bgLum;
+    if (lumOk && contrastRatio(candidate, bgHex) >= 4.5) {
+      best = candidate;
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+
+  return best;
+}
+
 const themeMode = ref<ThemeMode>('system');
 const resolvedTheme = ref<'light' | 'dark'>('light');
 const accentColor = ref<string>(DEFAULT_ACCENT_HEX);
 const accentForeground = ref<'#ffffff' | '#111827'>('#ffffff');
+const accentText = ref<string>('#0066D6');
 
 let mediaQueryList: MediaQueryList | null = null;
 let mediaListener: ((ev: MediaQueryListEvent) => void) | null = null;
@@ -131,10 +186,13 @@ function writeThemeToDom(resolved: 'light' | 'dark', accentHex: string): void {
   const normalized = normalizeHexColor(accentHex);
   const fg = computeAccessibleForeground(normalized);
   const soft = computeAccentSoft(normalized, resolved === 'dark' ? 0.2 : 0.14);
+  const textHex = computeAccessibleAccentText(normalized, resolved);
+  const activeBg = computeAccentSoft(normalized, resolved === 'dark' ? 0.2 : 0.11);
 
   resolvedTheme.value = resolved;
   accentColor.value = normalized;
   accentForeground.value = fg;
+  accentText.value = textHex;
 
   if (typeof document === 'undefined') {
     return;
@@ -145,6 +203,9 @@ function writeThemeToDom(resolved: 'light' | 'dark', accentHex: string): void {
   root.style.setProperty('--accent', normalized);
   root.style.setProperty('--accent-soft', soft);
   root.style.setProperty('--accent-fg', fg);
+  root.style.setProperty('--accent-text', textHex);
+  root.style.setProperty('--active-bg', activeBg);
+  root.style.setProperty('--active-fg', textHex);
 }
 
 /**
@@ -178,6 +239,7 @@ export function useTheme() {
     resolvedTheme,
     accentColor,
     accentForeground,
+    accentText,
     applyTheme,
   };
 }

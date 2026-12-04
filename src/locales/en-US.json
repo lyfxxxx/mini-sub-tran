@@ -83,7 +83,7 @@
   },
   "batch": {
     "title": "Batch Queue",
-    "subtitle": "Tasks pause at awaiting_review after LLM steps; inspect any item or batch-export together",
+    "subtitle": "Tasks pause at Awaiting Review after LLM steps; inspect any item or batch-export together",
     "summaryCost": "Batch Estimated Total",
     "actualSpent": "Actual Spent",
     "totalTokens": "Total Tokens",
@@ -194,7 +194,8 @@
     "endTime": "End",
     "invalidTimeRange": "Invalid timestamp or start >= end",
     "sourcePlaceholder": "Source subtitle text...",
-    "targetPlaceholder": "Target translation..."
+    "targetPlaceholder": "Target translation...",
+    "nextToStyle": "Next: Style & Export"
   },
   "styleExport": {
     "title": "Subtitle Style Preview & Export",
@@ -288,6 +289,7 @@
     "save": "Save Preset",
     "delete": "Delete Preset",
     "cannotDeleteBuiltin": "Built-in presets cannot be deleted",
+    "builtinReadonlyTitle": "Built-in Template Read-Only",
     "builtinReadonlyHint": "Built-in templates are protected. Duplicate this preset to customize nodes and prompts.",
     "addNode": "Add Custom Node",
     "addSmartSplit": "Add Smart Split",
@@ -420,9 +422,20 @@
     "mirrorsSaved": "Mirrors and proxy saved",
     "hardwareEncoders": "Hardware H.264 Encoders",
     "noEncoders": "None detected",
+    "encoders": {
+      "nvenc": "NVIDIA NVENC Hardware Encoder",
+      "qsv": "Intel Quick Sync (QSV) Hardware Encoder",
+      "amf": "AMD AMF Hardware Encoder",
+      "videotoolbox": "Apple VideoToolbox Hardware Encoder",
+      "video_toolbox": "Apple VideoToolbox Hardware Encoder",
+      "vaapi": "VA-API Hardware Encoder",
+      "software_libx264": "Software Encoder (libx264)"
+    },
+    "emptyAsrProviders": "No Cloud ASR providers yet. Click \"Add Provider\" above to create one.",
     "refreshStatus": "Refresh",
+    "advancedSha256": "Advanced Verification (SHA-256)",
     "expectedSha256": "Expected SHA-256 (64 hex chars)",
-    "sha256Placeholder": "Optional in mock mode; required for real verified downloads",
+    "sha256Placeholder": "Enter 64-character hex SHA-256 checksum (optional)",
     "sha256InvalidError": "Please enter a valid 64-character SHA-256 checksum before downloading"
   },
   "settings": {
@@ -466,13 +479,19 @@
     "cacheTaskCount": "{count} task directories",
     "clearAllCache": "Clear All Cache",
     "saveSettings": "Save Settings",
-    "savedToast": "Settings saved"
+    "savedToast": "Settings saved",
+    "unsavedChanges": "Unsaved changes"
   },
   "workflow": {
     "preset": {
       "fast": "Fast Translate",
       "default": "Standard Refine",
       "reflection": "High-Quality Reflection"
+    },
+    "presetDesc": {
+      "fast": "Extract audio, transcribe, and translate directly in a single pass.",
+      "default": "Smart split + source proofreading + single-pass translation.",
+      "reflection": "Smart split + source proofreading + two-pass reflection translation."
     },
     "node": {
       "extract_audio": "Extract Audio",
