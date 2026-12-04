@@ -19,6 +19,7 @@ import type {
 } from '@/bindings';
 import ToastBanner from '@/components/ToastBanner.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
+import { useEscapeToClose } from '@/composables/useEscapeToClose';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
@@ -49,6 +50,18 @@ const exporting = ref(false);
 const exportNotice = ref<string | null>(null);
 
 let detailSeq = 0;
+
+function closeExportModal(): void {
+  if (!exporting.value) {
+    exportModalOpen.value = false;
+  }
+}
+
+useEscapeToClose(
+  () => exportModalOpen.value,
+  closeExportModal,
+  () => !exporting.value,
+);
 
 const batchHistoryItems = computed<TaskHistoryItem[]>(() => {
   const batchId = appStore.selectedBatchId;
@@ -439,18 +452,22 @@ async function submitBatchExport(): Promise<void> {
       <div
         v-if="exportModalOpen"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-        @click.self="exportModalOpen = false"
+        @click.self="closeExportModal"
       >
         <div
           data-testid="batch-export-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="batch-export-title"
           class="clarity-panel w-full max-w-md p-5 space-y-4"
         >
           <div class="flex items-center justify-between">
-            <h2 class="text-base font-semibold text-ink">{{ t('batch.exportModalTitle') }}</h2>
+            <h2 id="batch-export-title" class="text-base font-semibold text-ink">{{ t('batch.exportModalTitle') }}</h2>
             <button
               type="button"
-              class="p-1 rounded-[8px] text-ink-muted hover:text-ink hover:bg-hover-bg"
-              @click="exportModalOpen = false"
+              :aria-label="t('common.dismiss')"
+              class="p-1 rounded-[8px] text-ink-muted hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="closeExportModal"
             >
               <X class="w-4 h-4" />
             </button>
@@ -496,8 +513,8 @@ async function submitBatchExport(): Promise<void> {
           <div class="flex items-center justify-end gap-2 pt-2">
             <button
               type="button"
-              class="px-3.5 py-2 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg"
-              @click="exportModalOpen = false"
+              class="px-3.5 py-2 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="closeExportModal"
             >
               {{ t('common.cancel') }}
             </button>

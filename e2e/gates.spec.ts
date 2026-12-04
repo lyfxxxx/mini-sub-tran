@@ -512,6 +512,8 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
     ];
 
     const viewports = [
+      // UX-G6-1: the smallest supported window must not overflow either.
+      { width: 1024, height: 680 },
       { width: 1280, height: 800 },
       { width: 1920, height: 1080 },
     ];

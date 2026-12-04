@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import {
   AlertCircle,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   FolderOpen,
@@ -28,6 +29,7 @@ import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { formatEncoderLabel, formatPercent } from '@/utils/format';
+import { extractPathFromError, shellQuotePosix } from '@/utils/shell';
 import { cloneData } from '@/utils/workflow';
 
 type ModelsTab = 'llm' | 'cloud_asr' | 'local_asr' | 'engines';
@@ -549,6 +551,71 @@ const downloading = ref(false);
 const assetNotice = ref<string | null>(null);
 const activeDownloadId = ref<string | null>(null);
 
+/** Raise the one-click permission fix only on macOS/Linux permission or quarantine failures. */
+const PERMISSION_ERROR_RE = /permission denied|eacces|operation not permitted|quarantine|gatekeeper/i;
+
+const permissionFixCommand = ref<string | null>(null);
+const permissionFixCopied = ref(false);
+let permissionFixTimer: ReturnType<typeof setTimeout> | null = null;
+
+const isNonWindowsRuntime = (): boolean => {
+  if (typeof navigator === 'undefined') {
+    return false;
+  }
+  const probe = `${navigator.userAgent ?? ''} ${navigator.platform ?? ''}`;
+  return !/windows|win32|win64/i.test(probe);
+};
+
+const isMacRuntime = (): boolean => {
+  if (typeof navigator === 'undefined') {
+    return false;
+  }
+  return /mac/i.test(navigator.platform ?? '') || /mac os x/i.test(navigator.userAgent ?? '');
+};
+
+function detectPermissionFix(error: unknown, targetPath: string): void {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!isNonWindowsRuntime() || !PERMISSION_ERROR_RE.test(message)) {
+    permissionFixCommand.value = null;
+    return;
+  }
+  const resolvedPath = targetPath.trim() || extractPathFromError(message);
+  if (!resolvedPath) {
+    permissionFixCommand.value = null;
+    return;
+  }
+  const quoted = shellQuotePosix(resolvedPath);
+  permissionFixCommand.value = isMacRuntime()
+    ? `chmod +x ${quoted} && xattr -cr ${quoted}`
+    : `chmod +x ${quoted}`;
+}
+
+onBeforeUnmount(() => {
+  if (permissionFixTimer !== null) {
+    clearTimeout(permissionFixTimer);
+    permissionFixTimer = null;
+  }
+});
+
+async function copyPermissionFixCommand(): Promise<void> {
+  if (!permissionFixCommand.value) {
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(permissionFixCommand.value);
+    permissionFixCopied.value = true;
+    if (permissionFixTimer !== null) {
+      clearTimeout(permissionFixTimer);
+    }
+    permissionFixTimer = setTimeout(() => {
+      permissionFixCopied.value = false;
+      permissionFixTimer = null;
+    }, 2000);
+  } catch {
+    // Clipboard may be blocked; the command stays selectable in the <code> block.
+  }
+}
+
 watch(sha256Error, (err) => {
   if (err) {
     sha256Expanded.value = true;
@@ -628,15 +695,19 @@ async function pickLocalAsrAsset(
   }
   localSavedNotice.value = null;
   appStore.clearError();
+  let pickedPath = '';
   try {
     const picked = await openFileDialog({ multiple: false });
     if (typeof picked !== 'string' || !picked) {
       return;
     }
+    pickedPath = picked;
     await apiClient.importLocalAsset(kind, picked);
     await Promise.all([configStore.loadSettings(), configStore.refreshEngineStatus()]);
     localSavedNotice.value = t('models.localWhisperSaved');
+    permissionFixCommand.value = null;
   } catch (err) {
+    detectPermissionFix(err, pickedPath);
     appStore.setError(err);
   }
 }
@@ -703,7 +774,9 @@ async function triggerDownloadAsset(
     });
     await Promise.all([configStore.loadSettings(), configStore.refreshEngineStatus()]);
     assetNotice.value = t('models.downloadComplete', { path: dest });
+    permissionFixCommand.value = null;
   } catch (err) {
+    detectPermissionFix(err, localAssetPath.value);
     appStore.setError(err);
   } finally {
     downloading.value = false;
@@ -737,7 +810,9 @@ async function importManualAsset(): Promise<void> {
     );
     await Promise.all([configStore.loadSettings(), configStore.refreshEngineStatus()]);
     assetNotice.value = t('models.assetImported', { path: registered });
+    permissionFixCommand.value = null;
   } catch (err) {
+    detectPermissionFix(err, localAssetPath.value);
     appStore.setError(err);
   }
 }
@@ -761,7 +836,7 @@ async function importManualAsset(): Promise<void> {
           role="tab"
           :data-testid="tab.testId"
           :aria-selected="activeTab === tab.id"
-          class="px-3.5 py-1.5 rounded-[9px] text-[13px] transition-[background-color,color,box-shadow] duration-[150ms] ease-[cubic-bezier(0.22,1,0.36,1)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          class="px-3.5 py-1.5 rounded-[9px] text-[13px] transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           :class="
             activeTab === tab.id
               ? 'bg-surface text-ink shadow-tab font-semibold'
@@ -905,7 +980,7 @@ async function importManualAsset(): Promise<void> {
                       <input
                         v-model="m.supports_thinking"
                         type="checkbox"
-                        class="rounded accent-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        class="h-6 w-6 shrink-0 rounded accent-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                       />
                       <span>{{ t('models.supportsThinking') }}</span>
                     </label>
@@ -913,7 +988,7 @@ async function importManualAsset(): Promise<void> {
                       <input
                         v-model="m.is_local_free"
                         type="checkbox"
-                        class="rounded accent-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        class="h-6 w-6 shrink-0 rounded accent-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                       />
                       <span>{{ t('models.isLocalFree') }}</span>
                     </label>
@@ -1602,6 +1677,13 @@ async function importManualAsset(): Promise<void> {
             </div>
           </div>
 
+          <p
+            data-testid="engine-archive-guide"
+            class="text-xs leading-relaxed text-ink-muted"
+          >
+            {{ t('models.archiveGuide') }}
+          </p>
+
           <div v-if="activeDownloadProgress" class="space-y-1 pt-1">
             <div class="flex justify-between text-xs text-ink-secondary tabular-nums">
               <span>{{ activeDownloadProgress.asset_id }}</span>
@@ -1634,6 +1716,31 @@ async function importManualAsset(): Promise<void> {
                   }%`,
                 }"
               />
+            </div>
+          </div>
+
+          <div
+            v-if="permissionFixCommand"
+            data-testid="permission-fix-hint"
+            class="space-y-1.5 px-3 py-2 rounded-[10px] border border-amber-500/30 bg-amber-500/10"
+          >
+            <p class="text-xs leading-relaxed text-amber-700 dark:text-amber-300">
+              {{ t('models.permissionFixHint') }}
+            </p>
+            <div class="flex items-center gap-2 min-w-0">
+              <code
+                data-testid="permission-fix-command"
+                class="flex-1 min-w-0 truncate rounded-[8px] bg-surface px-2 py-1 text-xs text-ink"
+              >{{ permissionFixCommand }}</code>
+              <button
+                type="button"
+                data-testid="permission-fix-copy-btn"
+                class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] shrink-0"
+                @click="copyPermissionFixCommand"
+              >
+                <Copy class="w-3.5 h-3.5" />
+                <span>{{ permissionFixCopied ? t('models.commandCopied') : t('models.copyCommand') }}</span>
+              </button>
             </div>
           </div>
 
@@ -1740,6 +1847,7 @@ async function importManualAsset(): Promise<void> {
               <span class="text-xs font-medium text-ink-secondary">{{ t('models.localAssetPath') }}</span>
               <input
                 v-model="localAssetPath"
+                data-testid="local-asset-path-input"
                 type="text"
                 class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               />
@@ -1757,6 +1865,7 @@ async function importManualAsset(): Promise<void> {
 
             <button
               type="button"
+              data-testid="local-asset-import-btn"
               class="px-4 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="importManualAsset"
             >

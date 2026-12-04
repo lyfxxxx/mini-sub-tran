@@ -14,6 +14,41 @@ export function fileBasename(filePath: string): string {
   return parts.at(-1) || filePath;
 }
 
+const MIDDLE_ELLIPSIS = '…';
+
+/**
+ * Truncates a long filename in the middle so that the extension and trailing
+ * episode/version suffix stay visible (e.g. `2026_Conference_…_EP12.mp4`).
+ * Returns the original string untouched when it already fits within `maxChars`.
+ */
+export function truncateMiddleFilename(name: string, maxChars = 36): string {
+  const trimmed = name.trim();
+  if (trimmed.length <= maxChars) {
+    return trimmed;
+  }
+  if (maxChars <= 1) {
+    return MIDDLE_ELLIPSIS.slice(0, Math.max(0, maxChars));
+  }
+  if (maxChars <= 4) {
+    return `${trimmed.slice(0, maxChars - 1)}${MIDDLE_ELLIPSIS}`;
+  }
+
+  const lastDot = trimmed.lastIndexOf('.');
+  const hasExtension =
+    lastDot > 0 && lastDot < trimmed.length - 1 && trimmed.length - lastDot <= 12;
+  const extension = hasExtension ? trimmed.slice(lastDot) : '';
+  const stem = hasExtension ? trimmed.slice(0, lastDot) : trimmed;
+  const budget = maxChars - extension.length - MIDDLE_ELLIPSIS.length;
+
+  if (budget < 2 || stem.length <= budget) {
+    return `${trimmed.slice(0, maxChars - MIDDLE_ELLIPSIS.length)}${MIDDLE_ELLIPSIS}`;
+  }
+
+  const head = Math.ceil(budget * 0.6);
+  const tail = budget - head;
+  return `${stem.slice(0, head)}${MIDDLE_ELLIPSIS}${stem.slice(stem.length - tail)}${extension}`;
+}
+
 export function currencySymbol(currency: Currency): string {
   return currency === 'cny' ? '¥' : '$';
 }

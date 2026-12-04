@@ -23,6 +23,7 @@ import {
   type SaveProviderRequest,
   type StepDetailView,
   type SubtitleDocument,
+  type SubtitleQualityReport,
   type SubtitleStyleTemplate,
   type SystemFont,
   type TaskCostSummary,
@@ -87,6 +88,11 @@ export interface ApiClient {
   ): Promise<null>;
   getProofread(taskId: string): Promise<ProofreadDocDto>;
   saveProofread(taskId: string, doc: SubtitleDocument, isManual: boolean): Promise<null>;
+  /** Read-only `quality.rs` evaluation for the proofreading workspace (never mutates the task). */
+  evaluateProofreadQuality(
+    taskId: string,
+    doc: SubtitleDocument | null,
+  ): Promise<SubtitleQualityReport>;
   extractPreviewFrame(taskId: string, timestampMs: number): Promise<string>;
   renderPrecisePreview(
     taskId: string,
@@ -157,6 +163,8 @@ export function createTauriApiClient(): ApiClient {
     getProofread: async (taskId) => unwrapResult(await commands.getProofread(taskId)),
     saveProofread: async (taskId, doc, isManual) =>
       unwrapResult(await commands.saveProofread(taskId, doc, isManual)),
+    evaluateProofreadQuality: async (taskId, doc) =>
+      unwrapResult(await commands.evaluateProofreadQuality(taskId, doc)),
     extractPreviewFrame: async (taskId, timestampMs) =>
       unwrapResult(await commands.extractPreviewFrame(taskId, timestampMs)),
     renderPrecisePreview: async (taskId, cueId, timestampMs, style) =>
@@ -236,6 +244,8 @@ export const apiClient: ApiClient = {
   getProofread: (taskId) => ensureClient().getProofread(taskId),
   saveProofread: (taskId, doc, isManual) =>
     ensureClient().saveProofread(taskId, doc, isManual),
+  evaluateProofreadQuality: (taskId, doc) =>
+    ensureClient().evaluateProofreadQuality(taskId, doc),
   extractPreviewFrame: (taskId, timestampMs) =>
     ensureClient().extractPreviewFrame(taskId, timestampMs),
   renderPrecisePreview: (taskId, cueId, timestampMs, style) =>

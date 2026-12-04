@@ -25,6 +25,10 @@ export default {
         ink: 'var(--text-primary)',
         'ink-secondary': 'var(--text-secondary)',
         'ink-muted': 'var(--text-muted)',
+        success: 'var(--color-success)',
+        warning: 'var(--color-warning)',
+        danger: 'var(--color-danger)',
+        info: 'var(--color-info)',
       },
       borderRadius: {
         control: '10px',
@@ -34,6 +38,14 @@ export default {
       boxShadow: {
         clarity: 'var(--shadow-card)',
         tab: 'var(--shadow-tab)',
+      },
+      transitionDuration: {
+        instant: 'var(--dur-instant)',
+        fast: 'var(--dur-fast)',
+        normal: 'var(--dur-normal)',
+      },
+      transitionTimingFunction: {
+        'out-expo': 'var(--ease-out-expo)',
       },
     },
   },

@@ -489,3 +489,51 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
     }
   });
 });
+
+describe('Review P2: GPU fallback toast dedupe lifecycle', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+  });
+
+  it('dedupes repeated fallbacks but re-arms after a new running event', async () => {
+    const mock = createMockApiClient();
+    let nodeHandler: ((ev: unknown) => void) | null = null;
+    vi.spyOn(mock, 'onNodeStatus').mockImplementation(async (handler) => {
+      nodeHandler = handler as unknown as (ev: unknown) => void;
+      return () => {};
+    });
+    setApiClient(mock);
+
+    const appStore = useAppStore();
+    await appStore.initEventListeners();
+    expect(nodeHandler).not.toBeNull();
+
+    const emit = (status: string, fallback: boolean) =>
+      nodeHandler!({
+        task_id: 'task-1',
+        node_id: 'asr',
+        step_index: 1,
+        status,
+        progress: 1,
+        record: fallback ? { gpu_fallback_to_cpu: true } : null,
+        error: null,
+      });
+
+    emit('completed', true);
+    expect(appStore.notice).not.toBeNull();
+    expect(appStore.notice!.key).toBe('taskDetail.gpuFallbackToast');
+
+    // Same node completing twice with the flag must not re-toast.
+    appStore.dismissNotice();
+    emit('completed', true);
+    expect(appStore.notice).toBeNull();
+
+    // A fresh run of the same node clears the dedupe key, so the next fallback notifies again.
+    emit('running', false);
+    emit('completed', true);
+    expect(appStore.notice).not.toBeNull();
+
+    appStore.disposeEventListeners();
+  });
+});

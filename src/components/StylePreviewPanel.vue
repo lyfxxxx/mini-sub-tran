@@ -894,7 +894,7 @@ const trackSections = computed<
 
             <div class="w-full h-1.5 rounded-full bg-surface overflow-hidden">
               <div
-                class="h-full bg-[var(--accent)] transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+                class="h-full bg-[var(--accent)] transition-[width] duration-normal ease-out-expo"
                 :style="{ width: `${Math.min(100, Math.round(job.progress * 100))}%` }"
               />
             </div>

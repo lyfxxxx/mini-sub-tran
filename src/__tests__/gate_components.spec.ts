@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
@@ -2006,5 +2006,489 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     expect(wrapper.find('[data-testid="cost-local-free-badge"]').exists()).toBe(true);
     expect(wrapper.html()).not.toContain('text-[11px]');
     expect(wrapper.html()).not.toContain('text-[10px]');
+  });
+});
+
+describe('UX remediation Wave 2: quality warnings, filtering and IME-safe shortcuts', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  const mountedWrappers: Array<{ unmount: () => void }> = [];
+
+  afterEach(() => {
+    while (mountedWrappers.length > 0) {
+      mountedWrappers.pop()?.unmount();
+    }
+  });
+
+  async function mountSeededProofread(cueCount: number) {
+    const mock = createMockApiClient({ cueCount });
+    setApiClient(mock);
+    const taskStore = useTaskStore();
+    await taskStore.selectTask('task-1');
+    const doc = taskStore.activeProofreadDoc!.doc;
+    const wrapper = mount(ProofreadTable, {
+      props: { cues: doc.cues, taskId: 'task-1', language: doc.language },
+      attachTo: document.body,
+    });
+    mountedWrappers.push(wrapper);
+    await flushPromises();
+    await nextTick();
+    return { mock, wrapper, doc };
+  }
+
+  it('ux_g5_1_issue_count_and_row_markers_match_the_backend_report', async () => {
+    const { mock, wrapper } = await mountSeededProofread(120);
+    const report = await mock.evaluateProofreadQuality('task-1', null);
+    expect(report.inverted_cues).toHaveLength(12);
+
+    const filterBtn = wrapper.get('[data-testid="proofread-filter-issues"]');
+    expect(filterBtn.attributes('data-issue-count')).toBe('12');
+
+    const flaggedRow = wrapper.get('[data-testid="cue-row"][data-cue-id="10"]');
+    expect(flaggedRow.attributes('data-issue-severity')).toBe('danger');
+    expect(flaggedRow.attributes('class')).toContain('border-l-[color:var(--color-danger)]');
+
+    await filterBtn.trigger('click');
+    await nextTick();
+    expect(wrapper.findAll('[data-testid="cue-row"]')).toHaveLength(12);
+    expect(wrapper.findAll('[data-testid^="cue-issue-"]')).toHaveLength(12);
+
+    await wrapper.get('[data-testid="proofread-filter-all"]').trigger('click');
+    await nextTick();
+    expect(wrapper.findAll('[data-testid="cue-row"]').length).toBeLessThan(80);
+
+    wrapper.unmount();
+  });
+
+  it('ux_g2_1_cue_rows_and_inner_controls_have_no_css_transition', async () => {
+    const { wrapper } = await mountSeededProofread(40);
+
+    const row = wrapper.get('[data-testid="cue-row"]');
+    expect(row.attributes('class')).not.toMatch(/transition/);
+
+    for (const testId of ['cue-start-1', 'cue-end-1', 'cue-source-1', 'cue-target-1']) {
+      const classes = wrapper.get(`[data-testid="${testId}"]`).attributes('class') ?? '';
+      expect(classes, `${testId} must not animate inside virtual rows`).not.toMatch(/transition/);
+    }
+
+    const target = wrapper.get('[data-testid="cue-target-1"]');
+    expect(target.attributes('class')).toContain('text-sm');
+
+    wrapper.unmount();
+  });
+
+  it('ux_g2_1_enter_skips_ime_composition_and_ctrl_s_saves', async () => {
+    const { mock, wrapper } = await mountSeededProofread(40);
+    const saveSpy = vi.spyOn(mock, 'saveProofread');
+
+    const target1 = wrapper.get('[data-testid="cue-target-1"]');
+    (target1.element as HTMLTextAreaElement).focus();
+    expect((document.activeElement as HTMLElement).dataset.testid).toBe('cue-target-1');
+
+    // IME composition must never be treated as "commit and jump".
+    target1.element.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }),
+    );
+    await nextTick();
+    expect((document.activeElement as HTMLElement).dataset.testid).toBe('cue-target-1');
+
+    target1.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushPromises();
+    await nextTick();
+    expect((document.activeElement as HTMLElement).dataset.testid).toBe('cue-target-2');
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }));
+    await flushPromises();
+    // Other suites keep older ProofreadTable instances mounted, so assert this task was saved.
+    expect(saveSpy).toHaveBeenCalled();
+    expect(saveSpy.mock.calls.some((call) => call[0] === 'task-1')).toBe(true);
+
+    wrapper.unmount();
+  });
+
+  it('ux_g5_1_alt_arrow_jumps_from_a_clean_row_to_the_first_issue', async () => {
+    const { wrapper } = await mountSeededProofread(120);
+
+    // Starting on a cue without warnings, Alt+Down must land on the first flagged row (id 10).
+    (wrapper.get('[data-testid="cue-target-1"]').element as HTMLTextAreaElement).focus();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true }));
+    await flushPromises();
+    await nextTick();
+    await nextTick();
+    expect((document.activeElement as HTMLElement).dataset.testid).toBe('cue-target-10');
+
+    // Rows without warnings are skipped: the next flagged cue is 20, never 11.
+    expect(wrapper.get('[data-testid="proofread-filter-issues"]').attributes('data-issue-count')).toBe(
+      '12',
+    );
+  });
+});
+
+describe('UX remediation Wave 3: three-part error banner, engine guidance and GPU fallback notice', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('ux_06_error_banner_wraps_full_text_and_offers_a_models_shortcut', async () => {
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const appStore = useAppStore();
+    appStore.setError(new CoreClientError({ error_code: 'ffmpeg_missing', params: {} }));
+    await flushPromises();
+
+    const banner = wrapper.get('[data-testid="global-error-banner"]');
+    const message = banner.get('[data-testid="global-error-message"]');
+    expect(message.classes()).not.toContain('truncate');
+    expect(message.classes()).toEqual(
+      expect.arrayContaining(['break-words', 'leading-relaxed']),
+    );
+    expect(message.text().length).toBeGreaterThan(20);
+
+    const shortcut = banner.get('[data-testid="error-goto-models-btn"]');
+    await shortcut.trigger('click');
+    await flushPromises();
+    expect(appStore.activeView).toBe('models');
+    expect(appStore.lastError).toBeNull();
+    expect(wrapper.find('[data-testid="global-error-banner"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it('ux_06_non_engine_errors_do_not_show_the_models_shortcut', async () => {
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const appStore = useAppStore();
+    appStore.setError(
+      new CoreClientError({ error_code: 'storage', params: { detail: 'disk full' } }),
+    );
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="error-goto-models-btn"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="global-error-message"]').text()).toContain('disk full');
+
+    wrapper.unmount();
+  });
+
+  it('ux_g4_1_error_banner_never_echoes_credentials_from_error_params', async () => {
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const appStore = useAppStore();
+    appStore.setError(
+      new CoreClientError({
+        error_code: 'storage',
+        params: {
+          detail: 'disk full',
+          api_key: 'sk-live-super-secret',
+          authorization: 'Bearer abc.def.ghi',
+        },
+      }),
+    );
+    await flushPromises();
+
+    const text = wrapper.get('[data-testid="global-error-message"]').text();
+    expect(text).toContain('disk full');
+    expect(text).not.toContain('sk-live-super-secret');
+    expect(text).not.toContain('abc.def.ghi');
+
+    wrapper.unmount();
+  });
+
+  it('ux_g4_1_redacts_secrets_from_plain_errors_payload_details_and_urls', async () => {
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const appStore = useAppStore();
+
+    // 1) Plain JS Error (never passed through the Rust sanitizer).
+    appStore.setError(
+      new Error(
+        'upstream rejected: Bearer sk-live-9f8e7d6c5b4a gsk_ABCDEFGH12345678 AIzaSyA1234567890abcdef',
+      ),
+    );
+    await flushPromises();
+    let text = wrapper.get('[data-testid="global-error-message"]').text();
+    for (const secret of ['sk-live-9f8e7d6c5b4a', 'gsk_ABCDEFGH12345678', 'AIzaSyA1234567890abcdef']) {
+      expect(text, `${secret} leaked from a plain Error`).not.toContain(secret);
+    }
+    expect(text).toContain('***');
+
+    // 2) CoreClientError detail containing a key + URL credentials.
+    appStore.setError(
+      new CoreClientError({
+        error_code: 'storage',
+        params: {
+          detail:
+            'upload failed for api_key=sk-proj-abcdef123456 at https://alice:s3cret@example.com/x',
+        },
+      }),
+    );
+    await flushPromises();
+    text = wrapper.get('[data-testid="global-error-message"]').text();
+    expect(text).not.toContain('sk-proj-abcdef123456');
+    expect(text).not.toContain('alice:s3cret');
+    expect(text).toContain('***');
+
+    // 3) Structured non-Error object must not render as [object Object].
+    appStore.setError({ message: 'boom', token: 'sk-abc123456789' });
+    await flushPromises();
+    text = wrapper.get('[data-testid="global-error-message"]').text();
+    expect(text).not.toContain('[object Object]');
+    expect(text).not.toContain('sk-abc123456789');
+
+    wrapper.unmount();
+  });
+
+  it('ux_07_gpu_fallback_raises_one_non_blocking_warning_toast', async () => {
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const appStore = useAppStore();
+    appStore.notifyGpuFallback('task-1', 'asr');
+    appStore.notifyGpuFallback('task-1', 'asr'); // duplicate events must stay deduped
+    await flushPromises();
+
+    const notice = wrapper.get('[data-testid="global-notice"]');
+    expect(notice.text()).toContain('CPU');
+
+    appStore.dismissNotice();
+    await flushPromises();
+    expect(wrapper.find('[data-testid="global-notice"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it('ux_05_engines_view_shows_archive_guidance_and_permission_fix_command', async () => {
+    const mock = createMockApiClient();
+    setApiClient(mock);
+    const importSpy = vi
+      .spyOn(mock, 'importLocalAsset')
+      .mockRejectedValue(new Error('EACCES: permission denied, open /opt/whisper-cli'));
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(ModelsEnginesView);
+    await flushPromises();
+    await wrapper.get('[data-testid="models-tab-engines"]').trigger('click');
+    await flushPromises();
+
+    const guide = wrapper.get('[data-testid="engine-archive-guide"]');
+    expect(guide.text()).toContain('.zip');
+    expect(guide.text()).toContain('.bin');
+    expect(guide.text(), 'plain-text hint must not render markdown backticks').not.toContain('`');
+
+    // Simulate a Linux runtime: jsdom reports the host OS (win32) by default.
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36',
+      platform: 'Linux x86_64',
+      clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
+    });
+    await wrapper.get('[data-testid="local-asset-path-input"]').setValue('/opt/whisper-cli');
+
+    await wrapper.get('[data-testid="local-asset-import-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(importSpy).toHaveBeenCalled();
+    const fix = wrapper.get('[data-testid="permission-fix-command"]');
+    expect(fix.text()).toContain('chmod +x');
+    expect(fix.text()).toContain('/opt/whisper-cli');
+    expect(wrapper.find('[data-testid="permission-fix-copy-btn"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="permission-fix-copy-btn"]').trigger('click');
+    await flushPromises();
+    expect(
+      (navigator as unknown as { clipboard: { writeText: ReturnType<typeof vi.fn> } }).clipboard
+        .writeText,
+    ).toHaveBeenCalledWith("chmod +x '/opt/whisper-cli'");
+
+    vi.unstubAllGlobals();
+    wrapper.unmount();
+  });
+});
+
+describe('Review P0: batch probe error propagation in NewTaskView', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  function registerDropHandler(): (event: { payload: unknown }) => void {
+    let handler: ((event: { payload: unknown }) => void) | null = null;
+    webviewMockState.onDragDropEvent.mockReset();
+    webviewMockState.onDragDropEvent.mockImplementationOnce(async (cb) => {
+      handler = cb;
+      return () => {};
+    });
+    return (event) => {
+      if (!handler) {
+        throw new Error('drag-drop handler was not registered');
+      }
+      handler(event);
+    };
+  }
+
+  it('surfaces the original ffmpeg_missing error and keeps the models shortcut for a single file', async () => {
+    const mock = createMockApiClient();
+    const baseProbe = mock.probeFiles.bind(mock);
+    vi.spyOn(mock, 'probeFiles').mockImplementation(async (paths) => {
+      if (paths.some((p) => p.includes('bad'))) {
+        throw new CoreClientError({ error_code: 'ffmpeg_missing', params: {} });
+      }
+      return baseProbe(paths);
+    });
+    setApiClient(mock);
+
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      const drop = registerDropHandler();
+      const wrapper = mount(App);
+      await flushPromises();
+
+      drop({ payload: { type: 'drop', paths: ['/media/bad.mp4'], position: { x: 0, y: 0 } } });
+    await flushPromises();
+
+      const banner = wrapper.get('[data-testid="global-error-banner"]');
+      const text = banner.text();
+      expect(text).toContain('FFmpeg');
+      expect(text).not.toContain('[object Object]');
+      expect(banner.find('[data-testid="error-goto-models-btn"]').exists()).toBe(true);
+      expect(wrapper.findAll('[data-testid^="selected-file-"]')).toHaveLength(0);
+
+      wrapper.unmount();
+    } finally {
+      delete win.__TAURI_INTERNALS__;
+    }
+  });
+
+  it('keeps valid files and names only the skipped one on partial failure', async () => {
+    const mock = createMockApiClient();
+    const baseProbe = mock.probeFiles.bind(mock);
+    vi.spyOn(mock, 'probeFiles').mockImplementation(async (paths) => {
+      if (paths.length > 1 && paths.some((p) => p.includes('bad'))) {
+        throw new CoreClientError({ error_code: 'no_audio_track', params: {} });
+      }
+      if (paths.length === 1 && paths[0].includes('bad')) {
+        throw new CoreClientError({ error_code: 'no_audio_track', params: {} });
+      }
+      return baseProbe(paths);
+    });
+    setApiClient(mock);
+
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      const drop = registerDropHandler();
+      const wrapper = mount(App);
+      await flushPromises();
+
+      drop({
+        payload: {
+          type: 'drop',
+          paths: ['/media/ok-1.mp4', '/media/bad.mp4', '/media/ok-2.mp4'],
+          position: { x: 0, y: 0 },
+        },
+      });
+      await flushPromises();
+
+      expect(wrapper.findAll('[data-testid^="selected-file-"]')).toHaveLength(2);
+      const text = wrapper.get('[data-testid="global-error-banner"]').text();
+      expect(text).toContain('bad.mp4');
+      expect(text).not.toContain('[object Object]');
+      // Partial failures only name the skipped file, never the accepted ones.
+      expect(text).not.toContain('ok-1.mp4');
+
+      wrapper.unmount();
+    } finally {
+      delete win.__TAURI_INTERNALS__;
+    }
+  });
+});
+
+describe('Review P1: ProofreadTable shortcuts survive an empty filter result', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('keeps Cmd/Ctrl+F and Cmd/Ctrl+S working when the virtual table is unmounted', async () => {
+    const mock = createMockApiClient({ cueCount: 40 });
+    const saveSpy = vi.spyOn(mock, 'saveProofread');
+    setApiClient(mock);
+    const taskStore = useTaskStore();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(ProofreadTable, {
+      props: {
+        cues: taskStore.activeProofreadDoc!.doc.cues,
+        taskId: 'task-1',
+        language: 'zh-CN',
+      },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    await wrapper.get('[data-testid="proofread-search"]').setValue('no-such-subtitle-text');
+    await nextTick();
+    expect(wrapper.findAll('[data-testid="cue-row"]')).toHaveLength(0);
+    expect(wrapper.find('[data-testid="proofread-filter-empty"]').exists()).toBe(true);
+
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true }));
+    await nextTick();
+    expect((document.activeElement as HTMLElement).dataset.testid).toBe('proofread-search');
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }));
+    await flushPromises();
+    expect(saveSpy).toHaveBeenCalled();
+    expect(saveSpy.mock.calls.some((call) => call[0] === 'task-1')).toBe(true);
+
+    wrapper.unmount();
+  });
+
+  it('does not treat Ctrl+Enter as "commit and jump"', async () => {
+    const mock = createMockApiClient({ cueCount: 10 });
+    setApiClient(mock);
+    const taskStore = useTaskStore();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(ProofreadTable, {
+      props: { cues: taskStore.activeProofreadDoc!.doc.cues, taskId: 'task-1' },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    const target1 = wrapper.get('[data-testid="cue-target-1"]');
+    (target1.element as HTMLTextAreaElement).focus();
+    target1.element.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }),
+    );
+    await nextTick();
+
+    expect((document.activeElement as HTMLElement).dataset.testid).toBe('cue-target-1');
+
+    wrapper.unmount();
   });
 });

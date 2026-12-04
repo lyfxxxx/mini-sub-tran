@@ -925,6 +925,8 @@ fn row_to_node_run_record(row: &Row<'_>) -> rusqlite::Result<CoreResult<NodeRunR
             output_cache_path,
             log_summary: log_summary.as_deref().map(sanitize_secret_text),
             sanitized_error: sanitized_error.as_deref().map(sanitize_secret_text),
+            // Runtime-only flag: not a node_run column, so persisted rows always read back false.
+            gpu_fallback_to_cpu: false,
             updated_at,
         })
     })())
@@ -1265,6 +1267,7 @@ mod tests {
             output_cache_path: Some("t1/audio.wav".to_string()),
             log_summary: Some("extracting".to_string()),
             sanitized_error: None,
+            gpu_fallback_to_cpu: false,
             updated_at: "2026-11-28T10:01:00Z".to_string(),
         };
         db.upsert_node_run(&nr1).unwrap();
@@ -1290,6 +1293,7 @@ mod tests {
             output_cache_path: Some("t1/steps/asr.json".to_string()),
             log_summary: None,
             sanitized_error: None,
+            gpu_fallback_to_cpu: false,
             updated_at: "2026-11-28T10:02:00Z".to_string(),
         };
         db.upsert_node_run(&nr2).unwrap();
@@ -1522,6 +1526,7 @@ mod tests {
             output_cache_path: None,
             log_summary: None,
             sanitized_error: None,
+            gpu_fallback_to_cpu: false,
             updated_at: "2026-11-28T10:00:00Z".to_string(),
         };
 

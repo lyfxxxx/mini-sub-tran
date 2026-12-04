@@ -27,6 +27,7 @@ import type {
   SubtitleCue,
 } from '@/bindings';
 import ToastBanner from '@/components/ToastBanner.vue';
+import { useEscapeToClose } from '@/composables/useEscapeToClose';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
@@ -531,6 +532,24 @@ async function handleRerunFromStep(stepIndex: number): Promise<void> {
 function cancelOverwriteRerun(): void {
   pendingRerunStepIndex.value = null;
 }
+
+function closePresetModal(): void {
+  if (!savingPreset.value) {
+    presetModalOpen.value = false;
+  }
+}
+
+useEscapeToClose(
+  () => pendingRerunStepIndex.value !== null,
+  cancelOverwriteRerun,
+  () => !rerunning.value,
+);
+
+useEscapeToClose(
+  () => presetModalOpen.value,
+  closePresetModal,
+  () => !savingPreset.value,
+);
 
 async function confirmOverwriteRerun(): Promise<void> {
   const idx = pendingRerunStepIndex.value;
@@ -1420,6 +1439,7 @@ defineExpose({
         data-testid="proofread-overwrite-modal"
         role="dialog"
         aria-modal="true"
+        aria-labelledby="proofread-overwrite-title"
         class="clarity-panel w-full max-w-md p-5 space-y-4"
       >
         <div class="flex items-start gap-3">
@@ -1427,7 +1447,7 @@ defineExpose({
             <AlertTriangle class="w-5 h-5" />
           </div>
           <div class="space-y-1">
-            <h3 class="text-base font-semibold text-ink">
+            <h3 id="proofread-overwrite-title" class="text-base font-semibold text-ink">
               {{ t('taskDetail.rerunConfirmTitle') }}
             </h3>
             <p class="text-xs text-ink-secondary leading-relaxed">
@@ -1461,21 +1481,22 @@ defineExpose({
     <div
       v-if="presetModalOpen"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
-      @click.self="presetModalOpen = false"
+      @click.self="closePresetModal"
     >
       <div
         data-testid="save-as-preset-modal"
         role="dialog"
         aria-modal="true"
+        aria-labelledby="save-preset-title"
         class="clarity-panel w-full max-w-sm p-5 space-y-4"
       >
         <div class="flex items-center justify-between">
-          <h3 class="text-sm font-semibold text-ink">{{ t('taskDetail.saveAsPreset') }}</h3>
+          <h3 id="save-preset-title" class="text-sm font-semibold text-ink">{{ t('taskDetail.saveAsPreset') }}</h3>
           <button
             type="button"
             :aria-label="t('common.dismiss')"
             class="p-1 rounded-[8px] text-ink-muted hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            @click="presetModalOpen = false"
+            @click="closePresetModal"
           >
             <X class="w-4 h-4" />
           </button>
@@ -1495,7 +1516,7 @@ defineExpose({
           <button
             type="button"
             class="px-3 py-1.5 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            @click="presetModalOpen = false"
+            @click="closePresetModal"
           >
             {{ t('common.cancel') }}
           </button>

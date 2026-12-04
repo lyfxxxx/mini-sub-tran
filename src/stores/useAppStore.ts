@@ -8,6 +8,15 @@ import type {
   TaskHistoryItem,
 } from '@/bindings';
 import { useTaskStore } from '@/stores/useTaskStore';
+import { errorDetailText } from '@/utils/redact';
+
+export type AppNoticeTone = 'success' | 'info' | 'warning';
+
+/** Non-blocking advisory surfaced through `ToastBanner` (e.g. GPU -> CPU fallback). */
+export interface AppNotice {
+  key: string;
+  tone: AppNoticeTone;
+}
 
 export type WorkspaceView =
   | 'new-task'
@@ -26,11 +35,13 @@ export const useAppStore = defineStore('app', () => {
   const lastError = ref<CoreErrorPayload | null>(null);
   const exportJobs = ref<Record<string, ExportProgressEvent>>({});
   const downloadJobs = ref<Record<string, DownloadProgressEvent>>({});
+  const notice = ref<AppNotice | null>(null);
 
   let unsubscribers: UnsubscribeFn[] = [];
   const listenersReady = ref(false);
   let listenerEpoch = 0;
   let historySeq = 0;
+  const notifiedFallbacks = new Set<string>();
 
   function clearError(): void {
     lastError.value = null;
@@ -41,10 +52,28 @@ export const useAppStore = defineStore('app', () => {
       lastError.value = err.payload;
       return;
     }
+    // Plain JS errors / strings never went through the Rust sanitizer: redact before rendering.
     lastError.value = {
       error_code: 'other',
-      params: { detail: err instanceof Error ? err.message : String(err) },
+      params: { detail: errorDetailText(err) },
     };
+  }
+
+  function dismissNotice(): void {
+    notice.value = null;
+  }
+
+  /**
+   * Raises the GPU -> CPU fallback toast at most once per `task:node`, so repeated
+   * `node_status` events from a rerun do not spam the user.
+   */
+  function notifyGpuFallback(taskId: string, nodeId: string): void {
+    const dedupeKey = `${taskId}:${nodeId}`;
+    if (notifiedFallbacks.has(dedupeKey)) {
+      return;
+    }
+    notifiedFallbacks.add(dedupeKey);
+    notice.value = { key: 'taskDetail.gpuFallbackToast', tone: 'warning' };
   }
 
   function navigateTo(
@@ -114,6 +143,14 @@ export const useAppStore = defineStore('app', () => {
       }),
       apiClient.onNodeStatus((ev) => {
         void taskStore.handleNodeStatusEvent(ev);
+        // A new run of the same node may fall back again: allow the toast to fire once more.
+        if (ev.status === 'running') {
+          notifiedFallbacks.delete(`${ev.task_id}:${ev.node_id}`);
+          return;
+        }
+        if (ev.record?.gpu_fallback_to_cpu) {
+          notifyGpuFallback(ev.task_id, ev.node_id);
+        }
       }),
       apiClient.onCostUpdated((ev) => {
         taskStore.handleCostUpdatedEvent(ev);
@@ -177,8 +214,11 @@ export const useAppStore = defineStore('app', () => {
     lastError,
     exportJobs,
     downloadJobs,
+    notice,
     clearError,
     setError,
+    dismissNotice,
+    notifyGpuFallback,
     navigateTo,
     openTask,
     openBatch,

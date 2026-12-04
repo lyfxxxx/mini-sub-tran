@@ -3,6 +3,7 @@ import type { CoreErrorPayload } from '@/bindings';
 import enUS from '@/locales/en-US.json';
 import jaJP from '@/locales/ja-JP.json';
 import zhCN from '@/locales/zh-CN.json';
+import { redactSecrets } from '@/utils/redact';
 import zhTW from '@/locales/zh-TW.json';
 
 export const SUPPORTED_UI_LOCALES = ['zh-CN', 'zh-TW', 'en-US', 'ja-JP'] as const;
@@ -159,14 +160,18 @@ export function useI18n() {
 
     if (hasKey(errorKey)) {
       const formatted = t(errorKey, mergedParams);
-      return rawDetail.trim()
+      const message = rawDetail.trim()
         ? formatted
         : formatted.replace(/[：:]\s*$/, '').trim();
+      // Defense in depth: payloads from non-core sources must never leak credentials.
+      return redactSecrets(message);
     }
 
-    return t('errors.other', {
-      detail: rawDetail || payload.error_code,
-    });
+    return redactSecrets(
+      t('errors.other', {
+        detail: rawDetail || payload.error_code,
+      }),
+    );
   }
 
   function translateBuiltinName(

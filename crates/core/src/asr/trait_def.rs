@@ -25,6 +25,9 @@ pub struct AsrOutput {
     pub granularity: TimestampGranularity,
     pub backend_used: String,
     pub duration_ms: u64,
+    /// Set when the accelerated binary failed and the run silently degraded to the CPU build.
+    #[serde(default)]
+    pub gpu_fallback_to_cpu: bool,
 }
 
 /// Thread-safe progress callback reporting normalized `[0.0, 1.0]` ASR progress.

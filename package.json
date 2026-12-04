@@ -24,6 +24,7 @@
     "vue": "^3.5.13"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "^1.49.1",
     "@tauri-apps/cli": "2.2.0",
     "@types/node": "^22.10.2",

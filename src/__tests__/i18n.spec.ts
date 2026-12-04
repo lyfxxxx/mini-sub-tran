@@ -128,6 +128,51 @@ describe('i18n locale parity, CoreError mapping & system locale detection', () =
     }
   });
 
+  it('keeps every CoreError message in the three-part [what] + [why] + [fix] shape', () => {
+    const codes = [
+      'unsupported_encrypted_media',
+      'no_audio_track',
+      'corrupted_media',
+      'ffmpeg_missing',
+      'ffmpeg_failed',
+      'cancelled',
+      'storage',
+      'invalid_workflow',
+      'unsupported_asr_no_timestamps',
+      'llm_alignment_failed',
+      'download_integrity_failed',
+      'proofread_overwrite_requires_confirmation',
+      'other',
+      'partial_probe_failed',
+    ];
+    const i18n = useI18n();
+    for (const locale of SUPPORTED_UI_LOCALES) {
+      i18n.setUiLanguage(locale);
+      for (const code of codes) {
+        const message = i18n.translateCoreError({
+          error_code: code,
+          params: { detail: 'sample diagnostic' },
+        });
+        expect(message.length, `${locale}:${code} too short`).toBeGreaterThanOrEqual(30);
+        expect(message, `${locale}:${code} needs a "what/reason" separator`).toMatch(/[:：]/);
+        expect(message, `${locale}:${code} needs a full sentence`).toMatch(/[.。]/);
+      }
+    }
+  });
+
+  it('keeps short status badges separate from the three-part error copy', () => {
+    expect(packs['zh-CN']['status.cancelled']).toBe('已取消');
+    expect(packs['zh-TW']['status.cancelled']).toBe('已取消');
+    expect(packs['en-US']['status.cancelled']).toBe('Cancelled');
+    expect(packs['ja-JP']['status.cancelled']).toBe('キャンセル');
+
+    // The long, actionable copy must live under `errors.*`, never in the status chip.
+    for (const locale of SUPPORTED_UI_LOCALES) {
+      expect(packs[locale]['errors.cancelled'].length).toBeGreaterThan(30);
+      expect(packs[locale]['status.cancelled'].length).toBeLessThanOrEqual(10);
+    }
+  });
+
   it('detects system locale and falls back gracefully to en-US', () => {
     expect(resolveSystemLocale('zh-TW')).toBe('zh-TW');
     expect(resolveSystemLocale('zh-HK')).toBe('zh-TW');

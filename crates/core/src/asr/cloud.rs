@@ -262,6 +262,7 @@ impl CloudAsrClient {
             granularity,
             backend_used: "cloud".to_string(),
             duration_ms,
+            gpu_fallback_to_cpu: false,
         })
     }
 
