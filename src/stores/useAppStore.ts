@@ -9,6 +9,14 @@ import type {
 } from '@/bindings';
 import { useTaskStore } from '@/stores/useTaskStore';
 
+export type AppNoticeTone = 'success' | 'info' | 'warning';
+
+/** Non-blocking advisory surfaced through `ToastBanner` (e.g. GPU -> CPU fallback). */
+export interface AppNotice {
+  key: string;
+  tone: AppNoticeTone;
+}
+
 export type WorkspaceView =
   | 'new-task'
   | 'batch'
@@ -26,11 +34,13 @@ export const useAppStore = defineStore('app', () => {
   const lastError = ref<CoreErrorPayload | null>(null);
   const exportJobs = ref<Record<string, ExportProgressEvent>>({});
   const downloadJobs = ref<Record<string, DownloadProgressEvent>>({});
+  const notice = ref<AppNotice | null>(null);
 
   let unsubscribers: UnsubscribeFn[] = [];
   const listenersReady = ref(false);
   let listenerEpoch = 0;
   let historySeq = 0;
+  const notifiedFallbacks = new Set<string>();
 
   function clearError(): void {
     lastError.value = null;
@@ -45,6 +55,23 @@ export const useAppStore = defineStore('app', () => {
       error_code: 'other',
       params: { detail: err instanceof Error ? err.message : String(err) },
     };
+  }
+
+  function dismissNotice(): void {
+    notice.value = null;
+  }
+
+  /**
+   * Raises the GPU -> CPU fallback toast at most once per `task:node`, so repeated
+   * `node_status` events from a rerun do not spam the user.
+   */
+  function notifyGpuFallback(taskId: string, nodeId: string): void {
+    const dedupeKey = `${taskId}:${nodeId}`;
+    if (notifiedFallbacks.has(dedupeKey)) {
+      return;
+    }
+    notifiedFallbacks.add(dedupeKey);
+    notice.value = { key: 'taskDetail.gpuFallbackToast', tone: 'warning' };
   }
 
   function navigateTo(
@@ -114,6 +141,9 @@ export const useAppStore = defineStore('app', () => {
       }),
       apiClient.onNodeStatus((ev) => {
         void taskStore.handleNodeStatusEvent(ev);
+        if (ev.record?.gpu_fallback_to_cpu) {
+          notifyGpuFallback(ev.task_id, ev.node_id);
+        }
       }),
       apiClient.onCostUpdated((ev) => {
         taskStore.handleCostUpdatedEvent(ev);
@@ -177,8 +207,11 @@ export const useAppStore = defineStore('app', () => {
     lastError,
     exportJobs,
     downloadJobs,
+    notice,
     clearError,
     setError,
+    dismissNotice,
+    notifyGpuFallback,
     navigateTo,
     openTask,
     openBatch,

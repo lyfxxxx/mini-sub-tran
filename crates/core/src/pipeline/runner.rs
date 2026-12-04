@@ -882,6 +882,7 @@ impl PipelineRunner {
             output_cache_path: Some(wav_path.to_string_lossy().into_owned()),
             log_summary: Some(format!("track={}", task.selected_audio_track)),
             sanitized_error: None,
+            gpu_fallback_to_cpu: false,
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -1040,6 +1041,7 @@ impl PipelineRunner {
             status: NodeStatus::Completed,
             model_used,
             backend_used: Some(asr_out.backend_used),
+            gpu_fallback_to_cpu: asr_out.gpu_fallback_to_cpu,
             config_hash: Some(config_hash),
             duration_ms: elapsed_ms,
             batches: 1,
@@ -1300,6 +1302,7 @@ impl PipelineRunner {
             output_cache_path: Some(out_path.to_string_lossy().into_owned()),
             log_summary,
             sanitized_error: None,
+            gpu_fallback_to_cpu: false,
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -1489,6 +1492,7 @@ impl PipelineRunner {
             output_cache_path: None,
             log_summary: None,
             sanitized_error: (!is_cancel).then_some(sanitized_err_str.clone()),
+            gpu_fallback_to_cpu: false,
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -1661,6 +1665,7 @@ fn build_running_record(
         output_cache_path: None,
         log_summary: None,
         sanitized_error: None,
+        gpu_fallback_to_cpu: false,
         updated_at: Utc::now().to_rfc3339(),
     }
 }
@@ -1689,6 +1694,7 @@ fn build_skipped_record(
         output_cache_path: None,
         log_summary: Some(reason.to_string()),
         sanitized_error: None,
+        gpu_fallback_to_cpu: false,
         updated_at: Utc::now().to_rfc3339(),
     }
 }
@@ -1817,6 +1823,7 @@ mod tests {
             output_cache_path: Some(trans_path.to_string_lossy().into_owned()),
             log_summary: None,
             sanitized_error: None,
+            gpu_fallback_to_cpu: false,
             updated_at: "2026-11-28T10:00:00Z".into(),
         })
         .unwrap();
@@ -1960,6 +1967,7 @@ mod tests {
             output_cache_path: Some(asr_path.to_string_lossy().into_owned()),
             log_summary: None,
             sanitized_error: None,
+            gpu_fallback_to_cpu: false,
             updated_at: "2026-11-28T10:00:00Z".into(),
         })
         .unwrap();
@@ -2381,6 +2389,7 @@ mod tests {
             output_cache_path: Some(asr_path.to_string_lossy().into_owned()),
             log_summary: None,
             sanitized_error: None,
+            gpu_fallback_to_cpu: false,
             updated_at: "2026-11-28T10:00:00Z".into(),
         })
         .unwrap();
@@ -2402,6 +2411,7 @@ mod tests {
             output_cache_path: Some(trans_path.to_string_lossy().into_owned()),
             log_summary: None,
             sanitized_error: None,
+            gpu_fallback_to_cpu: false,
             updated_at: "2026-11-28T10:00:01Z".into(),
         })
         .unwrap();

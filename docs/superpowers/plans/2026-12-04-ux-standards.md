@@ -31,20 +31,20 @@
 ## Tasks (Wave 1 ~ Wave 4)
 
 ### Wave 1：Token 增量、文件名中间截断、窄窗防溢出与弹窗无障碍
-- [ ] **Task 1.1**: 在 `src/styles/theme.css` 与 `tailwind.config.ts` 增量补齐 `--color-success/warning/danger/info`、`--dur-instant/fast/normal`、`--ease-out-expo`，运行 `pnpm.cmd check:ui` 与 `pnpm.cmd test:unit src/__tests__/theme.spec.ts` 验证通过。
-- [ ] **Task 1.2**: 在 `src/utils/format.ts` 新增 `truncateMiddleFilename()`（附单测），更新 `WorkspaceHeader.vue`（`:title` 完整提示）、`SidebarNav.vue`（`w-[212px] xl:w-[236px]`）与 `TaskDetailView.vue`（窄窗隐藏次要徽章），确保 `1024×680` 零溢出。
-- [ ] **Task 1.3**: 为 `TaskDetailView.vue`、`PipelineStepList.vue`、`BatchView.vue` 的弹窗补充 `Escape` 关闭与 `aria-labelledby`。
+- [x] **Task 1.1**: 在 `src/styles/theme.css` 与 `tailwind.config.ts` 增量补齐 `--color-success/warning/danger/info`、`--dur-instant/fast/normal`、`--ease-out-expo`，运行 `pnpm.cmd check:ui` 与 `pnpm.cmd test:unit src/__tests__/theme.spec.ts` 验证通过。
+- [x] **Task 1.2**: 在 `src/utils/format.ts` 新增 `truncateMiddleFilename()`（附单测），更新 `WorkspaceHeader.vue`（`:title` 完整提示）、`SidebarNav.vue`（`w-[212px] xl:w-[236px]`）与 `TaskDetailView.vue`（窄窗隐藏次要徽章），确保 `1024×680` 零溢出。
+- [x] **Task 1.3**: 为 `TaskDetailView.vue`、`PipelineStepList.vue`、`BatchView.vue` 的弹窗补充 `Escape` 关闭与 `aria-labelledby`。
 
 ### Wave 2：后端质量评估增量 + `ProofreadTable` 零过渡 / 告警 / 过滤 / 快捷键
-- [ ] **Task 2.1**: 在 `src-tauri/src/commands/proofread.rs` 与 `src-tauri/src/lib.rs` 注册只读命令 `evaluate_proofread_quality`，同步更新 `src/bindings.ts`、`src/api/client.ts` 与 `src/mocks/tauriMock.ts`，运行 `cargo test -p mini-sub-tran-app`。
-- [ ] **Task 2.2**: 在 `src/components/ProofreadTable.vue` 移除行内 `<input>/<textarea>` CSS transition、正文升至 `14px`（`ROW_HEIGHT = 68`）、接入质量告警（3px 左侧色条 + 原因标签）、新增 `全部 / 仅看需关注 (N)` 分段过滤，并实现 `Cmd/Ctrl+S`、`Cmd/Ctrl+F`、`Alt+Up/Down`、`Enter`/`Tab`（避让 IME `isComposing`）。补充 `gate_components.spec.ts` 单测并运行 `pnpm.cmd test:unit`。
+- [x] **Task 2.1**: 在 `src-tauri/src/commands/proofread.rs` 与 `src-tauri/src/lib.rs` 注册只读命令 `evaluate_proofread_quality`，同步更新 `src/bindings.ts`、`src/api/client.ts` 与 `src/mocks/tauriMock.ts`，运行 `cargo test -p mini-sub-tran-app`。
+- [x] **Task 2.2**: 在 `src/components/ProofreadTable.vue` 移除行内 `<input>/<textarea>` CSS transition、正文升至 `14px`（`ROW_HEIGHT = 68`）、接入质量告警（3px 左侧色条 + 原因标签）、新增 `全部 / 仅看需关注 (N)` 分段过滤，并实现 `Cmd/Ctrl+S`、`Cmd/Ctrl+F`、`Alt+Up/Down`、`Enter`/`Tab`（避让 IME `isComposing`）。补充 `gate_components.spec.ts` 单测并运行 `pnpm.cmd test:unit`。
 
 ### Wave 3：三段式错误文案、错误横幅、引擎引导与 GPU 回退提示
-- [ ] **Task 3.1**: 升级 4 套语言包 `errors.*` 为三段式文案，重构 `App.vue` 全局错误横幅（取消 `truncate`、支持快捷跳转修复页），改造 `NewTaskView.vue` 批量拖入单文件隔离容错。运行 `pnpm.cmd test:unit src/__tests__/i18n.spec.ts`。
-- [ ] **Task 3.2**: 在 `ModelsEnginesView.vue` 增加下载按钮下方压缩包解压导入行内引导，以及非 Windows 权限/隔离失败时一键复制 `chmod +x` / `xattr -cr` 修复命令。
-- [ ] **Task 3.3**: 在 `crates/core/src/asr/{trait_def,local,cloud}.rs`、`crates/core/src/models/task.rs`、`crates/core/src/pipeline/runner.rs` 与 `src/bindings.ts` 透传 `#[serde(default)] gpu_fallback_to_cpu: bool`，并在 `useAppStore.ts` / `App.vue` 弹出非阻断 `ToastBanner`。运行 `cargo test -p mini-sub-core` 与 `cargo test -p mini-sub-tran-app`。
+- [x] **Task 3.1**: 升级 4 套语言包 `errors.*` 为三段式文案，重构 `App.vue` 全局错误横幅（取消 `truncate`、支持快捷跳转修复页），改造 `NewTaskView.vue` 批量拖入单文件隔离容错。运行 `pnpm.cmd test:unit src/__tests__/i18n.spec.ts`。
+- [x] **Task 3.2**: 在 `ModelsEnginesView.vue` 增加下载按钮下方压缩包解压导入行内引导，以及非 Windows 权限/隔离失败时一键复制 `chmod +x` / `xattr -cr` 修复命令。
+- [x] **Task 3.3**: 在 `crates/core/src/asr/{trait_def,local,cloud}.rs`、`crates/core/src/models/task.rs`、`crates/core/src/pipeline/runner.rs` 与 `src/bindings.ts` 透传 `#[serde(default)] gpu_fallback_to_cpu: bool`，并在 `useAppStore.ts` / `App.vue` 弹出非阻断 `ToastBanner`。运行 `cargo test -p mini-sub-core` 与 `cargo test -p mini-sub-tran-app`。
 
 ### Wave 4：自动化 UX 门禁全量落地与回归验证
-- [ ] **Task 4.1**: `pnpm.cmd add -D @axe-core/playwright`（仅 `devDependencies`），补齐 `theme.spec.ts` 与 `gate_components.spec.ts` 回归单测。
-- [ ] **Task 4.2**: 新增 `e2e/ux-gates.spec.ts`（并扩展 `e2e/gates.spec.ts`）覆盖 `UX-G1-2`、`UX-G1-3`（Axe `wcag22aa`）、`UX-G2-1`（万条真实 DOM `< 80` & 行内 `0s`）、`UX-G2-2`（预览 `0s`）、`UX-G3-1`（`reducedMotion <= 1ms`）、`UX-G5-1`（告警计数一致）、`UX-G6-1`（`1024×680` × 4 语种零溢出 + 顶栏 `<= 56px`）。
-- [ ] **Task 4.3**: 全量执行 `pnpm.cmd check:ui`、`pnpm.cmd check:workflow`、`pnpm.cmd typecheck`、`pnpm.cmd test:unit`、`pnpm.cmd test:e2e`、`cargo test -p mini-sub-core`、`cargo test -p mini-sub-tran-app` 验证全部通过。
+- [x] **Task 4.1**: `pnpm.cmd add -D @axe-core/playwright`（仅 `devDependencies`），补齐 `theme.spec.ts` 与 `gate_components.spec.ts` 回归单测。
+- [x] **Task 4.2**: 新增 `e2e/ux-gates.spec.ts`（并扩展 `e2e/gates.spec.ts`）覆盖 `UX-G1-2`、`UX-G1-3`（Axe `wcag22aa`）、`UX-G2-1`（万条真实 DOM `< 80` & 行内 `0s`）、`UX-G2-2`（预览 `0s`）、`UX-G3-1`（`reducedMotion <= 1ms`）、`UX-G5-1`（告警计数一致）、`UX-G6-1`（`1024×680` × 4 语种零溢出 + 顶栏 `<= 56px`）。
+- [x] **Task 4.3**: 全量执行 `pnpm.cmd check:ui`、`pnpm.cmd check:workflow`、`pnpm.cmd typecheck`、`pnpm.cmd test:unit`、`pnpm.cmd test:e2e`、`cargo test -p mini-sub-core`、`cargo test -p mini-sub-tran-app` 验证全部通过。

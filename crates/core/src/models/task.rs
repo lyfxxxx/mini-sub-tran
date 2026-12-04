@@ -84,6 +84,10 @@ pub struct NodeRunRecord {
     pub output_cache_path: Option<String>,
     pub log_summary: Option<String>,
     pub sanitized_error: Option<String>,
+    /// `true` when the local ASR node degraded from a GPU build to the CPU build.
+    /// Defaulted so historical rows and JSON fixtures keep deserializing.
+    #[serde(default)]
+    pub gpu_fallback_to_cpu: bool,
     pub updated_at: String,
 }
 

@@ -129,6 +129,7 @@ impl LocalWhisperEngine {
         validate_existing_file(&self.model_path, "whisper model")?;
 
         let wav_duration_ms = parse_wav_duration_ms(audio_wav);
+        let mut gpu_fallback_to_cpu = false;
 
         let (doc, granularity, detected_language, backend_used) =
             if let Some(ref accel_bin) = self.vulkan_bin {
@@ -161,6 +162,7 @@ impl LocalWhisperEngine {
                                 &on_progress,
                             )
                             .await?;
+                        gpu_fallback_to_cpu = true;
                         (doc, gran, lang, "cpu".to_string())
                     }
                 }
@@ -185,6 +187,7 @@ impl LocalWhisperEngine {
             granularity,
             backend_used,
             duration_ms,
+            gpu_fallback_to_cpu,
         })
     }
 

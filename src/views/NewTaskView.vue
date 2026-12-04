@@ -18,6 +18,7 @@ import { SUPPORTED_MAJOR_LANGUAGES, useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { fileBasename, formatMediaDuration } from '@/utils/format';
+import { probeFilesIsolated } from '@/utils/mediaProbe';
 import { cloneData } from '@/utils/workflow';
 
 interface SelectedMediaItem {
@@ -156,7 +157,15 @@ async function addMediaPaths(rawPaths: string[]): Promise<void> {
   const epoch = filesEpoch;
   probingCount.value++;
   try {
-    const probes = await apiClient.probeFiles(uniqueNew);
+    // Batch probing first; on failure the helper isolates offenders per file so a single
+    // unreadable media never blocks the rest of the drop.
+    const { probes, failedPaths } = await probeFilesIsolated(
+      (paths) => apiClient.probeFiles(paths),
+      uniqueNew,
+    );
+    if (probes.length === 0 && failedPaths.length === 0) {
+      throw new Error('probe produced no results');
+    }
     if (epoch !== filesEpoch) {
       return;
     }
@@ -171,6 +180,12 @@ async function addMediaPaths(rawPaths: string[]): Promise<void> {
         title: fileBasename(probe.path),
         probe,
         selectedAudioTrack: probe.audio_tracks[0]?.index ?? 0,
+      });
+    }
+    if (failedPaths.length > 0) {
+      appStore.setError({
+        error_code: 'partial_probe_failed',
+        params: { detail: failedPaths.map((path) => fileBasename(path)).join(', ') },
       });
     }
   } catch (err) {

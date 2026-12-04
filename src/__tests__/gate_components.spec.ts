@@ -2130,3 +2130,146 @@ describe('UX remediation Wave 2: quality warnings, filtering and IME-safe shortc
     );
   });
 });
+
+describe('UX remediation Wave 3: three-part error banner, engine guidance and GPU fallback notice', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('ux_06_error_banner_wraps_full_text_and_offers_a_models_shortcut', async () => {
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const appStore = useAppStore();
+    appStore.setError(new CoreClientError({ error_code: 'ffmpeg_missing', params: {} }));
+    await flushPromises();
+
+    const banner = wrapper.get('[data-testid="global-error-banner"]');
+    const message = banner.get('[data-testid="global-error-message"]');
+    expect(message.classes()).not.toContain('truncate');
+    expect(message.classes()).toEqual(
+      expect.arrayContaining(['break-words', 'leading-relaxed']),
+    );
+    expect(message.text().length).toBeGreaterThan(20);
+
+    const shortcut = banner.get('[data-testid="error-goto-models-btn"]');
+    await shortcut.trigger('click');
+    await flushPromises();
+    expect(appStore.activeView).toBe('models');
+    expect(appStore.lastError).toBeNull();
+    expect(wrapper.find('[data-testid="global-error-banner"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it('ux_06_non_engine_errors_do_not_show_the_models_shortcut', async () => {
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const appStore = useAppStore();
+    appStore.setError(
+      new CoreClientError({ error_code: 'storage', params: { detail: 'disk full' } }),
+    );
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="error-goto-models-btn"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="global-error-message"]').text()).toContain('disk full');
+
+    wrapper.unmount();
+  });
+
+  it('ux_g4_1_error_banner_never_echoes_credentials_from_error_params', async () => {
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const appStore = useAppStore();
+    appStore.setError(
+      new CoreClientError({
+        error_code: 'storage',
+        params: {
+          detail: 'disk full',
+          api_key: 'sk-live-super-secret',
+          authorization: 'Bearer abc.def.ghi',
+        },
+      }),
+    );
+    await flushPromises();
+
+    const text = wrapper.get('[data-testid="global-error-message"]').text();
+    expect(text).toContain('disk full');
+    expect(text).not.toContain('sk-live-super-secret');
+    expect(text).not.toContain('abc.def.ghi');
+
+    wrapper.unmount();
+  });
+
+  it('ux_07_gpu_fallback_raises_one_non_blocking_warning_toast', async () => {
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const appStore = useAppStore();
+    appStore.notifyGpuFallback('task-1', 'asr');
+    appStore.notifyGpuFallback('task-1', 'asr'); // duplicate events must stay deduped
+    await flushPromises();
+
+    const notice = wrapper.get('[data-testid="global-notice"]');
+    expect(notice.text()).toContain('CPU');
+
+    appStore.dismissNotice();
+    await flushPromises();
+    expect(wrapper.find('[data-testid="global-notice"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it('ux_05_engines_view_shows_archive_guidance_and_permission_fix_command', async () => {
+    const mock = createMockApiClient();
+    setApiClient(mock);
+    const importSpy = vi
+      .spyOn(mock, 'importLocalAsset')
+      .mockRejectedValue(new Error('EACCES: permission denied, open /opt/whisper-cli'));
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(ModelsEnginesView);
+    await flushPromises();
+    await wrapper.get('[data-testid="models-tab-engines"]').trigger('click');
+    await flushPromises();
+
+    const guide = wrapper.get('[data-testid="engine-archive-guide"]');
+    expect(guide.text()).toContain('.zip');
+    expect(guide.text()).toContain('.bin');
+
+    // Simulate a Linux runtime: jsdom reports the host OS (win32) by default.
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36',
+      platform: 'Linux x86_64',
+      clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
+    });
+    await wrapper.get('[data-testid="local-asset-path-input"]').setValue('/opt/whisper-cli');
+
+    await wrapper.get('[data-testid="local-asset-import-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(importSpy).toHaveBeenCalled();
+    const fix = wrapper.get('[data-testid="permission-fix-command"]');
+    expect(fix.text()).toContain('chmod +x');
+    expect(fix.text()).toContain('/opt/whisper-cli');
+    expect(wrapper.find('[data-testid="permission-fix-copy-btn"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="permission-fix-copy-btn"]').trigger('click');
+    await flushPromises();
+    expect(
+      (navigator as unknown as { clipboard: { writeText: ReturnType<typeof vi.fn> } }).clipboard
+        .writeText,
+    ).toHaveBeenCalledWith('chmod +x "/opt/whisper-cli"');
+
+    vi.unstubAllGlobals();
+    wrapper.unmount();
+  });
+});

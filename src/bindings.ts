@@ -532,7 +532,12 @@ export type NodeKind = "extract_audio" | "asr" | "smart_split" | "llm_transform"
 /**
  * Persisted execution telemetry and cost details for one pipeline step.
  */
-export type NodeRunRecord = { task_id: string; node_id: string; node_name: string; node_kind: NodeKind; status: NodeStatus; model_used: string | null; backend_used: string | null; config_hash: string | null; duration_ms: number; batches: number; retries: number; usage: TokenUsage | null; cost_summary: StepCostSummary | null; input_cache_path: string | null; output_cache_path: string | null; log_summary: string | null; sanitized_error: string | null; updated_at: string }
+export type NodeRunRecord = { task_id: string; node_id: string; node_name: string; node_kind: NodeKind; status: NodeStatus; model_used: string | null; backend_used: string | null; config_hash: string | null; duration_ms: number; batches: number; retries: number; usage: TokenUsage | null; cost_summary: StepCostSummary | null; input_cache_path: string | null; output_cache_path: string | null; log_summary: string | null; sanitized_error: string | null; 
+/**
+ * `true` when the local ASR node degraded from a GPU build to the CPU build.
+ * Defaulted so historical rows and JSON fixtures keep deserializing.
+ */
+gpu_fallback_to_cpu?: boolean; updated_at: string }
 /**
  * Lifecycle state of an individual pipeline node execution.
  */
