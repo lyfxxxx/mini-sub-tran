@@ -8,6 +8,7 @@ const FORBIDDEN_BRANCHES = new Set(['main', 'master', 'HEAD', '']);
 const SOURCE_DIR_PREFIX_RE = /^(?:src|crates|src-tauri|scripts)\//;
 const DATE_DOC_RE = /^\d{4}-\d{2}-\d{2}-.+\.md$/;
 const INLINE_CSS_VAR_DEF_RE = /--[a-z][a-z0-9-]*\s*:/i;
+const VALID_TIERS = new Set(['L1', 'L2', 'L3']);
 
 function runGit(cwd, args, { trim = true } = {}) {
   try {
@@ -149,6 +150,8 @@ function checkAgentsProgressiveDisclosure(rootDir, violations) {
 /**
  * Runs G3-WF development workflow checks (`WF-Q1` through `WF-Q4`).
  * In CI (`CI=true` / `GITHUB_ACTIONS=true`), skips `WF-Q1..WF-Q3` and enforces `WF-Q4`.
+ * Locally, `WF-Q1` and `WF-Q4` are always enforced; `WF-Q2` (worktree) and `WF-Q3` (L3 specs/plans)
+ * are opt-in via `requireWorktree` / `--require-worktree` and `tier: 'L3'` / `--tier=L3`.
  */
 export function runDevWorkflowCheck(options = {}) {
   const rootDir = path.resolve(options.rootDir ?? process.cwd());
@@ -159,13 +162,28 @@ export function runDevWorkflowCheck(options = {}) {
         process.env.CI === '1' ||
         process.env.GITHUB_ACTIONS === 'true';
 
+  const requireWorktree =
+    typeof options.requireWorktree === 'boolean'
+      ? options.requireWorktree
+      : process.env.WORKFLOW_REQUIRE_WORKTREE === '1' ||
+        process.env.WORKFLOW_REQUIRE_WORKTREE === 'true';
+
+  const rawTier =
+    typeof options.tier === 'string'
+      ? options.tier
+      : (process.env.WORKFLOW_TIER ?? 'L1');
+  const tier = rawTier.trim().toUpperCase() || 'L1';
+  if (!VALID_TIERS.has(tier)) {
+    throw new Error(`Invalid workflow tier "${rawTier}". Expected one of: L1, L2, L3`);
+  }
+
   const skipped = [];
   const violations = [];
 
   if (isCi) {
     skipped.push('WF-Q1', 'WF-Q2', 'WF-Q3');
   } else {
-    // WF-Q1: non-main feature branch
+    // WF-Q1: non-main feature branch (always enforced locally)
     const branch =
       typeof options.branch === 'string'
         ? options.branch.trim()
@@ -179,52 +197,60 @@ export function runDevWorkflowCheck(options = {}) {
       });
     }
 
-    // WF-Q2: isolated git worktree
-    const rawGitDir =
-      typeof options.gitDir === 'string'
-        ? options.gitDir
-        : runGit(rootDir, ['rev-parse', '--git-dir']);
-    const rawGitCommonDir =
-      typeof options.gitCommonDir === 'string'
-        ? options.gitCommonDir
-        : runGit(rootDir, ['rev-parse', '--git-common-dir']);
-    const dotGitPath = path.join(rootDir, '.git');
-    const isWorktreeFile =
-      typeof options.isWorktreeFile === 'boolean'
-        ? options.isWorktreeFile
-        : fs.existsSync(dotGitPath) && fs.statSync(dotGitPath).isFile();
+    // WF-Q2: isolated git worktree (opt-in)
+    if (requireWorktree) {
+      const rawGitDir =
+        typeof options.gitDir === 'string'
+          ? options.gitDir
+          : runGit(rootDir, ['rev-parse', '--git-dir']);
+      const rawGitCommonDir =
+        typeof options.gitCommonDir === 'string'
+          ? options.gitCommonDir
+          : runGit(rootDir, ['rev-parse', '--git-common-dir']);
+      const dotGitPath = path.join(rootDir, '.git');
+      const isWorktreeFile =
+        typeof options.isWorktreeFile === 'boolean'
+          ? options.isWorktreeFile
+          : fs.existsSync(dotGitPath) && fs.statSync(dotGitPath).isFile();
 
-    const normGitDir = normalizeGitPath(rawGitDir, rootDir);
-    const normGitCommonDir = normalizeGitPath(rawGitCommonDir, rootDir);
+      const normGitDir = normalizeGitPath(rawGitDir, rootDir);
+      const normGitCommonDir = normalizeGitPath(rawGitCommonDir, rootDir);
 
-    if (!normGitDir || !normGitCommonDir || normGitDir === normGitCommonDir || !isWorktreeFile) {
-      violations.push({
-        rule: 'WF-Q2',
-        file: '.git',
-        line: 1,
-        message:
-          'Local development must run inside an isolated Git worktree (.git file pointing to .git/worktrees/*), not the main repo checkout',
-      });
-    }
-
-    // WF-Q3: Superpowers spec & plan required when touching source dirs
-    const changedFiles = Array.isArray(options.changedFiles)
-      ? options.changedFiles.map((f) => String(f).replace(/\\/g, '/'))
-      : collectChangedFiles(rootDir);
-    const touchesSource = changedFiles.some((f) => SOURCE_DIR_PREFIX_RE.test(f));
-
-    if (touchesSource) {
-      const specsOk = hasDatedMarkdown(path.join(rootDir, 'docs', 'superpowers', 'specs'));
-      const plansOk = hasDatedMarkdown(path.join(rootDir, 'docs', 'superpowers', 'plans'));
-      if (!specsOk || !plansOk) {
+      if (!normGitDir || !normGitCommonDir || normGitDir === normGitCommonDir || !isWorktreeFile) {
         violations.push({
-          rule: 'WF-Q3',
-          file: 'docs/superpowers',
+          rule: 'WF-Q2',
+          file: '.git',
           line: 1,
           message:
-            'Source changes require dated Superpowers artifacts under docs/superpowers/specs/YYYY-MM-DD-*.md and docs/superpowers/plans/YYYY-MM-DD-*.md',
+            'Opt-in worktree check failed: must run inside an isolated Git worktree (.git file pointing to .git/worktrees/*)',
         });
       }
+    } else {
+      skipped.push('WF-Q2');
+    }
+
+    // WF-Q3: Superpowers spec & plan required when touching source dirs in L3
+    if (tier === 'L3') {
+      const changedFiles = Array.isArray(options.changedFiles)
+        ? options.changedFiles.map((f) => String(f).replace(/\\/g, '/'))
+        : collectChangedFiles(rootDir);
+      const touchesSource = changedFiles.some((f) => SOURCE_DIR_PREFIX_RE.test(f));
+
+      if (touchesSource) {
+        const specsOk = hasDatedMarkdown(path.join(rootDir, 'docs', 'superpowers', 'specs'));
+        const plansOk = hasDatedMarkdown(path.join(rootDir, 'docs', 'superpowers', 'plans'));
+        if (!specsOk || !plansOk) {
+          violations.push({
+            rule: 'WF-Q3',
+            file: 'docs/superpowers',
+            line: 1,
+            message:
+              'L3 source changes require dated Superpowers artifacts under docs/superpowers/specs/YYYY-MM-DD-*.md and docs/superpowers/plans/YYYY-MM-DD-*.md',
+          });
+        }
+      }
+    } else {
+      skipped.push('WF-Q3');
     }
   }
 
@@ -233,6 +259,8 @@ export function runDevWorkflowCheck(options = {}) {
 
   return {
     ok: violations.length === 0,
+    tier,
+    requireWorktree,
     skipped,
     violations,
   };
@@ -254,13 +282,67 @@ function isMainModule() {
   }
 }
 
-function main() {
-  const targetDir = process.argv[2] ? path.resolve(process.argv[2]) : process.cwd();
-  const result = runDevWorkflowCheck({ rootDir: targetDir });
+function parseCliArgs(argv) {
+  let targetDir = process.cwd();
+  let hasTargetDir = false;
+  let requireWorktree;
+  let tier;
 
-  if (result.skipped.length > 0) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--') {
+      continue;
+    }
+    if (arg === '--require-worktree') {
+      requireWorktree = true;
+      continue;
+    }
+    if (arg.startsWith('--tier=')) {
+      tier = arg.slice('--tier='.length);
+      continue;
+    }
+    if (arg === '--tier') {
+      if (i + 1 >= argv.length) {
+        throw new Error('Missing value for --tier. Expected one of: L1, L2, L3');
+      }
+      tier = argv[i + 1];
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      throw new Error(`Unknown option "${arg}". Supported options: --tier=<L1|L2|L3>, --require-worktree`);
+    }
+    if (!hasTargetDir) {
+      targetDir = path.resolve(arg);
+      hasTargetDir = true;
+    }
+  }
+
+  return { targetDir, requireWorktree, tier };
+}
+
+function main() {
+  let parsed;
+  let result;
+  try {
+    parsed = parseCliArgs(process.argv.slice(2));
+    result = runDevWorkflowCheck({
+      rootDir: parsed.targetDir,
+      requireWorktree: parsed.requireWorktree,
+      tier: parsed.tier,
+    });
+  } catch (err) {
+    console.error(`[ERROR] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+
+  if (result.skipped.includes('WF-Q1')) {
     console.log(
       `[SKIP] CI environment detected; skipped local checks: ${result.skipped.join(', ')}`,
+    );
+  } else if (result.skipped.length > 0) {
+    console.log(
+      `[INFO] Progressive workflow (tier=${result.tier}, requireWorktree=${result.requireWorktree}); skipped opt-in checks: ${result.skipped.join(', ')}`,
     );
   }
 
@@ -272,7 +354,9 @@ function main() {
     process.exit(1);
   }
 
-  console.log('[PASS] G3-WF development workflow check passed');
+  console.log(
+    `[PASS] G3-WF development workflow check passed (tier=${result.tier}, requireWorktree=${result.requireWorktree})`,
+  );
 }
 
 if (isMainModule()) {
