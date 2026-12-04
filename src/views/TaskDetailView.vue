@@ -7,9 +7,10 @@ import ProofreadTable from '@/components/ProofreadTable.vue';
 import StylePreviewPanel from '@/components/StylePreviewPanel.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import { useI18n } from '@/composables/useI18n';
+import { useEscapeToClose } from '@/composables/useEscapeToClose';
 import { useAppStore } from '@/stores/useAppStore';
 import { useTaskStore } from '@/stores/useTaskStore';
-import { formatMediaDuration, statusBadgeClass } from '@/utils/format';
+import { formatMediaDuration, statusBadgeClass, truncateMiddleFilename } from '@/utils/format';
 
 type DetailTab = 'pipeline' | 'proofread' | 'style';
 
@@ -62,6 +63,16 @@ const canResumeTask = computed(() => {
   const st = task.value?.status;
   return st === 'paused' || st === 'failed' || st === 'cancelled' || st === 'pending';
 });
+
+const displayTitle = computed(() => truncateMiddleFilename(task.value?.title ?? ''));
+
+useEscapeToClose(
+  () => resumeConfirmOpen.value,
+  () => {
+    resumeConfirmOpen.value = false;
+  },
+  () => !togglingExecution.value,
+);
 
 async function handlePause(): Promise<void> {
   if (togglingExecution.value) {
@@ -132,7 +143,11 @@ async function handleResume(allowOverwrite = false): Promise<void> {
     </div>
 
     <template v-else>
-      <WorkspaceHeader :title="task.title" title-test-id="task-detail-title">
+      <WorkspaceHeader
+        :title="displayTitle"
+        :full-title="task.title"
+        title-test-id="task-detail-title"
+      >
         <template #leading>
           <button
             v-if="task.batch_id"
@@ -156,14 +171,14 @@ async function handleResume(allowOverwrite = false): Promise<void> {
           </span>
 
           <span
-            class="hidden sm:inline-flex px-2 py-0.5 rounded-[8px] bg-surface-muted text-xs font-medium text-ink-secondary tabular-nums shrink-0"
+            class="hidden xl:inline-flex px-2 py-0.5 rounded-[8px] bg-surface-muted text-xs font-medium text-ink-secondary tabular-nums shrink-0"
           >
             {{ (task.source_language || 'auto').toUpperCase() }} → {{ task.target_language }}
           </span>
 
           <span
             v-if="task.media_probe"
-            class="hidden md:inline-flex px-2 py-0.5 rounded-[8px] bg-surface-muted text-xs text-ink-muted tabular-nums shrink-0"
+            class="hidden xl:inline-flex px-2 py-0.5 rounded-[8px] bg-surface-muted text-xs text-ink-muted tabular-nums shrink-0"
           >
             {{ formatMediaDuration(task.media_probe.duration_ms) }}
           </span>
@@ -172,7 +187,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
         <template #actions>
           <div
             role="tablist"
-            class="inline-flex p-1 rounded-[10px] bg-surface-muted border border-hairline gap-0.5"
+            class="inline-flex p-1 rounded-[10px] bg-surface-muted border border-hairline gap-0.5 shrink-0"
           >
             <button
               v-for="tab in tabs"
@@ -181,7 +196,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
               role="tab"
               :data-testid="`tab-${tab.id}`"
               :aria-selected="activeTab === tab.id"
-              class="px-3 py-1 rounded-[8px] text-[13px] transition-[background-color,color,box-shadow] duration-[150ms] ease-[cubic-bezier(0.22,1,0.36,1)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              class="px-3 py-1 rounded-[8px] text-[13px] whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               :class="
                 activeTab === tab.id
                   ? 'bg-surface text-ink shadow-tab font-semibold'
@@ -262,6 +277,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
           data-testid="resume-overwrite-modal"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="resume-overwrite-title"
           class="clarity-panel w-full max-w-md p-5 space-y-4"
         >
           <div class="flex items-start gap-3">
@@ -269,7 +285,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
               <AlertTriangle class="w-5 h-5" />
             </div>
             <div class="space-y-1">
-              <h3 class="text-base font-semibold text-ink">
+              <h3 id="resume-overwrite-title" class="text-base font-semibold text-ink">
                 {{ t('taskDetail.rerunConfirmTitle') }}
               </h3>
               <p class="text-xs text-ink-secondary leading-relaxed">

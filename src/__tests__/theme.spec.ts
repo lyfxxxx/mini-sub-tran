@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import {
   ACCENT_PRESETS,
@@ -149,5 +151,43 @@ describe('useTheme & Native Clarity accent contrast', () => {
     expect(contrastRatio(accentText, '#FFFFFF')).toBeGreaterThanOrEqual(4.5);
     expect(style.getPropertyValue('--active-fg')).toBe(accentText);
     expect(style.getPropertyValue('--active-bg')).toBe('rgba(52, 199, 89, 0.11)');
+  });
+
+  it('ships the UX-10 semantic colour and motion duration tokens without touching core tokens', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/theme.css'), 'utf8');
+
+    for (const token of [
+      '--color-success',
+      '--color-warning',
+      '--color-danger',
+      '--color-info',
+      '--dur-instant',
+      '--dur-fast',
+      '--dur-normal',
+      '--ease-out-expo',
+    ]) {
+      expect(css, `theme.css must declare ${token}`).toContain(`${token}:`);
+    }
+
+    expect(css).toContain('--color-success: #059669');
+    expect(css).toContain('--color-warning: #d97706');
+    expect(css).toContain('--color-danger: #e11d48');
+    expect(css).toContain('--color-info: #0284c7');
+    expect(css).toMatch(/--ease-out-expo:\s*cubic-bezier\(0\.22,\s*1,\s*0\.36,\s*1\)/);
+
+    // Core native tokens must survive the incremental additions untouched.
+    for (const coreToken of [
+      '--bg-app: #ffffff',
+      '--bg-sidebar: #f5f5f7',
+      '--bg-surface: #ffffff',
+      '--accent: #007AFF',
+      '--radius-control: 10px',
+    ]) {
+      expect(css).toContain(coreToken);
+    }
+
+    // Dark theme keeps its own semantic palette for readable contrast.
+    expect(css).toContain('--color-success: #34d399');
+    expect(css).toContain('--color-danger: #fb7185');
   });
 });

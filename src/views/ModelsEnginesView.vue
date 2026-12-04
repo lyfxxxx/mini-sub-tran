@@ -761,7 +761,7 @@ async function importManualAsset(): Promise<void> {
           role="tab"
           :data-testid="tab.testId"
           :aria-selected="activeTab === tab.id"
-          class="px-3.5 py-1.5 rounded-[9px] text-[13px] transition-[background-color,color,box-shadow] duration-[150ms] ease-[cubic-bezier(0.22,1,0.36,1)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          class="px-3.5 py-1.5 rounded-[9px] text-[13px] transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           :class="
             activeTab === tab.id
               ? 'bg-surface text-ink shadow-tab font-semibold'

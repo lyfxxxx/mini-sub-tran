@@ -82,7 +82,7 @@ function statusDotClass(status: TaskStatus): string {
 
 <template>
   <aside
-    class="w-[236px] shrink-0 h-full flex flex-col bg-sidebar border-r border-hairline select-none"
+    class="w-[212px] xl:w-[236px] shrink-0 h-full flex flex-col bg-sidebar border-r border-hairline select-none"
   >
     <div class="p-3.5 pb-2 space-y-3 border-b border-hairline">
       <div class="flex items-center px-1">
