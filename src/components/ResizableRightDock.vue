@@ -109,7 +109,10 @@ defineExpose({
         <slot name="header" />
       </div>
 
-      <div class="flex-1 min-h-0 thin-scroll px-5 py-4">
+      <div
+        data-testid="dock-scroll-body"
+        class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden thin-scroll px-5 py-4"
+      >
         <slot />
       </div>
 

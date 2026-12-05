@@ -168,6 +168,11 @@ function handleModelSaved(model: LlmModelForm): void {
 
 function removeLlmModelRow(idx: number): void {
   llmDraft.models.splice(idx, 1);
+  // Never leave `default_model_id` pointing at a row that no longer exists: the save path
+  // would otherwise write back a dangling model id.
+  if (!llmDraft.models.some((m) => m.id === llmDraft.default_model_id)) {
+    llmDraft.default_model_id = llmDraft.models[0]?.id ?? '';
+  }
 }
 
 watch(
@@ -270,6 +275,11 @@ async function saveLlmProvider(): Promise<void> {
       });
 
     const savedId = llmDraft.id.trim();
+    // Guard the persisted default against models filtered out of the final list.
+    const requestedDefault = llmDraft.default_model_id.trim();
+    const resolvedDefault = models.some((m) => m.id === requestedDefault)
+      ? requestedDefault
+      : (models[0]?.id ?? null);
     await configStore.saveProvider({
       provider: {
         kind: 'llm',
@@ -277,7 +287,7 @@ async function saveLlmProvider(): Promise<void> {
         name: llmDraft.name.trim(),
         base_url: llmDraft.base_url.trim(),
         models,
-        default_model_id: llmDraft.default_model_id.trim() || models[0]?.id || null,
+        default_model_id: resolvedDefault,
         enabled: llmDraft.enabled,
       },
       api_key: llmDraft.api_key.trim() ? llmDraft.api_key.trim() : null,

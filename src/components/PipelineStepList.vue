@@ -276,7 +276,8 @@ function meterPercent(value: number): number {
 
 function meterTitle(key: MeterKey): string {
   const value = meterParts.value.find((part) => part.key === key)?.value ?? 0;
-  return `${meterLabel(key)} ${formatTokenCount(value)} (${formatPercent(meterPercent(value))}%)`;
+  // `formatPercent` expects a 0..1 ratio, while `meterPercent` already returns 0..100.
+  return `${meterLabel(key)} ${formatTokenCount(value)} (${formatPercent(meterPercent(value) / 100)}%)`;
 }
 
 function dimmedMeter(key: MeterKey): boolean {
@@ -919,6 +920,7 @@ defineExpose({
                   <div
                     v-for="part in meterParts"
                     :key="part.key"
+                    :data-testid="`meter-seg-${part.key}`"
                     class="h-full transition-opacity duration-fast ease-out-expo"
                     :class="dimmedMeter(part.key) ? 'opacity-30' : 'opacity-100'"
                     :style="{
@@ -939,6 +941,7 @@ defineExpose({
                 <span
                   v-for="part in meterParts"
                   :key="part.key"
+                  :data-testid="`meter-legend-${part.key}`"
                   class="inline-flex items-center gap-1.5 text-xs transition-opacity duration-fast ease-out-expo"
                   :class="[part.textClass, dimmedMeter(part.key) ? 'opacity-30' : 'opacity-100']"
                   @mouseenter="hoveredMeter = part.key"
@@ -949,7 +952,7 @@ defineExpose({
                     aria-hidden="true"
                   />
                   <span>{{ meterLabel(part.key) }} {{ formatTokenCount(part.value) }}</span>
-                  <span class="text-ink-muted">
+                  <span class="text-ink-muted" :data-testid="`meter-legend-pct-${part.key}`">
                     {{ formatPercent(meterPercent(part.value) / 100) }}%
                   </span>
                 </span>

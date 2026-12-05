@@ -148,8 +148,22 @@ function updateStageMetrics(el: HTMLElement | null): void {
   const rect = el.getBoundingClientRect?.();
   const rectWidth = rect?.width ?? 0;
   const rectHeight = rect?.height ?? 0;
-  const measuredWidth = rectWidth > 0 ? rectWidth : el.clientWidth || 0;
-  const measuredHeight = rectHeight > 0 ? rectHeight : el.clientHeight || 0;
+  const boxWidth = rectWidth > 0 ? rectWidth : el.clientWidth || 0;
+  const boxHeight = rectHeight > 0 ? rectHeight : el.clientHeight || 0;
+  // `ResizeObserver` reports the *content* box, so subtract padding here as well; otherwise
+  // the first paint (which uses getBoundingClientRect) would be larger than the callback value
+  // and the frame would visibly jump once the observer fires.
+  let padX = 0;
+  let padY = 0;
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const style = window.getComputedStyle(el);
+    padX =
+      (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0);
+    padY =
+      (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
+  }
+  const measuredWidth = boxWidth - padX;
+  const measuredHeight = boxHeight - padY;
   stageWidth.value = Number.isFinite(measuredWidth) && measuredWidth > 0 ? measuredWidth : 0;
   stageHeight.value = Number.isFinite(measuredHeight) && measuredHeight > 0 ? measuredHeight : 0;
 }
@@ -1171,29 +1185,27 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
         @width-change="onDockResize"
       >
         <template #header>
-          <div class="min-w-0 flex items-center gap-2 flex-1">
-            <h3 class="text-sm font-semibold text-ink truncate">
-              {{ t('dock.toggleStyleParams') }}
-            </h3>
-            <span
-              class="text-xs px-2 py-0.5 rounded-full bg-surface-muted border border-hairline text-ink-secondary whitespace-nowrap"
-            >
-              {{ t('styleExport.liveSyncBadge') }}
-            </span>
-          </div>
-        </template>
-
-        <div class="space-y-5">
-          <!-- Style template picker + save as new -->
-          <div class="space-y-2.5">
-            <label class="block space-y-1">
-              <span class="text-xs font-medium text-ink-secondary">
-                {{ t('styleExport.styleTemplates') }}
+          <!-- Template picker stays pinned above the 8+8 controls so switching templates never
+               requires scrolling back up. Two compact rows keep the scroll body tall enough on
+               1024x680. -->
+          <div class="w-full min-w-0 space-y-2">
+            <div class="flex items-center justify-between gap-2 min-w-0">
+              <h3 class="text-sm font-semibold text-ink truncate">
+                {{ t('dock.toggleStyleParams') }}
+              </h3>
+              <span
+                class="text-xs px-2 py-0.5 rounded-full bg-surface-muted border border-hairline text-ink-secondary whitespace-nowrap"
+              >
+                {{ t('styleExport.liveSyncBadge') }}
               </span>
+            </div>
+
+            <label class="block min-w-0">
+              <span class="sr-only">{{ t('styleExport.styleTemplates') }}</span>
               <select
                 :value="activeStyle.id"
                 data-testid="style-template-select"
-                class="w-full min-w-0 rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                class="w-full min-w-0 h-8 rounded-[10px] border border-hairline bg-input-bg px-2.5 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @change="selectTemplate(($event.target as HTMLSelectElement).value)"
               >
                 <option
@@ -1206,39 +1218,40 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
               </select>
             </label>
 
-            <div class="space-y-1">
-              <span class="block text-xs font-medium text-ink-secondary">
-                {{ t('styleExport.saveAsTemplate') }}
-              </span>
-              <div class="flex items-center gap-2">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <label class="flex-1 min-w-0">
+                <span class="sr-only">{{ t('styleExport.saveAsTemplate') }}</span>
                 <input
                   v-model="newTemplateName"
                   data-testid="style-template-name-input"
                   type="text"
                   :placeholder="t('styleExport.templateNamePlaceholder')"
-                  class="flex-1 min-w-0 rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  class="w-full min-w-0 h-8 rounded-[10px] border border-hairline bg-input-bg px-2.5 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 />
-                <button
-                  type="button"
-                  data-testid="save-style-template-btn"
-                  :disabled="!newTemplateName.trim() || savingTemplate"
-                  class="inline-flex items-center gap-1 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  @click="saveAsNewTemplate"
-                >
-                  <BookmarkPlus class="w-3.5 h-3.5" />
-                  <span>{{ t('styleExport.saveTemplateAction') }}</span>
-                </button>
-              </div>
-              <ToastBanner
-                :message="templateSavedToast ? t('styleExport.templateSaved') : null"
-                tone="success"
-                @close="templateSavedToast = false"
-              />
+              </label>
+              <button
+                type="button"
+                data-testid="save-style-template-btn"
+                :disabled="!newTemplateName.trim() || savingTemplate"
+                class="inline-flex items-center gap-1 h-8 px-2.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 shrink-0 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="saveAsNewTemplate"
+              >
+                <BookmarkPlus class="w-3.5 h-3.5" />
+                <span>{{ t('styleExport.saveTemplateAction') }}</span>
+              </button>
             </div>
-          </div>
 
+            <ToastBanner
+              :message="templateSavedToast ? t('styleExport.templateSaved') : null"
+              tone="success"
+              @close="templateSavedToast = false"
+            />
+          </div>
+        </template>
+
+        <div class="space-y-5">
           <!-- Layout: bilingual order + alignment / margin / line gap -->
-          <div class="pt-4 border-t border-border-soft space-y-3">
+          <div class="space-y-3">
             <div class="space-y-1">
               <span class="text-xs font-medium text-ink-secondary">
                 {{ t('styleExport.bilingualOrder') }}

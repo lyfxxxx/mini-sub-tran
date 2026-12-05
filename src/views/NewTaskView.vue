@@ -318,6 +318,27 @@ async function refreshCostEstimate(): Promise<void> {
   }
 }
 
+// Any change to the media list, the active workflow preset, or provider/pricing config
+// invalidates the remembered "would have cost" figures for disabled nodes. Without this a
+// closed node would keep advertising a saving computed from an older file list, template or
+// price table. Node enable/disable toggles are deliberately NOT part of this signature so the
+// fresh figure survives long enough to be shown right after a node is switched off.
+watch(
+  [
+    () => selectedFiles.value.map((f) => `${f.path}:${f.probe.duration_ms}`).join('|'),
+    () => selectedPresetId.value,
+    () => configStore.settings,
+    () => configStore.llmProviders,
+    () => configStore.asrProviders,
+  ],
+  () => {
+    if (Object.keys(cachedEnabledStepCostById.value).length > 0) {
+      cachedEnabledStepCostById.value = {};
+    }
+  },
+  { deep: true },
+);
+
 watch(
   [
     () => selectedFiles.value.map((f) => `${f.path}:${f.probe.duration_ms}`).join('|'),
@@ -343,6 +364,12 @@ watch(
     const next = { ...cachedEnabledStepCostById.value };
     let changed = false;
     for (const step of summary.steps) {
+      // Only enabled nodes contribute a real figure; a disabled node can come back as an
+      // unconfigured placeholder row and must not overwrite its last enabled estimate.
+      const node = editableNodes.value.find((entry) => entry.id === step.node_id);
+      if (!node || !node.enabled) {
+        continue;
+      }
       const previous = next[step.node_id];
       if (
         !previous ||
@@ -471,6 +498,11 @@ function nodeCostText(node: PipelineNode): string {
 
 function nodeSkippedText(node: PipelineNode): string {
   const cached = cachedEnabledStepCostById.value[node.id];
+  if (!cached) {
+    // After an invalidation we genuinely do not know the saving; showing "saves —" would be
+    // worse than showing nothing.
+    return '';
+  }
   return t('newTask.skipped', { amount: skippedAmount(cached) });
 }
 
@@ -681,6 +713,7 @@ async function startTasks(): Promise<void> {
                   <td class="text-right">
                     <button
                       type="button"
+                      :data-testid="`remove-selected-file-${idx}`"
                       :aria-label="t('common.remove')"
                       :title="t('common.remove')"
                       class="p-1.5 rounded-[8px] text-ink-muted hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
@@ -855,7 +888,7 @@ async function startTasks(): Promise<void> {
                     {{ nodeCostText(node) }}
                   </span>
                   <span
-                    v-if="!node.enabled && isConfigurableNode(node)"
+                    v-if="!node.enabled && isConfigurableNode(node) && nodeSkippedText(node)"
                     class="block text-xs text-emerald-600 dark:text-emerald-400 text-right"
                     :title="t('newTask.skippedSavedHint')"
                   >

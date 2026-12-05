@@ -436,6 +436,7 @@ function openManualImport(kind: string): void {
               <td>
                 <div class="flex flex-wrap items-center justify-end gap-1.5">
                   <button
+                    v-if="!isMockRuntime()"
                     type="button"
                     data-testid="engine-whisper-cli-pick"
                     class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
@@ -445,6 +446,7 @@ function openManualImport(kind: string): void {
                     <span>{{ t('models.chooseFile') }}</span>
                   </button>
                   <button
+                    v-if="!isMockRuntime()"
                     type="button"
                     data-testid="engine-whisper-cpu-pick"
                     class="px-2.5 py-1.5 rounded-[10px] border border-hairline text-xs text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
@@ -496,6 +498,7 @@ function openManualImport(kind: string): void {
               <td>
                 <div class="flex flex-wrap items-center justify-end gap-1.5">
                   <button
+                    v-if="!isMockRuntime()"
                     type="button"
                     data-testid="engine-whisper-model-pick"
                     class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"

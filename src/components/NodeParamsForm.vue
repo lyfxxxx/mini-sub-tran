@@ -13,6 +13,12 @@ const props = withDefaults(
     showBuiltinBanner?: boolean;
     canRestoreDefault?: boolean;
     promptTestId?: string;
+    /**
+     * Testid for the banner duplicate button. The presets view keeps the primary
+     * `duplicate-preset-btn` in its basic-info card, so this one must differ to avoid
+     * duplicate testids when both are mounted.
+     */
+    duplicateTestId?: string;
   }>(),
   {
     readonly: false,
@@ -20,6 +26,7 @@ const props = withDefaults(
     showBuiltinBanner: false,
     canRestoreDefault: false,
     promptTestId: undefined,
+    duplicateTestId: 'dock-duplicate-preset-btn',
   },
 );
 
@@ -65,7 +72,7 @@ function setModelOverride(raw: string): void {
       <span class="leading-relaxed">{{ t('presets.builtinReadonlyHint') }}</span>
       <button
         type="button"
-        data-testid="duplicate-preset-btn"
+        :data-testid="duplicateTestId"
         class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink shrink-0 hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
         @click="emit('duplicate-preset')"
       >

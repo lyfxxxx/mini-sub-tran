@@ -53,6 +53,10 @@ useEscapeToClose(
 );
 
 function submit(): void {
+  // A blank model id would persist an unusable model row and a dangling default reference.
+  if (!form.id.trim()) {
+    return;
+  }
   emit('save', { ...form });
 }
 </script>
@@ -181,7 +185,8 @@ function submit(): void {
         <button
           type="button"
           data-testid="llm-model-save-btn"
-          class="btn-accent inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          :disabled="!form.id.trim()"
+          class="btn-accent inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:cursor-not-allowed"
           @click="submit"
         >
           <Save class="w-3.5 h-3.5" />

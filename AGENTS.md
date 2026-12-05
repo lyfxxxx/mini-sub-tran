@@ -4,7 +4,7 @@
 
 | Task Scenario | Authoritative Document / Script |
 | :--- | :--- |
-| UI colors, typography, layout, components & `G3-UI` gates | `docs/ui-design-system.md` |
+| UI colors, typography, layout, components & `G3-UI` gates | `docs/ui-design-system.md`, `docs/ui-layout-spec.md` |
 | UX workflows, keyboard/quality gates & remediation plan | `docs/ux-design-system.md`, `docs/ux-remediation-plan.md` |
 | Progressive dev workflow (`L1/L2/L3`), branch/worktree policy & `G3-WF` gates | `docs/development-workflow.md` |
 | Product & UI redesign specifications | `docs/superpowers/specs/` |

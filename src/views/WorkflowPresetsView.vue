@@ -652,7 +652,15 @@ async function deleteCurrentPreset(): Promise<void> {
             <span>{{ t('models.title') }}</span>
           </div>
           <p class="text-xs text-ink-secondary leading-relaxed">{{ t('models.subtitle') }}</p>
-          <p class="text-xs font-medium text-accent-text">{{ t('common.gotoModels') }}</p>
+          <button
+            type="button"
+            data-testid="preset-goto-models-btn"
+            class="inline-flex items-center gap-1 self-start rounded-[6px] text-xs font-medium text-accent-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            @click="appStore.navigateTo('models')"
+          >
+            {{ t('common.gotoModels') }}
+            <ChevronRight class="w-3 h-3" aria-hidden="true" />
+          </button>
         </div>
 
         <NodeParamsForm
