@@ -211,7 +211,7 @@ describe('Phase 3 Task 3 UI component gates', () => {
     await wrapper.get('[data-testid="batch-export-btn"]').trigger('click');
     const modal = wrapper.get('[data-testid="batch-export-modal"]');
     await modal.get('[data-testid="batch-export-style-select"]').setValue('style-cinema');
-    await modal.get('[data-testid="batch-export-target-select"]').setValue('hard_sub_mp4');
+    await modal.get('[data-testid="batch-export-format-hard_sub_mp4"]').trigger('click');
     await modal.get('[data-testid="batch-export-submit-btn"]').trigger('click');
     await flushPromises();
 
@@ -681,8 +681,9 @@ describe('Phase 3 Task 4 UI component gates', () => {
     await nextTick();
     expect(wrapper.find('[data-testid="preview-subtitle-overlay"]').exists()).toBe(true);
 
-    // Export .ass & queue hard_sub_mp4 with active edited style
-    await wrapper.get('[data-testid="export-ass-btn"]').trigger('click');
+    // Export .ass & queue hard_sub_mp4 with active edited style via the peer format cards
+    await wrapper.get('[data-testid="export-format-ass"]').trigger('click');
+    await wrapper.get('[data-testid="export-submit-btn"]').trigger('click');
     await flushPromises();
     expect(exportSubSpy).toHaveBeenCalledWith(
       'task-1',
@@ -693,7 +694,8 @@ describe('Phase 3 Task 4 UI component gates', () => {
       }),
     );
 
-    await wrapper.get('[data-testid="export-hard-mp4-btn"]').trigger('click');
+    await wrapper.get('[data-testid="export-format-hard-mp4"]').trigger('click');
+    await wrapper.get('[data-testid="export-submit-btn"]').trigger('click');
     await flushPromises();
     expect(queueExportSpy).toHaveBeenCalledWith([
       {
@@ -1072,7 +1074,8 @@ describe('Phase 3 Task 4 UI component gates', () => {
     await flushPromises();
 
     // Export once so exportedNotice appears on task-1
-    await wrapper.get('[data-testid="export-ass-btn"]').trigger('click');
+    await wrapper.get('[data-testid="export-format-ass"]').trigger('click');
+    await wrapper.get('[data-testid="export-submit-btn"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-testid="export-notice"]').exists()).toBe(true);
 
@@ -1440,12 +1443,14 @@ describe('UI redesign Task 4: TargetLanguageSelector, NewTaskView, BatchView & S
     expect(systemBtn.classes()).toContain('bg-surface');
     expect(systemBtn.classes()).toContain('shadow-tab');
 
-    const exportFormatSelect = wrapper
-      .findAll('select')
-      .find((s) => s.find('option[value="srt"]').exists());
-    expect(exportFormatSelect).toBeDefined();
-    await exportFormatSelect!.setValue('srt');
+    const exportFormatSrt = wrapper.get('[data-testid="settings-default-export-format-srt"]');
+    expect(exportFormatSrt.attributes('aria-checked')).toBe('false');
+    await exportFormatSrt.trigger('click');
     await nextTick();
+
+    expect(
+      wrapper.get('[data-testid="settings-default-export-format-srt"]').attributes('aria-checked'),
+    ).toBe('true');
 
     const unsavedHint = wrapper.get('[data-testid="settings-unsaved-hint"]');
     expect(unsavedHint.text()).toContain(useI18n().t('settings.unsavedChanges'));
@@ -1653,25 +1658,27 @@ describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable &
     expect(Number.isFinite(fontPx)).toBe(true);
     expect(fontPx).toBeGreaterThan(8);
 
-    // No duplicate pill buttons; keep select + all 5 export buttons
+    // No duplicate pill buttons; keep the template select and all 5 peer format cards
     expect(wrapper.findAll('[data-testid^="style-template-pill-"]')).toHaveLength(0);
     expect(wrapper.find('[data-testid="style-template-select"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="export-srt-btn"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="export-ass-btn"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="export-soft-mkv-btn"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="export-soft-mp4-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-format-srt"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-format-ass"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-format-soft-mkv"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-format-soft-mp4"]').exists()).toBe(true);
 
-    const hardBtn = wrapper.get('[data-testid="export-hard-mp4-btn"]');
-    expect(hardBtn.classes()).toContain('btn-accent');
+    const hardCard = wrapper.get('[data-testid="export-format-hard-mp4"]');
+    expect(hardCard.attributes('role')).toBe('radio');
+    const submitBtn = wrapper.get('[data-testid="export-submit-btn"]');
+    expect(submitBtn.classes()).toContain('btn-accent');
     expect(wrapper.get('[data-testid="precise-preview-btn"]').classes()).not.toContain('btn-accent');
 
     // Also verify null media_probe and narrow ResizeObserver width clamp (>= 0.25)
     const origResizeObserver = globalThis.ResizeObserver;
     const resizeState: {
-      cb: ((entries: Array<{ contentRect: { width: number } }>) => void) | null;
+      cb: ((entries: Array<{ contentRect: { width: number; height: number } }>) => void) | null;
     } = { cb: null };
     globalThis.ResizeObserver = class {
-      constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) {
+      constructor(cb: (entries: Array<{ contentRect: { width: number; height: number } }>) => void) {
         resizeState.cb = cb;
       }
       observe() {}
@@ -1692,7 +1699,7 @@ describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable &
 
       expect(resizeState.cb).not.toBeNull();
       // Trigger tiny width (100px / 1920px < 0.25) -> clamped to 0.25 -> 52 * 0.25 = 13px > 8px
-      resizeState.cb!([{ contentRect: { width: 100 } }]);
+      resizeState.cb!([{ contentRect: { width: 100, height: 56 } }]);
       await nextTick();
       const clampedPx = Number.parseFloat(
         (wrapper2.get('[data-testid="preview-primary-line"]').element as HTMLElement).style.fontSize,
@@ -1701,7 +1708,7 @@ describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable &
       expect(clampedPx).toBeGreaterThanOrEqual(13);
 
       // Trigger width = 0 -> falls back safely to 0.48 -> > 20px
-      resizeState.cb!([{ contentRect: { width: 0 } }]);
+      resizeState.cb!([{ contentRect: { width: 0, height: 0 } }]);
       await nextTick();
       const zeroFallbackPx = Number.parseFloat(
         (wrapper2.get('[data-testid="preview-primary-line"]').element as HTMLElement).style.fontSize,
