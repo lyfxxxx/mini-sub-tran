@@ -7,10 +7,10 @@ import {
   BookmarkPlus,
   Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Coins,
   Copy,
-  Edit3,
   Plus,
   RotateCcw,
   Save,
@@ -25,7 +25,10 @@ import type {
   PipelineNode,
   StepCostSummary,
   SubtitleCue,
+  TokenUsage,
 } from '@/bindings';
+import NodeParamsForm from '@/components/NodeParamsForm.vue';
+import ResizableRightDock from '@/components/ResizableRightDock.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import { useEscapeToClose } from '@/composables/useEscapeToClose';
 import { useI18n } from '@/composables/useI18n';
@@ -62,11 +65,14 @@ const draftNodes = ref<PipelineNode[]>([]);
 const draftContext = ref<string>('');
 const baselineSnapshotJson = ref<string>('[]');
 const baselineContext = ref<string>('');
-const editingNodeId = ref<string | null>(null);
 const savingSnapshot = ref(false);
 const snapshotSavedToast = ref(false);
 const rerunning = ref(false);
 const pendingRerunStepIndex = ref<number | null>(null);
+
+/** Header-owned single entry point for collapsing the step inspector dock. */
+const dockOpen = defineModel<boolean>('dockOpen', { default: true });
+const dockTab = ref<'run' | 'params'>('run');
 
 const presetModalOpen = ref(false);
 const newPresetName = ref('');
@@ -129,7 +135,6 @@ watch(
       draftContext.value = '';
       baselineSnapshotJson.value = '[]';
       baselineContext.value = '';
-      editingNodeId.value = null;
       snapshotSavedToast.value = false;
       presetSavedToast.value = false;
       pendingRerunStepIndex.value = null;
@@ -140,7 +145,6 @@ watch(
     }
     const taskChanged = nextId !== prevId;
     if (taskChanged) {
-      editingNodeId.value = null;
       snapshotSavedToast.value = false;
       presetSavedToast.value = false;
       pendingRerunStepIndex.value = null;
@@ -198,6 +202,126 @@ const totalCacheSavings = computed(() => {
   }
   return costSummary.value.totals_by_currency.filter((amt) => amt.cache_savings > 0);
 });
+
+/* -------------------------------------------------------------------------
+   Context Meter (mode D) — four non-overlapping segments that always sum to
+   `prompt_tokens + completion_tokens`. Cached tokens are carved out of the
+   prompt side and reasoning tokens out of the completion side.
+   ------------------------------------------------------------------------- */
+type MeterKey = 'input' | 'cache' | 'output' | 'thinking';
+
+interface MeterBreakdown {
+  regularInput: number;
+  cached: number;
+  regularOutput: number;
+  thinking: number;
+  total: number;
+}
+
+function splitUsage(usage: TokenUsage | null | undefined): MeterBreakdown {
+  if (!usage) {
+    return { regularInput: 0, cached: 0, regularOutput: 0, thinking: 0, total: 0 };
+  }
+  const prompt = Math.max(0, usage.prompt_tokens || 0);
+  const completion = Math.max(0, usage.completion_tokens || 0);
+  const cached = Math.min(prompt, Math.max(0, usage.cached_tokens ?? 0));
+  const thinking = Math.min(completion, Math.max(0, usage.reasoning_tokens ?? 0));
+  return {
+    regularInput: prompt - cached,
+    cached,
+    regularOutput: completion - thinking,
+    thinking,
+    total: prompt + completion,
+  };
+}
+
+const hoveredMeter = ref<MeterKey | null>(null);
+const meterBreakdown = computed(() => splitUsage(costSummary.value?.total_usage));
+
+const meterParts = computed<
+  Array<{ key: MeterKey; value: number; color: string; textClass: string }>
+>(() => {
+  const m = meterBreakdown.value;
+  return [
+    { key: 'input', value: m.regularInput, color: '#007AFF', textClass: 'text-ink-secondary' },
+    {
+      key: 'cache',
+      value: m.cached,
+      color: '#059669',
+      textClass: 'text-emerald-700 dark:text-emerald-300',
+    },
+    {
+      key: 'output',
+      value: m.regularOutput,
+      color: '#0284C7',
+      textClass: 'text-sky-700 dark:text-sky-300',
+    },
+    {
+      key: 'thinking',
+      value: m.thinking,
+      color: '#D97706',
+      textClass: 'text-amber-700 dark:text-amber-300',
+    },
+  ];
+});
+
+function meterLabel(key: MeterKey): string {
+  return t(`taskDetail.meter.${key}`);
+}
+
+function meterPercent(value: number): number {
+  const total = meterBreakdown.value.total;
+  return total > 0 ? (value / total) * 100 : 0;
+}
+
+function meterTitle(key: MeterKey): string {
+  const value = meterParts.value.find((part) => part.key === key)?.value ?? 0;
+  return `${meterLabel(key)} ${formatTokenCount(value)} (${formatPercent(meterPercent(value))}%)`;
+}
+
+function dimmedMeter(key: MeterKey): boolean {
+  return hoveredMeter.value !== null && hoveredMeter.value !== key;
+}
+
+/* -------------------------------------------------------------------------
+   Selected step + dock tabs
+   ------------------------------------------------------------------------- */
+const selectedNode = computed<PipelineNode | null>(
+  () => draftNodes.value.find((n) => n.id === taskStore.selectedNodeId) ?? null,
+);
+const selectedIndex = computed(() =>
+  selectedNode.value
+    ? draftNodes.value.findIndex((n) => n.id === selectedNode.value?.id)
+    : -1,
+);
+const isFixedStage = computed(() => {
+  const kind = selectedNode.value?.kind;
+  return kind === 'extract_audio' || kind === 'asr';
+});
+const paramsTabDisabled = computed(
+  () => !selectedNode.value || !selectedNode.value.llm_config || isFixedStage.value,
+);
+const dockTitle = computed(() =>
+  selectedNode.value ? `${selectedIndex.value + 1}. ${stepDisplayName(selectedNode.value)}` : '',
+);
+const selectedNodeId = computed(() => selectedNode.value?.id ?? null);
+const selectedLiveError = computed<CoreErrorPayload | null>(() =>
+  selectedNodeId.value ? liveNodeError(selectedNodeId.value) : null,
+);
+
+function meterCell(value: number): string {
+  return value > 0 ? formatTokenCount(value) : '—';
+}
+
+
+watch(
+  () => [taskStore.selectedNodeId, paramsTabDisabled.value] as const,
+  () => {
+    if (paramsTabDisabled.value && dockTab.value === 'params') {
+      dockTab.value = 'run';
+    }
+  },
+);
 
 function getNodeRun(nodeId: string): NodeRunRecord | null {
   return taskDetail.value?.node_runs.find((r) => r.node_id === nodeId) ?? null;
@@ -358,17 +482,32 @@ function formatStepTokenLabel(step: StepCostSummary): string | null {
 async function inspectStep(nodeId: string): Promise<void> {
   try {
     if (taskStore.selectedNodeId === nodeId) {
+      if (!dockOpen.value) {
+        dockOpen.value = true;
+        return;
+      }
       await taskStore.selectStep(null);
       return;
     }
+    dockOpen.value = true;
     await taskStore.selectStep(nodeId);
   } catch (err) {
     appStore.setError(err);
   }
 }
 
-function toggleNodeEditor(nodeId: string): void {
-  editingNodeId.value = editingNodeId.value === nodeId ? null : nodeId;
+/**
+ * A freshly inserted node has no run record yet, so the step-detail IPC may reject until the
+ * snapshot is saved. Selection itself must still land so the params tab can edit it.
+ */
+async function selectDraftNode(node: PipelineNode): Promise<void> {
+  dockOpen.value = true;
+  dockTab.value = 'params';
+  try {
+    await taskStore.selectStep(node.id);
+  } catch {
+    /* unsaved nodes legitimately have no step detail to load */
+  }
 }
 
 function addSmartSplitStep(): void {
@@ -379,7 +518,7 @@ function addSmartSplitStep(): void {
   const insertAt = asrIdx >= 0 ? asrIdx + 1 : 0;
   const node = createSmartSplitNode();
   draftNodes.value.splice(insertAt, 0, node);
-  editingNodeId.value = node.id;
+  void selectDraftNode(node);
 }
 
 function addCustomLlmStep(): void {
@@ -391,7 +530,7 @@ function addCustomLlmStep(): void {
     `Step ${draftNodes.value.length + 1}`,
   );
   draftNodes.value.push(node);
-  editingNodeId.value = node.id;
+  void selectDraftNode(node);
 }
 
 function moveNode(index: number, direction: -1 | 1): void {
@@ -413,22 +552,13 @@ function removeNode(index: number): void {
     return;
   }
   draftNodes.value.splice(index, 1);
-  if (editingNodeId.value === node.id) {
-    editingNodeId.value = null;
-  }
 }
 
-function setMaxLineChars(node: PipelineNode, raw: string): void {
-  if (!node.llm_config) {
+function rerunSelectedStep(): void {
+  if (selectedIndex.value < 0) {
     return;
   }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    node.llm_config.max_line_chars = null;
-    return;
-  }
-  const parsed = Number.parseInt(trimmed, 10);
-  node.llm_config.max_line_chars = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  void handleRerunFromStep(selectedIndex.value);
 }
 
 async function saveSnapshotChanges(): Promise<boolean> {
@@ -651,567 +781,535 @@ defineExpose({
 </script>
 
 <template>
-  <div v-if="task" class="space-y-5">
-    <!-- Single Expandable Cost & Telemetry Header -->
-    <section data-testid="task-cost-header" class="clarity-card p-4 space-y-3">
-      <div class="flex flex-wrap items-center justify-between gap-4">
-        <div class="flex flex-wrap items-center gap-x-6 gap-y-2 min-w-0">
-          <div class="space-y-0.5">
-            <div class="flex items-center gap-2">
-              <Coins class="w-3.5 h-3.5 text-ink-secondary shrink-0" />
-              <span class="text-xs text-ink-muted">{{ t('taskDetail.overviewCost') }}</span>
-              <span
-                v-if="costSummary"
-                class="text-xs font-medium px-2 py-0.5 rounded-full bg-accent-soft text-accent-text"
-              >
-                {{ t(`cost.stage.${costSummary.stage}`) }}
-              </span>
-              <span
-                v-if="costSummary?.has_unconfigured_pricing"
-                class="text-xs font-medium px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300"
-              >
-                {{ t('cost.unconfigured') }}
-              </span>
-            </div>
-            <div class="text-base font-semibold tabular-nums text-ink">
-              <template v-if="costSummary && costSummary.totals_by_currency.length > 0">
-                <span v-for="(amt, idx) in costSummary.totals_by_currency" :key="amt.currency">
-                  <span v-if="idx > 0"> + </span>
-                  <template v-if="costSummary.stage === 'final' || amt.actual_spent > 0">
-                    {{ formatCurrency(amt.actual_spent, amt.currency) }}
-                    <span v-if="amt.estimated_max > 0" class="text-xs font-normal text-ink-secondary">
-                      + {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
+  <div v-if="task" class="flex flex-1 min-h-0 overflow-hidden">
+    <!-- Middle column: cost telemetry + flat pipeline steps -->
+    <div class="flex-1 min-w-0 flex flex-col overflow-hidden">
+      <div class="fluid-scroll flex-1 min-h-0">
+        <div class="stage-inner py-5 space-y-5">
+          <!-- Single Expandable Cost & Telemetry Header (mode D) -->
+          <section data-testid="task-cost-header" class="clarity-card p-5 space-y-4">
+            <div class="flex flex-wrap items-start justify-between gap-4">
+              <div class="flex flex-wrap items-start gap-x-9 gap-y-3 min-w-0">
+                <div class="space-y-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <Coins class="w-3.5 h-3.5 text-ink-secondary shrink-0" />
+                    <span class="text-xs text-ink-muted">{{ t('taskDetail.overviewCost') }}</span>
+                    <span
+                      v-if="costSummary"
+                      class="text-xs font-medium px-2 py-0.5 rounded-full bg-accent-soft text-accent-text"
+                    >
+                      {{ t(`cost.stage.${costSummary.stage}`) }}
                     </span>
-                  </template>
-                  <template v-else>
-                    {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
-                  </template>
-                </span>
-              </template>
-              <template v-else-if="costSummary?.has_unconfigured_pricing">
-                {{ t('cost.unconfigured') }}
-              </template>
-              <template v-else-if="costSummary">
-                {{ t('cost.localFree') }}
-              </template>
-              <template v-else>—</template>
-            </div>
-          </div>
+                    <span
+                      v-if="costSummary?.has_unconfigured_pricing"
+                      class="text-xs font-medium px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                    >
+                      {{ t('cost.unconfigured') }}
+                    </span>
+                  </div>
+                  <div class="text-xl font-semibold tabular-nums text-ink">
+                    <template v-if="costSummary && costSummary.totals_by_currency.length > 0">
+                      <span v-for="(amt, idx) in costSummary.totals_by_currency" :key="amt.currency">
+                        <span v-if="idx > 0"> + </span>
+                        <template v-if="costSummary.stage === 'final' || amt.actual_spent > 0">
+                          {{ formatCurrency(amt.actual_spent, amt.currency) }}
+                          <span v-if="amt.estimated_max > 0" class="text-xs font-normal text-ink-secondary">
+                            + {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
+                          </span>
+                        </template>
+                        <template v-else>
+                          {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
+                        </template>
+                      </span>
+                    </template>
+                    <template v-else-if="costSummary?.has_unconfigured_pricing">
+                      {{ t('cost.unconfigured') }}
+                    </template>
+                    <template v-else-if="costSummary">
+                      {{ t('cost.localFree') }}
+                    </template>
+                    <template v-else>—</template>
+                  </div>
+                </div>
 
-          <div class="space-y-0.5">
-            <div class="text-xs text-ink-muted">{{ t('taskDetail.totalTokens') }}</div>
-            <div class="text-base font-semibold tabular-nums text-ink">
-              <template v-if="totalTokens > 0">
-                {{ formatTokenCount(totalTokens) }}
-                <span
-                  v-if="costSummary?.total_usage.reasoning_tokens"
-                  class="text-xs font-normal text-ink-secondary ml-1"
-                >
-                  ({{ t('cost.reasoningTokens', { count: formatTokenCount(costSummary.total_usage.reasoning_tokens) }) }})
-                </span>
-              </template>
-              <template v-else-if="estimatedTokens.max > 0">
-                {{
-                  t('cost.tokenRange', {
-                    min: formatTokenCount(estimatedTokens.min),
-                    max: formatTokenCount(estimatedTokens.max),
-                  })
-                }}
-              </template>
-              <template v-else>0</template>
-            </div>
-          </div>
+                <div class="space-y-1">
+                  <div class="text-xs text-ink-muted">{{ t('taskDetail.totalTokens') }}</div>
+                  <div class="text-xl font-semibold tabular-nums text-ink">
+                    <template v-if="totalTokens > 0">
+                      {{ formatTokenCount(totalTokens) }}
+                      <span
+                        v-if="costSummary?.total_usage.reasoning_tokens"
+                        class="text-xs font-normal text-ink-secondary ml-1"
+                      >
+                        ({{ t('cost.reasoningTokens', { count: formatTokenCount(costSummary.total_usage.reasoning_tokens) }) }})
+                      </span>
+                    </template>
+                    <template v-else-if="estimatedTokens.max > 0">
+                      {{
+                        t('cost.tokenRange', {
+                          min: formatTokenCount(estimatedTokens.min),
+                          max: formatTokenCount(estimatedTokens.max),
+                        })
+                      }}
+                    </template>
+                    <template v-else>0</template>
+                  </div>
+                </div>
 
-          <div class="space-y-0.5">
-            <div class="text-xs text-ink-muted">{{ t('taskDetail.cacheHitRate') }}</div>
-            <div class="flex flex-wrap items-baseline gap-2">
-              <span
-                data-testid="task-cache-hit-rate"
-                class="text-base font-semibold tabular-nums"
-                :class="
-                  costSummary && costSummary.overall_cache_hit_rate !== null
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-ink-muted'
-                "
+                <div class="space-y-1">
+                  <div class="text-xs text-ink-muted">{{ t('taskDetail.cacheHitRate') }}</div>
+                  <div class="flex flex-wrap items-baseline gap-2">
+                    <span
+                      data-testid="task-cache-hit-rate"
+                      class="text-xl font-semibold tabular-nums"
+                      :class="
+                        costSummary && costSummary.overall_cache_hit_rate !== null
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-ink-muted'
+                      "
+                    >
+                      {{
+                        costSummary && costSummary.overall_cache_hit_rate !== null
+                          ? `${formatPercent(costSummary.overall_cache_hit_rate)}%`
+                          : '—'
+                      }}
+                    </span>
+
+                    <span
+                      v-for="amt in totalCacheSavings"
+                      :key="`savings-${amt.currency}`"
+                      class="text-xs text-emerald-700 dark:text-emerald-300 tabular-nums"
+                    >
+                      {{ t('cost.cacheSavings', { amount: formatCurrency(amt.cache_savings, amt.currency) }) }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                v-if="costSummary && costSummary.steps.length > 0"
+                type="button"
+                data-testid="cost-breakdown-toggle"
+                :aria-expanded="costBreakdownExpanded"
+                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg hover:text-ink shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="costBreakdownExpanded = !costBreakdownExpanded"
               >
-                {{
-                  costSummary && costSummary.overall_cache_hit_rate !== null
-                    ? `${formatPercent(costSummary.overall_cache_hit_rate)}%`
-                    : '—'
-                }}
-              </span>
-
-              <span
-                v-for="amt in totalCacheSavings"
-                :key="`savings-${amt.currency}`"
-                class="text-xs text-emerald-600 dark:text-emerald-400 tabular-nums"
-              >
-                {{ t('cost.cacheSavings', { amount: formatCurrency(amt.cache_savings, amt.currency) }) }}
-              </span>
+                <span>
+                  {{ costBreakdownExpanded ? t('newTask.estimatedCostCollapse') : t('newTask.estimatedCostExpand') }}
+                </span>
+                <ChevronUp v-if="costBreakdownExpanded" class="w-3.5 h-3.5" />
+                <ChevronDown v-else class="w-3.5 h-3.5" />
+              </button>
             </div>
-          </div>
-        </div>
 
-        <button
-          v-if="costSummary && costSummary.steps.length > 0"
-          type="button"
-          data-testid="cost-breakdown-toggle"
-          :aria-expanded="costBreakdownExpanded"
-          class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg hover:text-ink shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-          @click="costBreakdownExpanded = !costBreakdownExpanded"
-        >
-          <span>
-            {{ costBreakdownExpanded ? t('newTask.estimatedCostCollapse') : t('newTask.estimatedCostExpand') }}
-          </span>
-          <ChevronUp v-if="costBreakdownExpanded" class="w-3.5 h-3.5" />
-          <ChevronDown v-else class="w-3.5 h-3.5" />
-        </button>
-      </div>
-
-      <p
-        v-if="costSummary?.has_unconfigured_pricing"
-        class="text-xs leading-relaxed text-amber-700 dark:text-amber-300"
-      >
-        {{ t('cost.unconfiguredHint') }}
-      </p>
-
-      <div
-        v-if="costSummary && costBreakdownExpanded && costSummary.steps.length > 0"
-        class="pt-3 border-t border-border-soft divide-y divide-border-soft"
-      >
-        <div
-          v-for="step in costSummary.steps"
-          :key="step.node_id"
-          :data-testid="`cost-step-${step.node_id}`"
-          class="flex items-center justify-between gap-3 py-2 text-xs"
-        >
-          <div class="min-w-0 flex items-center gap-2">
-            <span class="font-medium text-ink truncate">{{ breakdownStepName(step) }}</span>
-            <span
-              v-if="step.cache_hit_rate !== null"
-              class="text-xs text-emerald-600 dark:text-emerald-400 tabular-nums shrink-0"
+            <p
+              v-if="costSummary?.has_unconfigured_pricing"
+              class="text-xs leading-relaxed text-amber-700 dark:text-amber-300"
             >
-              {{ t('cost.cacheHit', { percent: formatPercent(step.cache_hit_rate) }) }}
-            </span>
-          </div>
+              {{ t('cost.unconfiguredHint') }}
+            </p>
 
-          <div class="flex items-center gap-3 shrink-0 tabular-nums">
-            <span v-if="formatStepTokenLabel(step)" class="text-ink-muted">
-              {{ formatStepTokenLabel(step) }}
-            </span>
-            <span
-              class="font-medium"
-              :class="
-                step.price_state.kind === 'local_free'
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : step.price_state.kind === 'unconfigured'
-                    ? 'text-amber-600 dark:text-amber-400'
-                    : 'text-ink'
-              "
-            >
-              {{ formatStepCostLabel(step) }}
-            </span>
-          </div>
-        </div>
-      </div>
-    </section>
+            <!-- 4-segment non-overlapping Context Meter -->
+            <div class="space-y-2.5">
+              <div
+                class="h-2.5 w-full rounded-full overflow-hidden flex gap-0.5 bg-surface-muted"
+                @mouseleave="hoveredMeter = null"
+              >
+                <template v-if="meterBreakdown.total > 0">
+                  <div
+                    v-for="part in meterParts"
+                    :key="part.key"
+                    class="h-full transition-opacity duration-fast ease-out-expo"
+                    :class="dimmedMeter(part.key) ? 'opacity-30' : 'opacity-100'"
+                    :style="{
+                      width: `${meterPercent(part.value)}%`,
+                      backgroundColor: part.color,
+                    }"
+                    :title="meterTitle(part.key)"
+                    @mouseenter="hoveredMeter = part.key"
+                  />
+                </template>
+                <div v-else class="h-full w-full bg-ink-muted/25" />
+              </div>
 
-    <ToastBanner :message="toastMessage" tone="success" @close="clearToast" />
-
-    <!-- Task-level context & toolbar -->
-    <section class="clarity-card p-4 space-y-3">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2.5">
-          <h2 class="text-sm font-semibold text-ink">{{ t('newTask.pipelinePreview') }}</h2>
-          <span
-            v-if="hasUnsavedSnapshotChanges"
-            class="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300"
-          >
-            {{ t('taskDetail.unsavedSnapshotHint') }}
-          </span>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <button
-            v-if="!hasSmartSplit"
-            type="button"
-            data-testid="add-smart-split-step-btn"
-            :disabled="isRunning"
-            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            @click="addSmartSplitStep"
-          >
-            <Plus class="w-3.5 h-3.5" />
-            <span>{{ t('presets.addSmartSplit') }}</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="add-llm-step-btn"
-            :disabled="isRunning"
-            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            @click="addCustomLlmStep"
-          >
-            <Plus class="w-3.5 h-3.5" />
-            <span>{{ t('taskDetail.addNode') }}</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="save-as-preset-btn"
-            :disabled="Boolean(snapshotValidationError)"
-            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            @click="openSaveAsPresetModal"
-          >
-            <BookmarkPlus class="w-3.5 h-3.5" />
-            <span>{{ t('taskDetail.saveAsPreset') }}</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="save-snapshot-btn"
-            :disabled="isRunning || Boolean(snapshotValidationError) || !hasUnsavedSnapshotChanges || savingSnapshot"
-            class="btn-accent inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            @click="saveSnapshotChanges"
-          >
-            <Save class="w-3.5 h-3.5" />
-            <span>{{ t('taskDetail.saveSnapshot') }}</span>
-          </button>
-        </div>
-      </div>
-
-      <div
-        v-if="snapshotValidationError"
-        class="px-3 py-2 rounded-[10px] bg-rose-500/15 text-xs text-rose-700 dark:text-rose-300"
-      >
-        {{ t('presets.validationError') }}: {{ snapshotValidationError }}
-      </div>
-
-      <label class="block space-y-1">
-        <span class="text-xs font-medium text-ink-secondary">{{ t('taskDetail.globalContext') }}</span>
-        <textarea
-          v-model="draftContext"
-          data-testid="task-global-context"
-          rows="2"
-          :disabled="isRunning"
-          :placeholder="t('newTask.globalContextPlaceholder')"
-          class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-1.5 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60"
-        />
-      </label>
-    </section>
-
-    <!-- Linear Step Cards -->
-    <div class="space-y-3">
-      <div
-        v-for="(node, idx) in draftNodes"
-        :key="node.id"
-        :data-testid="`step-card-${node.id}`"
-        class="clarity-card p-4 space-y-3 transition-colors"
-        :class="taskStore.selectedNodeId === node.id ? 'border-accent' : ''"
-        @click="inspectStep(node.id)"
-      >
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <button
-            type="button"
-            :data-testid="`inspect-step-${node.id}`"
-            class="flex items-center gap-3 min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-[8px]"
-            @click.stop="inspectStep(node.id)"
-          >
-            <span
-              class="w-5 h-5 rounded-full bg-surface-muted flex items-center justify-center shrink-0"
-              aria-hidden="true"
-            >
-              <span
-                class="w-2 h-2 rounded-full"
-                :class="statusDotClass(resolveDisplayStatus(node, idx))"
-              />
-            </span>
-
-            <div class="min-w-0 flex-1 space-y-0.5">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="text-xs font-semibold tabular-nums text-ink-muted shrink-0">
-                  {{ idx + 1 }}.
-                </span>
+              <div
+                class="flex flex-wrap items-center gap-x-5 gap-y-2 tabular-nums"
+                @mouseleave="hoveredMeter = null"
+              >
                 <span
-                  class="text-sm font-semibold truncate"
-                  :class="node.enabled ? 'text-ink' : 'text-ink-muted line-through'"
+                  v-for="part in meterParts"
+                  :key="part.key"
+                  class="inline-flex items-center gap-1.5 text-xs transition-opacity duration-fast ease-out-expo"
+                  :class="[part.textClass, dimmedMeter(part.key) ? 'opacity-30' : 'opacity-100']"
+                  @mouseenter="hoveredMeter = part.key"
                 >
-                  {{ stepDisplayName(node) }}
+                  <span
+                    class="w-2 h-2 rounded-full shrink-0"
+                    :style="{ backgroundColor: part.color }"
+                    aria-hidden="true"
+                  />
+                  <span>{{ meterLabel(part.key) }} {{ formatTokenCount(part.value) }}</span>
+                  <span class="text-ink-muted">
+                    {{ formatPercent(meterPercent(part.value) / 100) }}%
+                  </span>
                 </span>
-                <span
-                  :data-testid="`step-status-${node.id}`"
-                  class="text-xs px-2 py-0.5 rounded-full border font-medium shrink-0 tabular-nums"
-                  :class="statusBadgeClass(resolveDisplayStatus(node, idx))"
-                >
-                  {{ t(`status.${resolveDisplayStatus(node, idx)}`) }}
-                  <template
-                    v-if="
-                      resolveDisplayStatus(node, idx) === 'running' &&
-                      liveNodeProgress(node.id) !== null
-                    "
+              </div>
+            </div>
+
+            <!-- Per-step breakdown -->
+            <div
+              v-if="costSummary && costBreakdownExpanded && costSummary.steps.length > 0"
+              class="pt-3 border-t border-border-soft overflow-x-auto thin-scroll"
+            >
+              <table class="clarity-table tabular-nums">
+                <thead>
+                  <tr>
+                    <th>{{ t('cost.stepBreakdown') }}</th>
+                    <th>{{ t('taskDetail.meter.input') }}</th>
+                    <th>{{ t('taskDetail.meter.cache') }}</th>
+                    <th>{{ t('taskDetail.meter.output') }}</th>
+                    <th>{{ t('taskDetail.meter.thinking') }}</th>
+                    <th class="text-right">{{ t('taskDetail.actualCost') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="step in costSummary.steps"
+                    :key="step.node_id"
+                    :data-testid="`cost-step-${step.node_id}`"
                   >
-                    · {{ formatPercent(liveNodeProgress(node.id)!) }}%
-                  </template>
+                    <td class="font-medium text-ink">
+                      <span class="inline-block max-w-[180px] truncate align-middle">{{ breakdownStepName(step) }}</span>
+                    </td>
+                    <td>{{ meterCell(splitUsage(step.usage).regularInput) }}</td>
+                    <td class="text-emerald-700 dark:text-emerald-300">
+                      {{ meterCell(splitUsage(step.usage).cached) }}
+                    </td>
+                    <td>{{ meterCell(splitUsage(step.usage).regularOutput) }}</td>
+                    <td class="text-amber-700 dark:text-amber-300">
+                      {{ meterCell(splitUsage(step.usage).thinking) }}
+                    </td>
+                    <td
+                      class="text-right font-medium"
+                      :class="
+                        step.price_state.kind === 'local_free'
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : step.price_state.kind === 'unconfigured'
+                            ? 'text-amber-700 dark:text-amber-300'
+                            : 'text-ink'
+                      "
+                    >
+                      {{ formatStepCostLabel(step) }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <ToastBanner :message="toastMessage" tone="success" @close="clearToast" />
+
+          <!-- Flat pipeline step list (mode C) -->
+          <section class="clarity-card overflow-hidden">
+            <div class="px-5 py-3.5 border-b border-border-soft flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <h2 class="text-sm font-semibold text-ink">{{ t('newTask.pipelinePreview') }}</h2>
+                <span
+                  v-if="hasUnsavedSnapshotChanges"
+                  class="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 whitespace-nowrap"
+                >
+                  {{ t('taskDetail.unsavedSnapshotHint') }}
                 </span>
               </div>
 
-              <div v-if="stepSubtitle(node)" class="text-xs text-ink-muted truncate">
-                {{ stepSubtitle(node) }}
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  v-if="!hasSmartSplit"
+                  type="button"
+                  data-testid="add-smart-split-step-btn"
+                  :disabled="isRunning"
+                  class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @click="addSmartSplitStep"
+                >
+                  <Plus class="w-3.5 h-3.5" />
+                  <span>{{ t('presets.addSmartSplit') }}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="add-llm-step-btn"
+                  :disabled="isRunning"
+                  class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @click="addCustomLlmStep"
+                >
+                  <Plus class="w-3.5 h-3.5" />
+                  <span>{{ t('taskDetail.addNode') }}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="save-as-preset-btn"
+                  :disabled="Boolean(snapshotValidationError)"
+                  class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @click="openSaveAsPresetModal"
+                >
+                  <BookmarkPlus class="w-3.5 h-3.5" />
+                  <span>{{ t('taskDetail.saveAsPreset') }}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="save-snapshot-btn"
+                  :disabled="isRunning || Boolean(snapshotValidationError) || !hasUnsavedSnapshotChanges || savingSnapshot"
+                  class="btn-accent inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @click="saveSnapshotChanges"
+                >
+                  <Save class="w-3.5 h-3.5" />
+                  <span>{{ t('taskDetail.saveSnapshot') }}</span>
+                </button>
               </div>
             </div>
-          </button>
 
-          <div class="flex flex-wrap items-center gap-2 shrink-0" @click.stop>
-            <template v-if="resolveStepCost(node.id)">
-              <span
-                v-if="formatStepTokenLabel(resolveStepCost(node.id)!)"
-                class="text-xs text-ink-muted tabular-nums"
-              >
-                {{ formatStepTokenLabel(resolveStepCost(node.id)!) }}
-              </span>
-              <span class="text-xs font-medium tabular-nums text-ink">
-                {{ formatStepCostLabel(resolveStepCost(node.id)!) }}
-              </span>
-            </template>
-
-            <label
-              v-if="node.kind === 'smart_split' || node.kind === 'llm_transform'"
-              class="inline-flex items-center gap-1 text-xs text-ink-secondary cursor-pointer"
+            <div
+              v-if="snapshotValidationError"
+              class="px-5 py-2 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300 border-b border-border-soft"
             >
-              <input
-                v-model="node.enabled"
-                :data-testid="`step-toggle-${node.id}`"
-                type="checkbox"
-                :disabled="isRunning"
-                class="rounded accent-[var(--accent)]"
-              />
-              <span>{{ node.enabled ? t('taskDetail.nodeEnabled') : t('taskDetail.nodeDisabled') }}</span>
-            </label>
+              {{ t('presets.validationError') }}: {{ snapshotValidationError }}
+            </div>
 
+            <details class="clarity-details border-b border-border-soft">
+              <summary class="px-5 py-2.5 flex items-center gap-2 text-xs font-medium text-ink-secondary">
+                <ChevronRight class="chev w-3.5 h-3.5 shrink-0" />
+                <span>{{ t('taskDetail.globalContext') }}</span>
+              </summary>
+              <div class="px-5 pb-3.5 pt-1">
+                <textarea
+                  v-model="draftContext"
+                  data-testid="task-global-context"
+                  rows="2"
+                  :disabled="isRunning"
+                  :placeholder="t('newTask.globalContextPlaceholder')"
+                  class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60"
+                />
+              </div>
+            </details>
+
+            <div class="divide-y divide-border-soft">
+              <div
+                v-for="(node, idx) in draftNodes"
+                :key="node.id"
+                :data-testid="`step-card-${node.id}`"
+                class="cursor-pointer"
+                :class="taskStore.selectedNodeId === node.id ? 'bg-active-bg' : 'hover:bg-hover-bg'"
+                @click="inspectStep(node.id)"
+              >
+                <div class="px-5 py-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                  <button
+                    type="button"
+                    :data-testid="`inspect-step-${node.id}`"
+                    class="flex items-center gap-3 min-w-0 flex-1 basis-44 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-[8px]"
+                    @click.stop="inspectStep(node.id)"
+                  >
+                    <span class="w-2 h-2 rounded-full shrink-0" :class="statusDotClass(resolveDisplayStatus(node, idx))" aria-hidden="true" />
+
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <div class="flex items-center gap-2 min-w-0">
+                        <span class="text-xs font-semibold tabular-nums text-ink-muted shrink-0">
+                          {{ idx + 1 }}.
+                        </span>
+                        <span
+                          class="text-sm font-semibold truncate min-w-0"
+                          :class="[
+                            node.enabled ? 'text-ink' : 'text-ink-muted line-through',
+                            taskStore.selectedNodeId === node.id ? 'text-active-fg' : '',
+                          ]"
+                        >
+                          {{ stepDisplayName(node) }}
+                        </span>
+                        <span
+                          :data-testid="`step-status-${node.id}`"
+                          class="text-xs px-2 py-0.5 rounded-full border font-medium shrink-0 tabular-nums"
+                          :class="statusBadgeClass(resolveDisplayStatus(node, idx))"
+                        >
+                          {{ t(`status.${resolveDisplayStatus(node, idx)}`) }}
+                          <template
+                            v-if="
+                              resolveDisplayStatus(node, idx) === 'running' &&
+                              liveNodeProgress(node.id) !== null
+                            "
+                          >
+                            · {{ formatPercent(liveNodeProgress(node.id)!) }}%
+                          </template>
+                        </span>
+                      </div>
+
+                      <div v-if="stepSubtitle(node)" class="text-xs text-ink-muted truncate">
+                        {{ stepSubtitle(node) }}
+                      </div>
+                    </div>
+                  </button>
+
+                  <div class="flex items-center gap-2 shrink-0" @click.stop>
+                    <div
+                      v-if="resolveStepCost(node.id)"
+                      class="text-right tabular-nums mr-1 hidden xl:block"
+                    >
+                      <div class="text-xs font-medium text-ink">
+                        {{ formatStepCostLabel(resolveStepCost(node.id)!) }}
+                      </div>
+                      <div v-if="formatStepTokenLabel(resolveStepCost(node.id)!)" class="text-xs text-ink-muted">
+                        {{ formatStepTokenLabel(resolveStepCost(node.id)!) }}
+                      </div>
+                    </div>
+
+                    <label
+                      v-if="node.kind === 'smart_split' || node.kind === 'llm_transform'"
+                      class="inline-flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer"
+                    >
+                      <span class="clarity-switch">
+                        <input
+                          v-model="node.enabled"
+                          :data-testid="`step-toggle-${node.id}`"
+                          :aria-label="node.enabled ? t('taskDetail.nodeEnabled') : t('taskDetail.nodeDisabled')"
+                          type="checkbox"
+                          :disabled="isRunning"
+                        />
+                        <span class="clarity-switch-track" aria-hidden="true" />
+                      </span>
+                      <span class="hidden 2xl:inline">
+                        {{ node.enabled ? t('taskDetail.nodeEnabled') : t('taskDetail.nodeDisabled') }}
+                      </span>
+                    </label>
+
+                    <template v-if="!isRunning && node.kind !== 'extract_audio' && node.kind !== 'asr'">
+                      <button
+                        type="button"
+                        :data-testid="`move-up-${node.id}`"
+                        :disabled="!canMoveWorkflowNode(draftNodes, idx, -1)"
+                        :aria-label="t('taskDetail.moveUp')"
+                        class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        @click="moveNode(idx, -1)"
+                      >
+                        <ArrowUp class="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        :data-testid="`move-down-${node.id}`"
+                        :disabled="!canMoveWorkflowNode(draftNodes, idx, 1)"
+                        :aria-label="t('taskDetail.moveDown')"
+                        class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        @click="moveNode(idx, 1)"
+                      >
+                        <ArrowDown class="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        :data-testid="`delete-node-${node.id}`"
+                        :aria-label="t('taskDetail.deleteNode')"
+                        class="p-1.5 rounded-[8px] border border-hairline text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        @click="removeNode(idx)"
+                      >
+                        <Trash2 class="w-3.5 h-3.5" />
+                      </button>
+                    </template>
+
+                    <button
+                      type="button"
+                      :data-testid="`rerun-step-${idx}`"
+                      :disabled="isRunning || rerunning || Boolean(snapshotValidationError)"
+                      :aria-label="t('taskDetail.rerunFromHere')"
+                      :title="t('taskDetail.rerunFromHere')"
+                      class="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                      @click="handleRerunFromStep(idx)"
+                    >
+                      <RotateCcw class="w-3 h-3" />
+                      <span class="hidden 2xl:inline">{{ t('taskDetail.rerunFromHere') }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  v-if="resolveDisplayStatus(node, idx) === 'failed' && liveNodeError(node.id)"
+                  :data-testid="`step-live-error-${node.id}`"
+                  class="mx-5 mb-3 px-3 py-1.5 rounded-[8px] bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300"
+                >
+                  {{ translateCoreError(liveNodeError(node.id)!) }}
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- Docked step inspector: run details or node params -->
+    <ResizableRightDock
+      storage-key="dock-width-pipeline"
+      :open="dockOpen"
+      :default-width="390"
+      :min-width="300"
+      :resizer-label="t('dock.resizerTitle')"
+    >
+      <template #header>
+        <div class="min-w-0 flex flex-col gap-2 w-full">
+          <h3 class="text-sm font-semibold text-ink truncate" :title="dockTitle || undefined">
+            {{ dockTitle || t('taskDetail.stepDetail.title') }}
+          </h3>
+          <div
+            v-if="selectedNode"
+            role="tablist"
+            class="inline-flex p-0.5 rounded-[10px] bg-surface-muted border border-hairline gap-0.5 w-full"
+          >
             <button
-              v-if="node.llm_config"
               type="button"
-              :data-testid="`edit-node-${node.id}`"
-              :disabled="isRunning"
-              class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline text-xs text-ink-secondary hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              @click="toggleNodeEditor(node.id)"
+              role="tab"
+              data-testid="step-detail-tab-run"
+              :aria-selected="dockTab === 'run' || paramsTabDisabled"
+              class="flex-1 px-2 py-1 rounded-[8px] text-xs whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              :class="
+                dockTab === 'run' || paramsTabDisabled
+                  ? 'bg-surface text-ink shadow-tab font-semibold'
+                  : 'text-ink-muted hover:text-ink font-medium'
+              "
+              @click="dockTab = 'run'"
             >
-              <Edit3 class="w-3 h-3" />
-              <span>{{ editingNodeId === node.id ? t('taskDetail.hideConfig') : t('taskDetail.editConfig') }}</span>
+              {{ t('taskDetail.tabs.runInfo') }}
             </button>
-
-            <template v-if="!isRunning && node.kind !== 'extract_audio' && node.kind !== 'asr'">
-              <button
-                type="button"
-                :data-testid="`move-up-${node.id}`"
-                :disabled="!canMoveWorkflowNode(draftNodes, idx, -1)"
-                :aria-label="t('taskDetail.moveUp')"
-                class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                @click="moveNode(idx, -1)"
-              >
-                <ArrowUp class="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                :data-testid="`move-down-${node.id}`"
-                :disabled="!canMoveWorkflowNode(draftNodes, idx, 1)"
-                :aria-label="t('taskDetail.moveDown')"
-                class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                @click="moveNode(idx, 1)"
-              >
-                <ArrowDown class="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                :data-testid="`delete-node-${node.id}`"
-                :aria-label="t('taskDetail.deleteNode')"
-                class="p-1.5 rounded-[8px] border border-hairline text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                @click="removeNode(idx)"
-              >
-                <Trash2 class="w-3.5 h-3.5" />
-              </button>
-            </template>
-
             <button
               type="button"
-              :data-testid="`rerun-step-${idx}`"
-              :disabled="isRunning || rerunning || Boolean(snapshotValidationError)"
-              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              @click="handleRerunFromStep(idx)"
+              role="tab"
+              data-testid="step-detail-tab-params"
+              :aria-selected="dockTab === 'params' && !paramsTabDisabled"
+              :disabled="paramsTabDisabled"
+              class="flex-1 px-2 py-1 rounded-[8px] text-xs whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-40 disabled:cursor-not-allowed"
+              :class="
+                dockTab === 'params' && !paramsTabDisabled
+                  ? 'bg-surface text-ink shadow-tab font-semibold'
+                  : 'text-ink-muted hover:text-ink font-medium'
+              "
+              @click="dockTab = 'params'"
             >
-              <RotateCcw class="w-3 h-3" />
-              <span>{{ t('taskDetail.rerunFromHere') }}</span>
+              {{ t('taskDetail.tabs.nodeParams') }}
             </button>
-
-            <ChevronUp
-              v-if="taskStore.selectedNodeId === node.id"
-              class="w-4 h-4 text-ink-muted"
-            />
-            <ChevronDown v-else class="w-4 h-4 text-ink-muted" />
           </div>
         </div>
+      </template>
 
-        <div
-          v-if="resolveDisplayStatus(node, idx) === 'failed' && liveNodeError(node.id)"
-          :data-testid="`step-live-error-${node.id}`"
-          class="px-3 py-1.5 rounded-[8px] bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300"
-          @click.stop
-        >
-          {{ translateCoreError(liveNodeError(node.id)!) }}
-        </div>
-
-        <!-- Inline Editable LLM Node Config -->
-        <div
-          v-if="node.llm_config && editingNodeId === node.id && !isRunning"
-          class="pt-3 border-t border-border-soft space-y-3"
-          @click.stop
-        >
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <label class="block space-y-1">
-              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.nodeName') }}</span>
-              <input
-                v-model="node.name"
-                type="text"
-                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              />
-            </label>
-
-            <label class="block space-y-1">
-              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.ioMode') }}</span>
-              <select
-                v-model="node.llm_config.io_mode"
-                :disabled="node.kind === 'smart_split'"
-                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60"
-              >
-                <option value="source_to_source">{{ t('presets.ioModes.source_to_source') }}</option>
-                <option value="source_to_target">{{ t('presets.ioModes.source_to_target') }}</option>
-                <option value="bilingual_to_target">{{ t('presets.ioModes.bilingual_to_target') }}</option>
-              </select>
-            </label>
-
-            <label class="block space-y-1">
-              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.strategy') }}</span>
-              <select
-                v-model="node.llm_config.strategy"
-                :disabled="node.kind === 'smart_split'"
-                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60"
-              >
-                <option value="single_pass">{{ t('presets.strategies.single_pass') }}</option>
-                <option value="two_pass_reflection">
-                  {{ t('presets.strategies.two_pass_reflection') }}
-                </option>
-              </select>
-            </label>
-          </div>
-
-          <label class="block space-y-1">
-            <span class="text-xs font-medium text-ink-secondary">{{ t('presets.promptTemplate') }}</span>
-            <textarea
-              v-model="node.llm_config.prompt_template"
-              :data-testid="`node-prompt-${node.id}`"
-              rows="2"
-              class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            />
-          </label>
-
-          <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
-            <label class="block space-y-1 sm:col-span-2">
-              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.modelOverride') }}</span>
-              <select
-                :value="node.llm_config.model_override_id ?? ''"
-                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                @change="
-                  node.llm_config.model_override_id =
-                    ($event.target as HTMLSelectElement).value || null
-                "
-              >
-                <option value="">{{ t('presets.followDefaultModel') }}</option>
-                <option v-for="m in allModels" :key="m.id" :value="m.id">
-                  {{ m.label }}
-                </option>
-              </select>
-            </label>
-
-            <label class="block space-y-1">
-              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.temperature') }}</span>
-              <input
-                v-model.number="node.llm_config.temperature"
-                type="number"
-                step="0.1"
-                min="0"
-                max="2"
-                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] tabular-nums text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              />
-            </label>
-
-            <label class="block space-y-1">
-              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.batchSize') }}</span>
-              <input
-                v-model.number="node.llm_config.batch_size"
-                type="number"
-                min="1"
-                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] tabular-nums text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              />
-            </label>
-
-            <label class="block space-y-1">
-              <span class="text-xs font-medium text-ink-secondary">{{ t('presets.concurrency') }}</span>
-              <input
-                v-model.number="node.llm_config.concurrency"
-                type="number"
-                min="1"
-                class="w-full rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-[13px] tabular-nums text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              />
-            </label>
-          </div>
-
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <label class="flex items-center gap-2 text-xs text-ink-secondary">
-              <span>{{ t('presets.maxLineChars') }}</span>
-              <input
-                type="number"
-                min="1"
-                :value="node.llm_config.max_line_chars ?? ''"
-                class="w-24 rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1 text-[13px] tabular-nums text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                @input="setMaxLineChars(node, ($event.target as HTMLInputElement).value)"
-              />
-            </label>
-
-            <label class="inline-flex items-center gap-2 text-xs text-ink cursor-pointer">
-              <input
-                v-model="node.llm_config.thinking_enabled"
-                type="checkbox"
-                class="rounded accent-[var(--accent)]"
-              />
-              <span>{{ t('presets.thinkingEnabled') }}</span>
-            </label>
-          </div>
-        </div>
-
-        <!-- Read-Only Step Inspection Panel -->
-        <div
-          v-if="taskStore.selectedNodeId === node.id"
-          data-testid="step-detail-panel"
-          class="pt-3 border-t border-border-soft space-y-3"
-          @click.stop
-        >
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-semibold text-ink">
-              {{ t('taskDetail.stepDetail.title') }}
-            </span>
-          </div>
-
+      <div data-testid="step-detail-panel" class="space-y-4">
+        <template v-if="dockTab === 'run' || paramsTabDisabled">
           <div v-if="taskStore.loadingStep" class="text-xs text-ink-muted py-2">
             {{ t('common.loading') }}
           </div>
 
           <div
             v-else-if="
-              (!activeStepDetail && !liveNodeError(node.id)) ||
+              !selectedNode ||
+              (!activeStepDetail && !selectedLiveError) ||
               (activeStepDetail &&
                 !activeStepRecord &&
                 !activeStepDetail.input_doc &&
                 !activeStepDetail.output_doc &&
-                !liveNodeError(node.id))
+                !selectedLiveError)
             "
             class="text-xs text-ink-muted py-2"
           >
@@ -1220,10 +1318,10 @@ defineExpose({
 
           <template v-else>
             <!-- Telemetry Metadata -->
-            <div v-if="activeStepRecord" class="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+            <div v-if="activeStepRecord" class="grid grid-cols-2 gap-2.5">
               <div
                 v-if="activeStepRecord.model_used"
-                class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5"
+                class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5 min-w-0"
               >
                 <div class="text-xs text-ink-muted">{{ t('taskDetail.stepDetail.modelUsed') }}</div>
                 <div class="text-[13px] font-medium text-ink truncate">{{ activeStepRecord.model_used }}</div>
@@ -1231,7 +1329,7 @@ defineExpose({
 
               <div
                 v-if="activeStepRecord.backend_used"
-                class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5"
+                class="px-3 py-2 rounded-[10px] bg-surface-muted/60 space-y-0.5 min-w-0"
               >
                 <div class="text-xs text-ink-muted">{{ t('taskDetail.stepDetail.backendUsed') }}</div>
                 <div class="text-[13px] font-medium text-ink truncate">{{ activeStepRecord.backend_used }}</div>
@@ -1258,7 +1356,7 @@ defineExpose({
             <!-- Token & Prompt Cache Telemetry -->
             <div
               v-if="activeStepUsage"
-              class="flex flex-wrap items-center gap-3 px-3 py-2 rounded-[10px] bg-surface-muted/50 text-xs tabular-nums"
+              class="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 rounded-[10px] bg-surface-muted/50 text-xs tabular-nums"
             >
               <span class="font-medium text-ink-secondary">
                 {{ t('taskDetail.stepDetail.tokens') }}:
@@ -1271,7 +1369,7 @@ defineExpose({
               </span>
               <span
                 v-if="activeStepUsage.cached_tokens !== null"
-                class="text-emerald-600 dark:text-emerald-400 font-medium"
+                class="text-emerald-700 dark:text-emerald-300 font-medium"
               >
                 {{ t('taskDetail.stepDetail.cacheHits') }}: {{ formatTokenCount(activeStepUsage.cached_tokens) }}
                 <template v-if="activeStepCacheRate !== null">
@@ -1280,15 +1378,15 @@ defineExpose({
               </span>
               <span
                 v-if="activeStepUsage.reasoning_tokens !== null && activeStepUsage.reasoning_tokens > 0"
-                class="text-ink-secondary"
+                class="text-amber-700 dark:text-amber-300"
               >
                 {{ t('taskDetail.stepDetail.reasoningTokens') }}: {{ formatTokenCount(activeStepUsage.reasoning_tokens) }}
               </span>
             </div>
 
-            <!-- ASR timestamp granularity & log summary -->
+            <!-- ASR timestamp granularity & language badge -->
             <div
-              v-if="node.kind === 'asr' && activeStepDetail?.output_doc"
+              v-if="selectedNode?.kind === 'asr' && activeStepDetail?.output_doc"
               class="flex flex-wrap items-center gap-2 text-xs text-ink-secondary"
             >
               <span class="px-2 py-0.5 rounded-full bg-surface-muted border border-hairline">
@@ -1308,20 +1406,20 @@ defineExpose({
 
             <!-- Sanitized error & log summary -->
             <div
-              v-if="activeStepRecord?.sanitized_error || liveNodeError(node.id)"
+              v-if="activeStepRecord?.sanitized_error || selectedLiveError"
               data-testid="step-error-log"
-              class="px-3 py-2 rounded-[10px] bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300 whitespace-pre-wrap"
+              class="px-3 py-2 rounded-[10px] bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300 whitespace-pre-wrap break-words"
             >
               <div class="font-semibold mb-0.5">{{ t('taskDetail.stepDetail.errorLog') }}</div>
               {{
                 activeStepRecord?.sanitized_error ||
-                (liveNodeError(node.id) ? translateCoreError(liveNodeError(node.id)!) : '')
+                (selectedLiveError ? translateCoreError(selectedLiveError) : '')
               }}
             </div>
 
             <div
               v-if="activeStepRecord?.log_summary"
-              class="text-xs text-ink-secondary"
+              class="text-xs text-ink-secondary break-words"
             >
               <span class="font-medium">{{ t('taskDetail.stepDetail.logSummary') }}:</span>
               {{ activeStepRecord.log_summary }}
@@ -1330,7 +1428,7 @@ defineExpose({
             <!-- Cache path -->
             <div
               v-if="activeStepDetail?.cache_path || activeStepRecord?.output_cache_path"
-              class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted/40 text-xs"
+              class="flex items-center justify-between gap-2 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted/40 text-xs"
             >
               <div class="min-w-0 flex-1 truncate text-ink-secondary">
                 <span class="font-medium text-ink mr-1.5">{{ t('taskDetail.stepDetail.cachePath') }}:</span>
@@ -1380,7 +1478,7 @@ defineExpose({
               <div v-else class="max-h-72 overflow-y-auto thin-scroll rounded-[10px] border border-hairline divide-y divide-border-soft">
                 <div
                   class="grid text-xs font-medium text-ink-muted bg-surface-muted/70 px-3 py-1.5 sticky top-0"
-                  :class="diffStats.hasInput && diffStats.hasOutput ? 'grid-cols-2 gap-3' : 'grid-cols-1'"
+                  :class="diffStats.hasInput && diffStats.hasOutput ? 'grid-cols-2 gap-2' : 'grid-cols-1'"
                 >
                   <div v-if="diffStats.hasInput">{{ t('taskDetail.stepDetail.inputPreview') }}</div>
                   <div v-if="diffStats.hasOutput">{{ t('taskDetail.stepDetail.outputPreview') }}</div>
@@ -1390,7 +1488,7 @@ defineExpose({
                   v-for="row in diffStats.rows"
                   :key="row.rowKey"
                   class="grid px-3 py-2 text-[13px] bg-surface"
-                  :class="diffStats.hasInput && diffStats.hasOutput ? 'grid-cols-2 gap-3' : 'grid-cols-1'"
+                  :class="diffStats.hasInput && diffStats.hasOutput ? 'grid-cols-2 gap-2' : 'grid-cols-1'"
                 >
                   <div v-if="diffStats.hasInput" class="space-y-0.5 min-w-0">
                     <template v-if="row.inputCue">
@@ -1425,9 +1523,33 @@ defineExpose({
               </div>
             </div>
           </template>
-        </div>
+        </template>
+
+        <NodeParamsForm
+          v-else-if="selectedNode"
+          :node="selectedNode"
+          :readonly="isRunning"
+          :all-models="allModels"
+          :prompt-test-id="`node-prompt-${selectedNode.id}`"
+        />
       </div>
-    </div>
+
+      <template #footer>
+        <div v-if="selectedNode" class="flex items-center justify-between gap-2">
+          <span class="text-xs text-ink-muted truncate">{{ t('taskDetail.upstreamCacheReuse') }}</span>
+          <button
+            type="button"
+            data-testid="dock-rerun-step-btn"
+            :disabled="isRunning || rerunning || Boolean(snapshotValidationError)"
+            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-40 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            @click="rerunSelectedStep"
+          >
+            <RotateCcw class="w-3 h-3" />
+            <span>{{ t('taskDetail.rerunFromHere') }}</span>
+          </button>
+        </div>
+      </template>
+    </ResizableRightDock>
 
     <!-- Proofread Overwrite Confirmation Modal -->
     <div
