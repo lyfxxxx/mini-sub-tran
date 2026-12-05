@@ -95,12 +95,47 @@ interface MockTaskState {
   cacheBytes: number;
 }
 
-const PRE_RUN_TOKENS_PER_MIN_MIN = 180;
-const PRE_RUN_TOKENS_PER_MIN_MAX = 260;
-const PRE_RUN_AVG_CUES_PER_MIN = 12;
-const STATIC_SYSTEM_PREFIX_TOKENS = 350;
-const REFLECTION_MULTIPLIER = 2.2;
-const THINKING_OUTPUT_MULTIPLIER = 1.25;
+const PRE_RUN_RAW_TOKENS_PER_MIN_MIN = 120;
+const PRE_RUN_RAW_TOKENS_PER_MIN_MAX = 240;
+const PRE_RUN_CUES_PER_MIN_MIN = 11;
+const PRE_RUN_CUES_PER_MIN_MAX = 26;
+const PRE_RUN_WORDS_PER_MIN_MIN = 110;
+const PRE_RUN_WORDS_PER_MIN_MAX = 210;
+const CHAT_MESSAGE_FRAMING_TOKENS = 8;
+// Compact protocol: each cue is one `"<n>":"<text>"` pair, so only a short key remains overhead.
+const CUE_IN_JSON_TOKENS = 2.6;
+const CUE_BILINGUAL_TARGET_JSON_TOKENS = 2.0;
+const CUE_DRAFT_JSON_TOKENS = 2.0;
+const CUE_OUT_JSON_MIN_TOKENS = 2.2;
+const CUE_OUT_JSON_MAX_TOKENS = 3.2;
+// Patch answers only list the cues that changed.
+const PROOFREAD_PATCH_RATIO_MIN = 0.15;
+const PROOFREAD_PATCH_RATIO_MAX = 0.3;
+const REFINE_PATCH_RATIO_MIN = 0.2;
+const REFINE_PATCH_RATIO_MAX = 0.45;
+// Compact protocol envelope: `{"c":{}}` first, `{"prev":[],"c":{}}` afterwards.
+const BATCH_ENV_FIRST_TOKENS = 6.0;
+const BATCH_ENV_CONT_TOKENS = 10.0;
+const BATCH_OUT_ENV_TOKENS = 4.0;
+const TRANSFORM_RETRY_MAX_FACTOR = 1.06;
+const SPLIT_WORDS_PER_BATCH_UNIT = 6;
+const SPLIT_MIN_WORDS_PER_BATCH = 60;
+const SPLIT_MAX_WORDS_PER_BATCH = 180;
+// Deterministic local pre-segmentation fixes the clean short stretches for free.
+const SPLIT_LOCAL_SHARE_MIN = 0.25;
+const SPLIT_LOCAL_SHARE_MAX = 0.5;
+const SPLIT_BOUNDARY_FILL_RATIO = 0.82;
+const SPLIT_STREAM_TOKENS_PER_WORD_MIN = 1.95;
+const SPLIT_STREAM_TOKENS_PER_WORD_MAX = 2.15;
+const SPLIT_OUT_ENV_TOKENS = 5.0;
+const SPLIT_LINE_BREAK_TOKENS_MIN = 1.6;
+const SPLIT_LINE_BREAK_TOKENS_MAX = 2.4;
+const SPLIT_RETRY_MAX_FACTOR = 1.1;
+const THINKING_OUTPUT_MIN_MULTIPLIER = 1.5;
+const THINKING_OUTPUT_MAX_MULTIPLIER = 2.8;
+const CACHE_MIN_PREFIX_TOKENS = 64.0;
+const WARM_CACHE_HIT_RATIO = 0.6;
+const WARMUP_MIN_BATCHES = 6;
 const TOKENS_PER_MILLION = 1_000_000;
 const MS_PER_MINUTE = 60_000;
 
@@ -175,10 +210,10 @@ function defaultBuiltinNodes(): Record<string, PipelineNode> {
         io_mode: 'source_to_source',
         strategy: 'single_pass',
         prompt_template:
-          'Fix obvious ASR homophone typos, punctuation, and capitalization errors in the source subtitles while preserving exact cue meaning. Keep the text in its original language and never translate it. Also correct real-word homophones that are clearly wrong in context (for example an everyday word standing in for the intended technical term). {{context}}',
+          'Fix ASR typos, punctuation and capitalization in the source subtitles; keep the exact cue meaning and the original language, and correct real-word homophones that are clearly wrong in context. {{context}}',
         model_override_id: null,
         temperature: 0.1,
-        batch_size: 20,
+        batch_size: 40,
         concurrency: 3,
         max_line_chars: null,
         thinking_enabled: false,
@@ -197,7 +232,7 @@ function defaultBuiltinNodes(): Record<string, PipelineNode> {
           'Translate each subtitle cue concisely and naturally into {{target_language}}. {{context}}',
         model_override_id: null,
         temperature: 0.3,
-        batch_size: 20,
+        batch_size: 40,
         concurrency: 3,
         max_line_chars: null,
         thinking_enabled: false,
@@ -216,7 +251,7 @@ function defaultBuiltinNodes(): Record<string, PipelineNode> {
           'Translate each subtitle cue into {{target_language}} with faithful terminology, then critique and polish phrasing for natural subtitle readability. {{context}}',
         model_override_id: null,
         temperature: 0.3,
-        batch_size: 20,
+        batch_size: 40,
         concurrency: 3,
         max_line_chars: null,
         thinking_enabled: false,
@@ -866,31 +901,145 @@ function computePreRunSummary(
       prompt_template: '',
       model_override_id: null,
       temperature: 0.3,
-      batch_size: 20,
+      batch_size: 40,
       concurrency: 3,
       max_line_chars: null,
       thinking_enabled: false,
     };
 
     const minutes = durationMs > 0 ? durationMs / MS_PER_MINUTE : 0;
-    const contentMin = minutes * PRE_RUN_TOKENS_PER_MIN_MIN;
-    const contentMax = minutes * PRE_RUN_TOKENS_PER_MIN_MAX;
-    const batches =
-      durationMs > 0
-        ? Math.max(
-            1,
-            Math.ceil(Math.max(1, minutes * PRE_RUN_AVG_CUES_PER_MIN) / Math.max(1, cfg.batch_size)),
-          )
-        : 0;
-    const ioFactor = cfg.io_mode === 'bilingual_to_target' ? 1.5 : 1.0;
-    const reflectionFactor = cfg.strategy === 'two_pass_reflection' ? REFLECTION_MULTIPLIER : 1.0;
-    const thinkingFactor = cfg.thinking_enabled ? THINKING_OUTPUT_MULTIPLIER : 1.0;
+    const thinkMin = cfg.thinking_enabled ? THINKING_OUTPUT_MIN_MULTIPLIER : 1.0;
+    const thinkMax = cfg.thinking_enabled ? THINKING_OUTPUT_MAX_MULTIPLIER : 1.0;
 
-    const prefixTokens = batches * STATIC_SYSTEM_PREFIX_TOKENS;
-    const promptMin = (contentMin * ioFactor + prefixTokens) * reflectionFactor;
-    const promptMax = (contentMax * ioFactor + prefixTokens) * reflectionFactor;
-    const completionMin = contentMin * thinkingFactor * reflectionFactor;
-    const completionMax = contentMax * thinkingFactor * reflectionFactor;
+    let promptMin = 0;
+    let promptMax = 0;
+    let completionMin = 0;
+    let completionMax = 0;
+    let warmCacheablePromptMin = 0;
+
+    if (durationMs > 0) {
+      if (node.kind === 'smart_split') {
+        const sysBase =
+          320 + Math.ceil((cfg.prompt_template?.trim().length ?? 0) / 4.6) + CHAT_MESSAGE_FRAMING_TOKENS;
+        const sysMin = sysBase * 0.9;
+        const sysMax = sysBase * 1.08;
+        const maxBatchWords =
+          Math.min(
+            SPLIT_MAX_WORDS_PER_BATCH,
+            Math.max(SPLIT_MIN_WORDS_PER_BATCH, Math.max(1, cfg.batch_size) * SPLIT_WORDS_PER_BATCH_UNIT),
+          ) * SPLIT_BOUNDARY_FILL_RATIO;
+        const wordsMin = minutes * PRE_RUN_WORDS_PER_MIN_MIN;
+        const wordsMax = minutes * PRE_RUN_WORDS_PER_MIN_MAX;
+        const batchesMin = Math.max(1, Math.ceil(wordsMin / maxBatchWords));
+        const batchesMax = Math.max(1, Math.ceil(wordsMax / maxBatchWords));
+        const linesMin = Math.max(1, minutes * PRE_RUN_CUES_PER_MIN_MIN);
+        const linesMax = Math.max(linesMin, minutes * PRE_RUN_CUES_PER_MIN_MAX);
+
+        const llmStreamMin = wordsMin * SPLIT_STREAM_TOKENS_PER_WORD_MIN * SPLIT_LOCAL_SHARE_MIN;
+        const llmStreamMax = wordsMax * SPLIT_STREAM_TOKENS_PER_WORD_MAX * SPLIT_LOCAL_SHARE_MAX;
+        const llmBatchesMin = Math.max(llmStreamMin > 0 ? 1 : 0, batchesMin * SPLIT_LOCAL_SHARE_MIN);
+        const llmBatchesMax = Math.max(llmBatchesMin, batchesMax * SPLIT_LOCAL_SHARE_MAX);
+        const llmLinesMin = linesMin * SPLIT_LOCAL_SHARE_MIN;
+        const llmLinesMax = linesMax * SPLIT_LOCAL_SHARE_MAX;
+
+        promptMin = llmBatchesMin * (sysMin + BATCH_ENV_FIRST_TOKENS) + llmStreamMin;
+        promptMax =
+          (llmBatchesMax * (sysMax + BATCH_ENV_FIRST_TOKENS) + llmStreamMax) * SPLIT_RETRY_MAX_FACTOR;
+        completionMin = (llmBatchesMin * SPLIT_OUT_ENV_TOKENS + llmLinesMin * SPLIT_LINE_BREAK_TOKENS_MIN) * thinkMin;
+        completionMax =
+          (llmBatchesMax * SPLIT_OUT_ENV_TOKENS + llmLinesMax * SPLIT_LINE_BREAK_TOKENS_MAX) *
+          SPLIT_RETRY_MAX_FACTOR *
+          thinkMax;
+        if (sysMin >= CACHE_MIN_PREFIX_TOKENS && llmBatchesMin >= WARMUP_MIN_BATCHES) {
+          warmCacheablePromptMin = Math.max(0, llmBatchesMin - 1) * sysMin * WARM_CACHE_HIT_RATIO;
+        }
+      } else {
+        const templateTokens = Math.ceil((cfg.prompt_template?.trim().length ?? 0) / 4.6);
+        const sys1Base = (cfg.io_mode === 'source_to_source' ? 150 : 90) + templateTokens + CHAT_MESSAGE_FRAMING_TOKENS;
+        const sys2Base = 125 + templateTokens + CHAT_MESSAGE_FRAMING_TOKENS;
+        const sys1Min = sys1Base * 0.9;
+        const sys1Max = sys1Base * 1.08;
+        const sys2Min = sys2Base * 0.9;
+        const sys2Max = sys2Base * 1.08;
+
+        const batchSize = Math.max(1, cfg.batch_size);
+        const cuesMin = Math.max(1, minutes * PRE_RUN_CUES_PER_MIN_MIN);
+        const cuesMax = Math.max(cuesMin, minutes * PRE_RUN_CUES_PER_MIN_MAX);
+        const batchesMin = Math.max(1, Math.ceil(cuesMin / batchSize));
+        const batchesMax = Math.max(batchesMin, Math.ceil(cuesMax / batchSize));
+        const prevBatchesMin = Math.max(0, batchesMin - 1);
+        const prevBatchesMax = Math.max(0, batchesMax - 1);
+
+        // Cues are numbered 1..N inside the batch, so key width does not depend on the cue count.
+        const cinMin = CUE_IN_JSON_TOKENS;
+        const cinMax = CUE_IN_JSON_TOKENS;
+        const coutMin = CUE_OUT_JSON_MIN_TOKENS;
+        const coutMax = CUE_OUT_JSON_MAX_TOKENS;
+
+        const srcMin = minutes * PRE_RUN_RAW_TOKENS_PER_MIN_MIN;
+        const srcMax = minutes * PRE_RUN_RAW_TOKENS_PER_MIN_MAX;
+        const avgSrcMin = srcMin / cuesMin;
+        const avgSrcMax = srcMax / cuesMax;
+        const prevCuesMin = prevBatchesMin * Math.min(3, batchSize);
+        const prevCuesMax = prevBatchesMax * Math.min(3, batchSize);
+        const prevPayloadMin = prevCuesMin * (avgSrcMin + cinMin);
+        const prevPayloadMax = prevCuesMax * (avgSrcMax + cinMax);
+
+        const biMin = cfg.io_mode === 'bilingual_to_target' ? srcMin * 0.9 + cuesMin * CUE_BILINGUAL_TARGET_JSON_TOKENS : 0;
+        const biMax = cfg.io_mode === 'bilingual_to_target' ? srcMax * 1.15 + cuesMax * CUE_BILINGUAL_TARGET_JSON_TOKENS : 0;
+        const cuesInMin = srcMin + cuesMin * cinMin + biMin;
+        const cuesInMax = srcMax + cuesMax * cinMax + biMax;
+
+        const envInMin = BATCH_ENV_FIRST_TOKENS + prevBatchesMin * BATCH_ENV_CONT_TOKENS;
+        const envInMax = BATCH_ENV_FIRST_TOKENS + prevBatchesMax * BATCH_ENV_CONT_TOKENS;
+
+        const ratioMin = cfg.io_mode === 'source_to_source' ? 0.9 : 0.9;
+        const ratioMax = cfg.io_mode === 'source_to_source' ? 1.12 : 1.35;
+        const tgtMin = srcMin * ratioMin;
+        const tgtMax = srcMax * ratioMax;
+
+        const p1PromptMin = batchesMin * sys1Min + envInMin + prevPayloadMin + cuesInMin;
+        const p1PromptMax = batchesMax * sys1Max + envInMax + prevPayloadMax + cuesInMax;
+        const keepMin = cfg.io_mode === 'source_to_source' ? PROOFREAD_PATCH_RATIO_MIN : 1.0;
+        const keepMax = cfg.io_mode === 'source_to_source' ? PROOFREAD_PATCH_RATIO_MAX : 1.0;
+        const p1CompMin =
+          (batchesMin * BATCH_OUT_ENV_TOKENS + (tgtMin + cuesMin * coutMin) * keepMin) * thinkMin;
+        const p1CompMax =
+          (batchesMax * BATCH_OUT_ENV_TOKENS + (tgtMax + cuesMax * coutMax) * keepMax) * thinkMax;
+        // Warm-up leaves exactly one cold request; every later batch hits the warmed prefix.
+        const warmBatchesMin = batchesMin >= WARMUP_MIN_BATCHES ? Math.max(0, batchesMin - 1) : 0;
+        const p1Warm = sys1Min >= CACHE_MIN_PREFIX_TOKENS ? warmBatchesMin * sys1Min * WARM_CACHE_HIT_RATIO : 0;
+
+        if (cfg.strategy === 'two_pass_reflection') {
+          const p2PromptMin =
+            batchesMin * sys2Min + envInMin + prevPayloadMin + cuesInMin + tgtMin + cuesMin * CUE_DRAFT_JSON_TOKENS;
+          const p2PromptMax =
+            batchesMax * sys2Max + envInMax + prevPayloadMax + cuesInMax + tgtMax + cuesMax * CUE_DRAFT_JSON_TOKENS;
+          const p2CompMin =
+            (batchesMin * BATCH_OUT_ENV_TOKENS +
+              (tgtMin + cuesMin * coutMin) * REFINE_PATCH_RATIO_MIN) *
+            thinkMin;
+          const p2CompMax =
+            (batchesMax * BATCH_OUT_ENV_TOKENS +
+              (tgtMax + cuesMax * coutMax) * REFINE_PATCH_RATIO_MAX) *
+            thinkMax;
+          const p2Warm = sys2Min >= CACHE_MIN_PREFIX_TOKENS ? warmBatchesMin * sys2Min * WARM_CACHE_HIT_RATIO : 0;
+
+          promptMin = p1PromptMin + p2PromptMin;
+          promptMax = (p1PromptMax + p2PromptMax) * TRANSFORM_RETRY_MAX_FACTOR;
+          completionMin = p1CompMin + p2CompMin;
+          completionMax = (p1CompMax + p2CompMax) * TRANSFORM_RETRY_MAX_FACTOR;
+          warmCacheablePromptMin = p1Warm + p2Warm;
+        } else {
+          promptMin = p1PromptMin;
+          promptMax = p1PromptMax * TRANSFORM_RETRY_MAX_FACTOR;
+          completionMin = p1CompMin;
+          completionMax = p1CompMax * TRANSFORM_RETRY_MAX_FACTOR;
+          warmCacheablePromptMin = p1Warm;
+        }
+      }
+    }
+
     const estMin = Math.round(promptMin + completionMin);
     const estMax = Math.max(estMin, Math.round(promptMax + completionMax));
 
@@ -922,15 +1071,19 @@ function computePreRunSummary(
         cache_savings: null,
       });
     } else {
-      const minCost =
-        (promptMin * resolved.pricing.input_per_million +
-          completionMin * resolved.pricing.output_per_million) /
-        TOKENS_PER_MILLION;
+      const inPrice = Math.max(0, resolved.pricing.input_per_million);
+      const outPrice = Math.max(0, resolved.pricing.output_per_million);
+      const cachedPrice = resolved.pricing.cached_input_per_million;
+      let minInputCost = promptMin * inPrice;
+      if (cachedPrice !== null && cachedPrice >= 0 && cachedPrice < inPrice) {
+        const cachedMin = Math.min(promptMin, Math.max(0, warmCacheablePromptMin));
+        const uncachedMin = Math.max(0, promptMin - cachedMin);
+        minInputCost = uncachedMin * inPrice + cachedMin * cachedPrice;
+      }
+      const minCost = (minInputCost + completionMin * outPrice) / TOKENS_PER_MILLION;
       const maxCost = Math.max(
         minCost,
-        (promptMax * resolved.pricing.input_per_million +
-          completionMax * resolved.pricing.output_per_million) /
-          TOKENS_PER_MILLION,
+        (promptMax * inPrice + completionMax * outPrice) / TOKENS_PER_MILLION,
       );
       steps.push({
         node_id: node.id,

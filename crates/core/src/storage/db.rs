@@ -1,8 +1,9 @@
 use super::storage_err;
 use crate::error::{sanitize_secret_text, CoreError, CoreResult};
 use crate::models::{
-    AppSettings, AsrProviderConfig, BatchRecord, LlmProviderConfig, NodeRunRecord,
-    SubtitleStyleTemplate, TaskRecord, TaskStatus, WorkflowPreset, WorkflowSnapshot,
+    AppSettings, AsrProviderConfig, BatchRecord, LlmProviderConfig, NodeKind, NodeRunRecord,
+    PipelineNode, SubtitleStyleTemplate, TaskRecord, TaskStatus, WorkflowPreset, WorkflowSnapshot,
+    DEFAULT_BATCH_SIZE, LEGACY_DEFAULT_BATCH_SIZE,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -760,8 +761,55 @@ fn init_schema_and_seed(conn: &mut Connection) -> CoreResult<()> {
     if current_version < 1 {
         tx.execute_batch("PRAGMA user_version = 1;")?;
     }
+    if (1..2).contains(&current_version) {
+        // v2 refreshes the built-in presets only (default `batch_size` 20 -> 40). Custom presets and
+        // every task snapshot keep their stored configuration; cache keys are not rewritten.
+        refresh_builtin_presets(&tx)?;
+    }
+    if current_version < 2 {
+        tx.execute_batch("PRAGMA user_version = 2;")?;
+    }
 
     tx.commit()?;
+    Ok(())
+}
+
+/// Upgrades the stored `batch_size` of built-in presets from the v1 default (20) to 40.
+///
+/// Only rows flagged `is_builtin = 1` are touched, and only their untouched `batch_size` value is
+/// rewritten: custom prompts, custom presets, and historical task snapshots keep their content.
+fn refresh_builtin_presets(conn: &Connection) -> CoreResult<()> {
+    let mut stmt =
+        conn.prepare("SELECT id, nodes_json FROM workflow_presets WHERE is_builtin = 1")?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    for (id, nodes_json) in rows {
+        let mut nodes: Vec<PipelineNode> = match from_json(&nodes_json) {
+            Ok(nodes) => nodes,
+            Err(_) => continue,
+        };
+        let mut changed = false;
+        for node in &mut nodes {
+            if matches!(node.kind, NodeKind::SmartSplit) {
+                continue;
+            }
+            if let Some(cfg) = node.llm_config.as_mut() {
+                if cfg.batch_size == LEGACY_DEFAULT_BATCH_SIZE {
+                    cfg.batch_size = DEFAULT_BATCH_SIZE;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            continue;
+        }
+        conn.execute(
+            "UPDATE workflow_presets SET nodes_json = ?2 WHERE id = ?1 AND is_builtin = 1",
+            params![id, to_json(nodes.as_slice())?],
+        )?;
+    }
     Ok(())
 }
 
@@ -1469,14 +1517,14 @@ mod tests {
     }
 
     #[test]
-    fn schema_initialization_sets_user_version_to_one_idempotently() {
+    fn schema_initialization_sets_user_version_to_two_idempotently() {
         let mem_db = AppDatabase::open_in_memory().unwrap();
         let mem_ver: i64 = mem_db
             .lock_conn()
             .unwrap()
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(mem_ver, 1);
+        assert_eq!(mem_ver, 2);
 
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("versioned.db");
@@ -1486,7 +1534,7 @@ mod tests {
             let file_ver: i64 = conn
                 .query_row("PRAGMA user_version;", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(file_ver, 1);
+            assert_eq!(file_ver, 2);
             conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         }
 
@@ -1497,6 +1545,78 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
         assert_eq!(reopened_ver, 2);
+    }
+
+    #[test]
+    fn v1_migration_upgrades_only_builtin_batch_size_and_preserves_custom_presets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("v1.db");
+        let builtin_id = {
+            let db = AppDatabase::open(&db_path).unwrap();
+            let mut builtin = db.list_workflow_presets().unwrap()[0].clone();
+            assert!(builtin.is_builtin);
+
+            // Simulate a schema-v1 row: transform nodes still ship the legacy batch size while the
+            // user's prompt edit must survive the migration.
+            for node in &mut builtin.nodes {
+                if matches!(node.kind, NodeKind::SmartSplit) {
+                    continue;
+                }
+                if let Some(cfg) = node.llm_config.as_mut() {
+                    cfg.batch_size = LEGACY_DEFAULT_BATCH_SIZE;
+                    cfg.prompt_template = "KEEP_ME {{target_language}}".to_string();
+                }
+            }
+            db.upsert_workflow_preset(&builtin).unwrap();
+
+            // A user-created preset with the same legacy batch size must never be rewritten.
+            let mut custom = builtin.clone();
+            custom.id = "custom-keep".to_string();
+            custom.is_builtin = false;
+            custom.name = "Custom".to_string();
+            db.upsert_workflow_preset(&custom).unwrap();
+
+            db.lock_conn()
+                .unwrap()
+                .execute_batch("PRAGMA user_version = 1;")
+                .unwrap();
+            builtin.id
+        };
+
+        let reopened = AppDatabase::open(&db_path).unwrap();
+        let presets = reopened.list_workflow_presets().unwrap();
+
+        let migrated = presets.iter().find(|p| p.id == builtin_id).unwrap();
+        for node in &migrated.nodes {
+            if matches!(node.kind, NodeKind::SmartSplit) {
+                continue;
+            }
+            let Some(cfg) = node.llm_config.as_ref() else {
+                continue;
+            };
+            assert_eq!(cfg.batch_size, DEFAULT_BATCH_SIZE);
+            assert_eq!(cfg.prompt_template, "KEEP_ME {{target_language}}");
+        }
+
+        let custom = presets.iter().find(|p| p.id == "custom-keep").unwrap();
+        for node in &custom.nodes {
+            if matches!(node.kind, NodeKind::SmartSplit) {
+                continue;
+            }
+            if let Some(cfg) = node.llm_config.as_ref() {
+                assert_eq!(
+                    cfg.batch_size, LEGACY_DEFAULT_BATCH_SIZE,
+                    "custom presets must not be migrated"
+                );
+            }
+        }
+
+        let version: i64 = reopened
+            .lock_conn()
+            .unwrap()
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
     }
 
     #[test]

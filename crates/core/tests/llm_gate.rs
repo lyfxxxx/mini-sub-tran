@@ -6,10 +6,13 @@ use mini_sub_core::{
     ChatMessage, CoreError, ExecutionStrategy, LlmClient, LlmNodeConfig, PipelineNode,
     SmartSplitOutcome, SubtitleCue, SubtitleDocument, TokenUsage, TransformIoMode, WordTimestamp,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::mock_http::{MockHttpServer, MockLlmResponse, MockLlmUsage};
+use support::mock_http::{
+    compact_translation_response, patch_response, request_cues, MockHttpServer, MockLlmResponse,
+    MockLlmUsage,
+};
 
 fn sample_six_cues() -> SubtitleDocument {
     SubtitleDocument {
@@ -34,20 +37,15 @@ async fn g2_3_llm_alignment_retries_and_splits_batches_without_shifting_timestam
     server.register_llm_handler("/align/chat/completions", |req| {
         let messages = req.body_json["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
-        let user_json: Value =
-            serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
-        let cues = user_json["cues"].as_array().unwrap();
+        let cues = request_cues(req);
 
         if cues.len() >= 4 {
-            // Drop the last ID and wrap in markdown json fence to force fence stripping + alignment split.
-            let items: Vec<Value> = cues[..cues.len() - 1]
-                .iter()
-                .map(|c| {
-                    let id = c["id"].as_u64().unwrap();
-                    json!({ "id": id, "text": format!("Dropped-batch {id}") })
-                })
-                .collect();
-            let content = format!("```json\n{}\n```", json!({ "items": items }));
+            // Drop the last cue so the batch fails strict 1-to-1 alignment and must be bisected.
+            let dropped = &cues[..cues.len() - 1];
+            let content = format!(
+                "```json\n{}\n```",
+                compact_translation_response(dropped, |c| format!("Dropped-batch {}", c.position))
+            );
             MockLlmResponse::JsonContent {
                 content,
                 usage: Some(MockLlmUsage {
@@ -58,14 +56,10 @@ async fn g2_3_llm_alignment_retries_and_splits_batches_without_shifting_timestam
                 }),
             }
         } else {
-            let items: Vec<Value> = cues
-                .iter()
-                .map(|c| {
-                    let id = c["id"].as_u64().unwrap();
-                    json!({ "id": id, "text": format!("译文-{id}") })
-                })
-                .collect();
-            let content = format!("```json\n{}\n```", json!({ "items": items }));
+            let content = format!(
+                "```json\n{}\n```",
+                compact_translation_response(&cues, |c| format!("译文-{}", c.source))
+            );
             MockLlmResponse::JsonContent {
                 content,
                 usage: Some(MockLlmUsage {
@@ -115,7 +109,7 @@ async fn g2_3_llm_alignment_retries_and_splits_batches_without_shifting_timestam
         assert_eq!(updated.source_text, orig.source_text);
         assert_eq!(
             updated.target_text.as_deref(),
-            Some(format!("译文-{}", orig.id).as_str())
+            Some(format!("译文-{}", orig.source_text).as_str())
         );
     }
 
@@ -481,22 +475,12 @@ async fn two_pass_reflection_runs_draft_and_refine_accumulating_usage_and_redact
 {
     let server = MockHttpServer::start().await;
     server.register_llm_handler("/reflect/chat/completions", |req| {
-        let messages = req.body_json["messages"].as_array().unwrap();
-        let user_json: Value =
-            serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
-        let cues = user_json["cues"].as_array().unwrap();
-        let is_refine = cues[0].get("draft_text").is_some();
+        let cues = request_cues(req);
+        let is_refine = cues[0].second.is_some();
 
         if !is_refine {
-            let items: Vec<Value> = cues
-                .iter()
-                .map(|c| {
-                    let id = c["id"].as_u64().unwrap();
-                    json!({ "id": id, "text": format!("草稿-{id}") })
-                })
-                .collect();
             MockLlmResponse::JsonContent {
-                content: json!({ "items": items }).to_string(),
+                content: compact_translation_response(&cues, |c| format!("草稿-{}", c.source)),
                 usage: Some(MockLlmUsage {
                     prompt_tokens: 100,
                     completion_tokens: 40,
@@ -505,23 +489,18 @@ async fn two_pass_reflection_runs_draft_and_refine_accumulating_usage_and_redact
                 }),
             }
         } else {
-            for cue in cues {
-                let id = cue["id"].as_u64().unwrap();
-                assert_eq!(cue["draft_text"].as_str().unwrap(), format!("草稿-{id}"));
+            for cue in &cues {
+                assert_eq!(
+                    cue.second.as_deref(),
+                    Some(format!("草稿-{}", cue.source).as_str()),
+                    "Pass 2 must receive the Pass 1 draft as the second tuple element"
+                );
             }
-            let items: Vec<Value> = cues
-                .iter()
-                .map(|c| {
-                    let id = c["id"].as_u64().unwrap();
-                    json!({ "id": id, "text": format!("精修-{id}") })
-                })
-                .collect();
             MockLlmResponse::JsonContent {
-                content: json!({
-                    "critique": "Improved terminology and conciseness.",
-                    "items": items
-                })
-                .to_string(),
+                content: patch_response(
+                    cues.iter()
+                        .map(|c| (c.position, format!("精修-{}", c.source))),
+                ),
                 usage: Some(MockLlmUsage {
                     prompt_tokens: 140,
                     completion_tokens: 60,
@@ -568,7 +547,7 @@ async fn two_pass_reflection_runs_draft_and_refine_accumulating_usage_and_redact
         assert_eq!(updated.end_ms, orig.end_ms);
         assert_eq!(
             updated.target_text.as_deref(),
-            Some(format!("精修-{}", orig.id).as_str())
+            Some(format!("精修-{}", orig.source_text).as_str())
         );
     }
     assert_eq!(telemetry.batches, 4);
@@ -781,7 +760,10 @@ async fn smart_split_requests_break_counts_only_and_retries_with_feedback() {
     let server = MockHttpServer::start().await;
     server.register_llm_sequence(
         "/counts/chat/completions",
-        vec![counts_response(r#"{"counts":[1,1]}"#), counts_response(r#"{"counts":[3,2]}"#)],
+        vec![
+            counts_response(r#"{"counts":[1,1]}"#),
+            counts_response(r#"{"counts":[3,2]}"#),
+        ],
     );
 
     let client = LlmClient::new(
@@ -795,7 +777,7 @@ async fn smart_split_requests_break_counts_only_and_retries_with_feedback() {
 
     let doc = five_word_doc();
     let mut node = PipelineNode::smart_split_default().llm_config.unwrap();
-    node.max_line_chars = Some(30);
+    node.max_line_chars = Some(20);
 
     let (out_doc, outcome, telemetry) = run_smart_split(
         &doc,
@@ -830,8 +812,14 @@ async fn smart_split_requests_break_counts_only_and_retries_with_feedback() {
         .unwrap();
     assert!(payload.contains("\"token_count\":5"));
     assert!(payload.contains("\"stream\":\"Hello|world,|welcome|to|Rust\""));
-    assert!(!payload.contains("transcript"), "duplicate transcript payload returned");
-    assert!(!payload.contains("\"words\""), "per-word JSON array returned");
+    assert!(
+        !payload.contains("transcript"),
+        "duplicate transcript payload returned"
+    );
+    assert!(
+        !payload.contains("\"words\""),
+        "per-word JSON array returned"
+    );
     assert!(!payload.contains("[Retry feedback]"));
 
     let retry_payload = requests[1].body_json["messages"][1]["content"]
@@ -850,7 +838,10 @@ async fn smart_split_requests_break_counts_only_and_retries_with_feedback() {
 #[tokio::test]
 async fn smart_split_reuses_batch_cache_and_skips_llm_on_rerun() {
     let server = MockHttpServer::start().await;
-    server.register_llm("/cache/chat/completions", counts_response(r#"{"counts":[2,3]}"#));
+    server.register_llm(
+        "/cache/chat/completions",
+        counts_response(r#"{"counts":[2,3]}"#),
+    );
 
     let client = LlmClient::new(
         server.url("/cache"),
@@ -862,7 +853,7 @@ async fn smart_split_reuses_batch_cache_and_skips_llm_on_rerun() {
     .unwrap();
     let doc = five_word_doc();
     let mut node = PipelineNode::smart_split_default().llm_config.unwrap();
-    node.max_line_chars = Some(30);
+    node.max_line_chars = Some(20);
     let cache_dir = tempfile::tempdir().unwrap();
 
     let (first, _, first_tel) = run_smart_split(
@@ -880,7 +871,9 @@ async fn smart_split_reuses_batch_cache_and_skips_llm_on_rerun() {
     assert_eq!(first.cues.len(), 2);
     assert!(first_tel.unwrap().usage.prompt_tokens > 0);
     assert_eq!(
-        server.recorded_llm_requests("/cache/chat/completions").len(),
+        server
+            .recorded_llm_requests("/cache/chat/completions")
+            .len(),
         1
     );
 
@@ -901,7 +894,9 @@ async fn smart_split_reuses_batch_cache_and_skips_llm_on_rerun() {
     let second_tel = second_tel.expect("cached run still reports telemetry");
     assert_eq!(second_tel.usage.prompt_tokens, 0);
     assert_eq!(
-        server.recorded_llm_requests("/cache/chat/completions").len(),
+        server
+            .recorded_llm_requests("/cache/chat/completions")
+            .len(),
         1,
         "cached run must not call the LLM again"
     );
@@ -958,5 +953,406 @@ async fn deepseek_gateway_downgrades_unsupported_thinking_field_once() {
     assert!(
         requests[1].body_json.get("thinking").is_none(),
         "rejected thinking field must be dropped on retry"
+    );
+}
+
+fn five_cue_doc() -> SubtitleDocument {
+    SubtitleDocument {
+        language: Some("en".to_string()),
+        has_word_timestamps: false,
+        cues: (1..=5)
+            .map(|i| SubtitleCue {
+                id: i,
+                start_ms: (i as u64 - 1) * 2_000,
+                end_ms: (i as u64) * 2_000,
+                source_text: format!("Line {i} of the transcript."),
+                target_text: None,
+                words: None,
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn proofread_patch_output_only_rewrites_the_returned_cues() {
+    let server = MockHttpServer::start().await;
+    server.register_llm_sequence(
+        "/proof/chat/completions",
+        vec![
+            // Only cue 2 is corrected; the rest must survive untouched.
+            MockLlmResponse::JsonContent {
+                content: patch_response([(2usize, "Line 2 of the transcript, fixed.".to_string())]),
+                usage: Some(MockLlmUsage {
+                    prompt_tokens: 100,
+                    completion_tokens: 12,
+                    ..Default::default()
+                }),
+            },
+            // Nothing to fix at all: an empty patch must not trigger a retry.
+            MockLlmResponse::JsonContent {
+                content: patch_response([]),
+                usage: Some(MockLlmUsage {
+                    prompt_tokens: 90,
+                    completion_tokens: 6,
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+
+    let client = LlmClient::new(
+        server.url("/proof"),
+        "sk-proof".to_string(),
+        "gpt-4o-mini".to_string(),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let doc = five_cue_doc();
+    let mut node = PipelineNode::default_proofread().llm_config.unwrap();
+    node.batch_size = 5;
+    node.concurrency = 1;
+
+    let (out_doc, telemetry) = client
+        .execute_transform_node(&doc, &node, None, "zh-CN", CancellationToken::new(), |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(
+        out_doc.cues[1].source_text,
+        "Line 2 of the transcript, fixed."
+    );
+    assert_eq!(out_doc.cues[0].source_text, "Line 1 of the transcript.");
+    assert_eq!(out_doc.cues[4].source_text, "Line 5 of the transcript.");
+    assert_eq!(telemetry.retries, 0);
+    assert_eq!(telemetry.batches, 1);
+
+    let source_changed = |doc: &SubtitleDocument, orig: &SubtitleDocument| {
+        doc.cues
+            .iter()
+            .zip(orig.cues.iter())
+            .filter(|(new, old)| new.source_text != old.source_text)
+            .count()
+    };
+    assert_eq!(source_changed(&out_doc, &doc), 1);
+
+    let (empty_patch_doc, empty_telemetry) = client
+        .execute_transform_node(&doc, &node, None, "zh-CN", CancellationToken::new(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(source_changed(&empty_patch_doc, &doc), 0);
+    assert_eq!(empty_telemetry.retries, 0);
+    assert_eq!(empty_telemetry.batches, 1);
+}
+
+#[tokio::test]
+async fn proofread_patch_translated_into_chinese_still_trips_the_language_guard() {
+    let server = MockHttpServer::start().await;
+    // Two attempts, both silently translated into Chinese: the batch must fail instead of being
+    // written back into the source column.
+    let translated = patch_response([
+        (1usize, "第一行字幕内容".to_string()),
+        (2usize, "第二行字幕内容".to_string()),
+        (3usize, "第三行字幕内容".to_string()),
+    ]);
+    server.register_llm_sequence(
+        "/drift/chat/completions",
+        vec![
+            MockLlmResponse::JsonContent {
+                content: translated.clone(),
+                usage: Some(MockLlmUsage {
+                    prompt_tokens: 100,
+                    completion_tokens: 30,
+                    ..Default::default()
+                }),
+            },
+            MockLlmResponse::JsonContent {
+                content: translated,
+                usage: Some(MockLlmUsage {
+                    prompt_tokens: 100,
+                    completion_tokens: 30,
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+
+    let client = LlmClient::new(
+        server.url("/drift"),
+        "sk-drift".to_string(),
+        "gpt-4o-mini".to_string(),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let doc = SubtitleDocument {
+        language: Some("en".to_string()),
+        has_word_timestamps: false,
+        cues: (1..=3)
+            .map(|i| SubtitleCue {
+                id: i,
+                start_ms: (i as u64 - 1) * 2_000,
+                end_ms: (i as u64) * 2_000,
+                source_text: "This sentence is clearly long enough to trip the drift guard."
+                    .to_string(),
+                target_text: None,
+                words: None,
+            })
+            .collect(),
+    };
+    let mut node = PipelineNode::default_proofread().llm_config.unwrap();
+    node.batch_size = 3;
+    node.concurrency = 1;
+
+    let err = client
+        .execute_transform_node(&doc, &node, None, "zh-CN", CancellationToken::new(), |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::LlmAlignmentFailed(_)),
+        "expected a language-drift alignment failure, got {err:?}"
+    );
+
+    let reqs = server.recorded_llm_requests("/drift/chat/completions");
+    assert_eq!(reqs.len(), 2, "the guard must retry once before failing");
+    assert!(reqs[1].body_json["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("[Retry feedback]"));
+}
+
+#[tokio::test]
+async fn warmup_sends_the_first_batch_alone_before_the_concurrent_rest() {
+    let server = MockHttpServer::start().await;
+    let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let arrivals_c = Arc::clone(&arrivals);
+
+    server.register_llm_handler("/warm/chat/completions", move |req| {
+        arrivals_c.lock().unwrap().push(Instant::now());
+        let cues = request_cues(req);
+        MockLlmResponse::Delayed {
+            delay: Duration::from_millis(120),
+            inner: Box::new(MockLlmResponse::JsonContent {
+                content: compact_translation_response(&cues, |c| format!("译文-{}", c.source)),
+                usage: Some(MockLlmUsage {
+                    prompt_tokens: 400,
+                    completion_tokens: 20,
+                    openai_cached_tokens: Some(300),
+                    ..Default::default()
+                }),
+            }),
+        }
+    });
+
+    let client = LlmClient::new(
+        server.url("/warm"),
+        "sk-warm".to_string(),
+        "gpt-4o-mini".to_string(),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let doc = SubtitleDocument {
+        language: Some("en".to_string()),
+        has_word_timestamps: false,
+        cues: (1..=8)
+            .map(|i| SubtitleCue {
+                id: i,
+                start_ms: (i as u64 - 1) * 2_000,
+                end_ms: (i as u64) * 2_000,
+                source_text: format!("Warm-up line {i} about Rust."),
+                target_text: None,
+                words: None,
+            })
+            .collect(),
+    };
+    let mut node = PipelineNode::default_translate().llm_config.unwrap();
+    node.batch_size = 1;
+    node.concurrency = 4;
+    // A glossary-bearing prefix passes the cacheable-prefix floor and enables warm-up.
+    let glossary = "Rust=Rust language. ".repeat(60);
+
+    let (out_doc, telemetry) = client
+        .execute_transform_node(
+            &doc,
+            &node,
+            Some(&glossary),
+            "zh-CN",
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out_doc.cues.len(), 8);
+    assert_eq!(telemetry.batches, 8);
+
+    let times = arrivals.lock().unwrap().clone();
+    assert_eq!(times.len(), 8);
+    let gap = times[1].duration_since(times[0]);
+    assert!(
+        gap >= Duration::from_millis(80),
+        "the second request must wait for the warm-up request to finish, gap={gap:?}"
+    );
+}
+
+#[tokio::test]
+async fn smart_split_emits_short_segments_locally_without_calling_the_llm() {
+    let server = MockHttpServer::start().await;
+    server.register_llm(
+        "/local/chat/completions",
+        counts_response(r#"{"counts":[1]}"#),
+    );
+
+    let client = LlmClient::new(
+        server.url("/local"),
+        "sk-local".to_string(),
+        "gpt-4o-mini".to_string(),
+        false,
+        None,
+    )
+    .unwrap();
+
+    // Two clean sentences separated by a 700 ms pause: both already fit one line.
+    let words = vec![
+        WordTimestamp {
+            word: "Short".into(),
+            start_ms: 0,
+            end_ms: 200,
+        },
+        WordTimestamp {
+            word: "line.".into(),
+            start_ms: 250,
+            end_ms: 600,
+        },
+        WordTimestamp {
+            word: "Second".into(),
+            start_ms: 1300,
+            end_ms: 1600,
+        },
+        WordTimestamp {
+            word: "line.".into(),
+            start_ms: 1650,
+            end_ms: 2000,
+        },
+    ];
+    let doc = SubtitleDocument {
+        language: Some("en".to_string()),
+        has_word_timestamps: true,
+        cues: vec![SubtitleCue {
+            id: 1,
+            start_ms: 0,
+            end_ms: 2000,
+            source_text: "Short line. Second line.".to_string(),
+            target_text: None,
+            words: Some(words),
+        }],
+    };
+    let mut node = PipelineNode::smart_split_default().llm_config.unwrap();
+    node.max_line_chars = Some(42);
+
+    let (out_doc, outcome, telemetry) = run_smart_split(
+        &doc,
+        &node,
+        &client,
+        None,
+        "zh-CN",
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome, SmartSplitOutcome::Applied);
+    assert_eq!(out_doc.cues.len(), 2);
+    assert_eq!(out_doc.cues[0].source_text, "Short line.");
+    assert_eq!(out_doc.cues[1].source_text, "Second line.");
+    assert_eq!(out_doc.cues[1].id, 2);
+    // Timestamps stay anchored to the ASR words, never to model output.
+    assert_eq!(out_doc.cues[0].start_ms, 0);
+    assert_eq!(out_doc.cues[0].end_ms, 600);
+    assert_eq!(out_doc.cues[1].start_ms, 1300);
+    assert_eq!(out_doc.cues[1].end_ms, 2000);
+
+    let telemetry = telemetry.expect("local segmentation still reports telemetry");
+    assert_eq!(telemetry.batches, 0);
+    assert_eq!(telemetry.usage.prompt_tokens, 0);
+    assert!(
+        server
+            .recorded_llm_requests("/local/chat/completions")
+            .is_empty(),
+        "purely local segmentation must not spend tokens"
+    );
+}
+
+#[tokio::test]
+async fn warmup_triggers_for_default_translate_without_glossary() {
+    let server = MockHttpServer::start().await;
+    let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let arrivals_c = Arc::clone(&arrivals);
+
+    server.register_llm_handler("/warm-default/chat/completions", move |req| {
+        arrivals_c.lock().unwrap().push(Instant::now());
+        let cues = request_cues(req);
+        MockLlmResponse::Delayed {
+            delay: Duration::from_millis(120),
+            inner: Box::new(MockLlmResponse::JsonContent {
+                content: compact_translation_response(&cues, |c| format!("译文-{}", c.source)),
+                usage: Some(MockLlmUsage {
+                    prompt_tokens: 300,
+                    completion_tokens: 20,
+                    openai_cached_tokens: Some(180),
+                    ..Default::default()
+                }),
+            }),
+        }
+    });
+
+    let client = LlmClient::new(
+        server.url("/warm-default"),
+        "sk-warm-default".to_string(),
+        "gpt-4o-mini".to_string(),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let doc = SubtitleDocument {
+        language: Some("en".to_string()),
+        has_word_timestamps: false,
+        cues: (1..=6)
+            .map(|i| SubtitleCue {
+                id: i,
+                start_ms: (i as u64 - 1) * 2_000,
+                end_ms: (i as u64) * 2_000,
+                source_text: format!("Plain line {i} without any glossary."),
+                target_text: None,
+                words: None,
+            })
+            .collect(),
+    };
+    let mut node = PipelineNode::default_translate().llm_config.unwrap();
+    node.batch_size = 1;
+    node.concurrency = 3;
+
+    // No global_context at all: the built-in prefix alone must already clear the warm-up floor.
+    let (out_doc, telemetry) = client
+        .execute_transform_node(&doc, &node, None, "zh-CN", CancellationToken::new(), |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(out_doc.cues.len(), 6);
+    assert_eq!(telemetry.batches, 6);
+
+    let times = arrivals.lock().unwrap().clone();
+    assert_eq!(times.len(), 6);
+    let gap = times[1].duration_since(times[0]);
+    assert!(
+        gap >= Duration::from_millis(80),
+        "default translate prefix must warm up 6 batches even with no glossary, gap={gap:?}"
     );
 }

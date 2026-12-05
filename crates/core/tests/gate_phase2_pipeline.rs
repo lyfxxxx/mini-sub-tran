@@ -24,8 +24,8 @@ use std::time::Duration;
 use support::fake_whisper::{env_lock, prepare_vulkan_and_cpu_bins, ScopedEnvVar};
 use support::media_fixture::MediaFixtureSet;
 use support::mock_http::{
-    DownloadRouteOptions, MockAsrResponse, MockAsrSegment, MockAsrWord, MockHttpServer,
-    MockLlmResponse, MockLlmUsage,
+    compact_translation_response, patch_response, request_cues, DownloadRouteOptions,
+    MockAsrResponse, MockAsrSegment, MockAsrWord, MockHttpServer, MockLlmResponse, MockLlmUsage,
 };
 
 #[cfg(windows)]
@@ -409,21 +409,18 @@ async fn g2_2_cloud_asr_chunks_large_audio_and_rejects_text_only() {
 async fn g2_3_llm_alignment_retries_and_splits_batches_without_shifting_timestamps() {
     let server = MockHttpServer::start().await;
     server.register_llm_handler("/align/chat/completions", |req| {
-        let messages = req.body_json["messages"].as_array().unwrap();
-        let user_json: Value =
-            serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
-        let cues = user_json["cues"].as_array().unwrap();
+        assert_eq!(req.body_json["messages"].as_array().unwrap().len(), 2);
+        let cues = request_cues(req);
 
         if cues.len() >= 4 {
-            let items: Vec<Value> = cues[..cues.len() - 1]
-                .iter()
-                .map(|c| {
-                    let id = c["id"].as_u64().unwrap();
-                    json!({ "id": id, "text": format!("Dropped {id}") })
-                })
-                .collect();
+            // Drop the last cue so strict 1-to-1 alignment fails and the batch is bisected.
+            let dropped = &cues[..cues.len() - 1];
+            let content = format!(
+                "```json\n{}\n```",
+                compact_translation_response(dropped, |c| format!("Dropped {}", c.position))
+            );
             MockLlmResponse::JsonContent {
-                content: format!("```json\n{}\n```", json!({ "items": items })),
+                content,
                 usage: Some(MockLlmUsage {
                     prompt_tokens: 80,
                     completion_tokens: 30,
@@ -432,15 +429,12 @@ async fn g2_3_llm_alignment_retries_and_splits_batches_without_shifting_timestam
                 }),
             }
         } else {
-            let items: Vec<Value> = cues
-                .iter()
-                .map(|c| {
-                    let id = c["id"].as_u64().unwrap();
-                    json!({ "id": id, "text": format!("译文-{id}") })
-                })
-                .collect();
+            let content = format!(
+                "```json\n{}\n```",
+                compact_translation_response(&cues, |c| format!("译文-{}", c.source))
+            );
             MockLlmResponse::JsonContent {
-                content: format!("```json\n{}\n```", json!({ "items": items })),
+                content,
                 usage: Some(MockLlmUsage {
                     prompt_tokens: 50,
                     completion_tokens: 20,
@@ -498,7 +492,7 @@ async fn g2_3_llm_alignment_retries_and_splits_batches_without_shifting_timestam
         assert_eq!(updated.end_ms, orig.end_ms);
         assert_eq!(
             updated.target_text.as_deref(),
-            Some(format!("译文-{}", orig.id).as_str())
+            Some(format!("译文-{}", orig.source_text).as_str())
         );
     }
     assert!(telemetry.retries >= 1);
@@ -545,30 +539,30 @@ async fn g2_4_full_pipeline_cache_hit_and_cascade_rerun_with_proofread_guard() {
             };
         }
 
-        let io_mode = user_json["io_mode"].as_str().unwrap_or("");
-        let task_name = user_json["task"].as_str().unwrap_or("");
-        let cues = user_json["cues"].as_array().unwrap();
+        let cues = request_cues(req);
+        let is_proofread = sys_content.contains("source_to_source");
+        let v2_prompt = sys_content.contains("V2_PROMPT");
 
-        let items: Vec<Value> = cues
-            .iter()
-            .map(|c| {
-                let id = c["id"].as_u64().unwrap();
-                let text = match (io_mode, task_name, id) {
-                    ("source_to_source", _, 1) => "Hello world, welcome to Rust.",
-                    ("source_to_source", _, _) => "Let us build fast subtitles!",
-                    (_, "transform", 1) => "你好世界，欢迎来到 Rust",
-                    (_, "transform", _) => "让我们构建快速字幕",
-                    (_, _, 1) if sys_content.contains("V2_PROMPT") => "你好，欢迎体验 Rust",
-                    (_, _, _) if sys_content.contains("V2_PROMPT") => "一起打造超快字幕",
-                    (_, _, 1) => "你好世界，欢迎使用 Rust",
-                    (_, _, _) => "让我们构建极速字幕",
-                };
-                json!({ "id": id, "text": text })
-            })
-            .collect();
+        let text_for = |cue: &support::mock_http::RequestCue| -> String {
+            match (is_proofread, v2_prompt, cue.position) {
+                (true, _, 1) => "Hello world, welcome to Rust.".to_string(),
+                (true, _, _) => "Let us build fast subtitles!".to_string(),
+                (false, true, 1) => "你好，欢迎体验 Rust".to_string(),
+                (false, true, _) => "一起打造超快字幕".to_string(),
+                (false, false, 1) => "你好世界，欢迎使用 Rust".to_string(),
+                (false, false, _) => "让我们构建极速字幕".to_string(),
+            }
+        };
+
+        let content = if is_proofread {
+            // Proofreading answers with an incremental patch over the batch positions.
+            patch_response(cues.iter().map(|c| (c.position, text_for(c))))
+        } else {
+            compact_translation_response(&cues, text_for)
+        };
 
         MockLlmResponse::JsonContent {
-            content: json!({ "items": items }).to_string(),
+            content,
             usage: Some(MockLlmUsage {
                 prompt_tokens: 160,
                 completion_tokens: 45,
@@ -831,17 +825,8 @@ async fn g2_5_cost_three_stage_precision_and_cache_hit_metrics() {
 
     server.register_llm_handler("/llm/chat/completions", |req| {
         let model = req.body_json["model"].as_str().unwrap_or("");
-        let messages = req.body_json["messages"].as_array().unwrap();
-        let user_json: Value =
-            serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
-        let cues = user_json["cues"].as_array().unwrap();
-        let items: Vec<Value> = cues
-            .iter()
-            .map(|c| {
-                let id = c["id"].as_u64().unwrap();
-                json!({ "id": id, "text": format!("中文字幕-{id}") })
-            })
-            .collect();
+        let cues = request_cues(req);
+        let content = compact_translation_response(&cues, |c| format!("中文字幕-{}", c.position));
 
         let usage = if model == "deepseek-reasoner" {
             Some(MockLlmUsage {
@@ -861,10 +846,7 @@ async fn g2_5_cost_three_stage_precision_and_cache_hit_metrics() {
             })
         };
 
-        MockLlmResponse::JsonContent {
-            content: json!({ "items": items }).to_string(),
-            usage,
-        }
+        MockLlmResponse::JsonContent { content, usage }
     });
 
     let db = Arc::new(AppDatabase::open_in_memory().unwrap());
@@ -1079,16 +1061,19 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
                 active.fetch_sub(1, Ordering::SeqCst);
 
                 let messages = body["messages"].as_array().unwrap();
-                let user_json: Value =
+                let user_payload: Value =
                     serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
-                let cues = user_json["cues"].as_array().unwrap();
-                let items: Vec<Value> = cues
-                    .iter()
-                    .map(|c| {
-                        let id = c["id"].as_u64().unwrap();
-                        json!({ "id": id, "text": format!("并发译文-{id}") })
-                    })
+                let mut positions: Vec<usize> = user_payload["c"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(|k| k.parse::<usize>().unwrap())
                     .collect();
+                positions.sort_unstable();
+                let mut t = serde_json::Map::new();
+                for position in positions {
+                    t.insert(position.to_string(), json!(format!("并发译文-{position}")));
+                }
                 (
                     StatusCode::OK,
                     Json(json!({
@@ -1098,7 +1083,7 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
                             "index": 0,
                             "message": {
                                 "role": "assistant",
-                                "content": json!({ "items": items }).to_string(),
+                                "content": json!({ "t": t }).to_string(),
                             },
                             "finish_reason": "stop"
                         }],
@@ -1279,7 +1264,10 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
         job_id: "exp-srt".to_string(),
         task_id: "sched-t1".to_string(),
         output_path: tmp.path().join("out.srt"),
-        kind: ExportJobKind::SubtitleFile { format: ExportFormat::Srt, style: mini_sub_core::SubtitleStyleTemplate::builtin_templates()[0].clone() },
+        kind: ExportJobKind::SubtitleFile {
+            format: ExportFormat::Srt,
+            style: mini_sub_core::SubtitleStyleTemplate::builtin_templates()[0].clone(),
+        },
     };
     let srt_handles = scheduler.submit_export_jobs(vec![srt_job.clone()]).unwrap();
     for h in srt_handles {

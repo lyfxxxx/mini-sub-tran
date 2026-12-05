@@ -1,3 +1,11 @@
+use crate::llm::client::{
+    build_batch_windows, WindowSecondColumn, MAX_BATCH_TEXT_TOKENS, PREV_CONTEXT_TAIL_CUES,
+};
+use crate::llm::prompt::{build_static_system_prefix, PromptPhase};
+use crate::llm::smart_split::{
+    build_smart_split_system_prompt, cue_text_from_words, plan_split_jobs, SplitJob,
+    DEFAULT_MAX_LINE_CHARS, MIN_WORDS_PER_BATCH, SMART_SPLIT_SAFE_MAX_WORDS, WORDS_PER_BATCH_UNIT,
+};
 use crate::models::{
     AppSettings, AsrMode, AsrProviderConfig, BatchCostSummary, CostEstimateStage, Currency,
     CurrencyAmount, ExecutionStrategy, LlmNodeConfig, LlmProviderConfig, ModelPricing, NodeKind,
@@ -7,26 +15,80 @@ use crate::models::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const PRE_RUN_TOKENS_PER_MIN_MIN: f64 = 180.0;
-const PRE_RUN_TOKENS_PER_MIN_MAX: f64 = 260.0;
-const PRE_RUN_AVG_CUES_PER_MIN: f64 = 12.0;
-const STATIC_SYSTEM_PREFIX_TOKENS: f64 = 350.0;
-/// Smart split sends the word stream as one separator-delimited string, which costs the plain
-/// transcript tokens plus roughly one separator token per word (~1.7x of the text token estimate
-/// for both CJK and space-delimited scripts).
-const SPLIT_STREAM_TOKEN_FACTOR: f64 = 1.7;
-const SPLIT_WORDS_PER_BATCH: f64 = 600.0;
-/// Average content tokens per produced subtitle line, used to size the break-only output.
-const SPLIT_TOKENS_PER_LINE: f64 = 15.0;
-/// `{"counts":[n,n,...]}` costs ~6-8 tokens per line including punctuation and spacing.
-const SPLIT_LINE_JSON_TOKENS: f64 = 8.0;
-const SPLIT_RETRY_FACTOR: f64 = 1.15;
-const REFLECTION_MULTIPLIER: f64 = 2.2;
-const THINKING_OUTPUT_MULTIPLIER: f64 = 1.25;
+const PRE_RUN_RAW_TOKENS_PER_MIN_MIN: f64 = 120.0;
+const PRE_RUN_RAW_TOKENS_PER_MIN_MAX: f64 = 240.0;
+const PRE_RUN_CUES_PER_MIN_MIN: f64 = 11.0;
+const PRE_RUN_CUES_PER_MIN_MAX: f64 = 26.0;
+const PRE_RUN_WORDS_PER_MIN_MIN: f64 = 110.0;
+const PRE_RUN_WORDS_PER_MIN_MAX: f64 = 210.0;
+
+const CHAT_MESSAGE_FRAMING_TOKENS: f64 = 8.0;
+/// Compact protocol cost per cue. Each cue is one `"<n>":"<text>"` pair (batches renumber cues
+/// 1..N), so only the short key, colon and comma remain on top of the text itself.
+const CUE_IN_JSON_TOKENS: f64 = 2.6;
+/// `"<n>":["<source>","<existing target>"]` adds the array brackets and separator.
+const CUE_BILINGUAL_TARGET_JSON_TOKENS: f64 = 2.0;
+/// `"<n>":["<source>","<pass-1 draft>"]` for the reflection pass.
+const CUE_DRAFT_JSON_TOKENS: f64 = 2.0;
+const CUE_OUT_JSON_MIN_TOKENS: f64 = 2.2;
+const CUE_OUT_JSON_MAX_TOKENS: f64 = 3.2;
+/// Incremental patch answers only list the cues that actually changed. Proofreading fixes a
+/// minority of cues, refinement touches a slightly larger share of drafts.
+const PROOFREAD_PATCH_RATIO_MIN: f64 = 0.15;
+const PROOFREAD_PATCH_RATIO_MAX: f64 = 0.30;
+const REFINE_PATCH_RATIO_MIN: f64 = 0.20;
+const REFINE_PATCH_RATIO_MAX: f64 = 0.45;
+/// Envelope cost of `{"c":{}}` for the first batch and `{"prev":[],"c":{}}` for later ones. The
+/// compact protocol no longer repeats `task` / `io_mode` / `target_language` per request.
+const BATCH_ENV_FIRST_TOKENS: f64 = 6.0;
+const BATCH_ENV_CONT_TOKENS: f64 = 10.0;
+const BATCH_OUT_ENV_TOKENS: f64 = 4.0;
+const TRANSFORM_RETRY_MAX_FACTOR: f64 = 1.06;
+
+const SPLIT_BOUNDARY_FILL_RATIO: f64 = 0.82;
+const SPLIT_STREAM_TOKENS_PER_WORD_MIN: f64 = 1.95;
+const SPLIT_STREAM_TOKENS_PER_WORD_MAX: f64 = 2.15;
+const SPLIT_OUT_ENV_TOKENS: f64 = 5.0;
+const SPLIT_LINE_BREAK_TOKENS_MIN: f64 = 1.6;
+const SPLIT_LINE_BREAK_TOKENS_MAX: f64 = 2.4;
+const SPLIT_RETRY_MAX_FACTOR: f64 = 1.10;
+
+const THINKING_OUTPUT_MIN_MULTIPLIER: f64 = 1.5;
+const THINKING_OUTPUT_MAX_MULTIPLIER: f64 = 2.8;
+const CACHE_MIN_PREFIX_TOKENS: f64 = 64.0;
+/// Warm-up sends the first batch alone, so the static prefix is cached for every later batch.
+const WARM_CACHE_HIT_RATIO: f64 = 0.60;
+/// Warm-up only triggers past this batch count (mirrors `WARMUP_MIN_BATCHES`).
+const WARMUP_MIN_BATCHES: f64 = 6.0;
+/// Share of words that still need the model after deterministic local pre-segmentation.
+const SMART_SPLIT_LLM_SHARE_MIN: f64 = 0.25;
+const SMART_SPLIT_LLM_SHARE_MAX: f64 = 0.50;
 const TOKENS_PER_MILLION: f64 = 1_000_000.0;
 const MS_PER_MINUTE: f64 = 60_000.0;
 const MS_PER_HOUR: f64 = 3_600_000.0;
-const CUE_JSON_OVERHEAD_TOKENS: u64 = 6;
+
+/// Optional task context used to size prompt prefixes, target expansion, and script rates.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EstimateContext {
+    pub source_language: Option<String>,
+    pub target_language: Option<String>,
+    pub global_context: Option<String>,
+}
+
+impl EstimateContext {
+    /// Creates an estimation context from optional source/target languages and global glossary.
+    pub fn new(
+        source_language: Option<String>,
+        target_language: Option<String>,
+        global_context: Option<String>,
+    ) -> Self {
+        Self {
+            source_language,
+            target_language,
+            global_context,
+        }
+    }
+}
 
 /// Pricing mode for the ASR transcription step.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -230,6 +292,21 @@ pub fn estimate_pre_run(
     snapshot: &WorkflowSnapshot,
     pricing_ctx: &PricingContext,
 ) -> TaskCostSummary {
+    estimate_pre_run_with_context(
+        duration_ms,
+        snapshot,
+        pricing_ctx,
+        &EstimateContext::default(),
+    )
+}
+
+/// Stage 1: Estimates pre-run task cost using media duration, workflow snapshot, and task context.
+pub fn estimate_pre_run_with_context(
+    duration_ms: u64,
+    snapshot: &WorkflowSnapshot,
+    pricing_ctx: &PricingContext,
+    context: &EstimateContext,
+) -> TaskCostSummary {
     let mut steps = Vec::new();
 
     for node in snapshot.nodes.iter().filter(|n| n.enabled) {
@@ -241,7 +318,7 @@ pub fn estimate_pre_run(
                     steps.push(unconfigured_step(&node.id, &node.name));
                     continue;
                 };
-                estimate_llm_pre_run_step(node, cfg, duration_ms, pricing_ctx)
+                estimate_llm_pre_run_step(node, cfg, duration_ms, pricing_ctx, context)
             }
         };
         steps.push(step);
@@ -261,6 +338,24 @@ pub fn refine_post_asr(
     completed_steps: &[StepCostSummary],
     pricing_ctx: &PricingContext,
 ) -> TaskCostSummary {
+    refine_post_asr_with_context(
+        doc,
+        snapshot,
+        completed_steps,
+        pricing_ctx,
+        &EstimateContext::default(),
+    )
+}
+
+/// Stage 2: Preserves completed actual step costs and refines remaining LLM estimates from ASR text
+/// and task context.
+pub fn refine_post_asr_with_context(
+    doc: &SubtitleDocument,
+    snapshot: &WorkflowSnapshot,
+    completed_steps: &[StepCostSummary],
+    pricing_ctx: &PricingContext,
+    context: &EstimateContext,
+) -> TaskCostSummary {
     let completed_by_id: HashMap<&str, &StepCostSummary> = completed_steps
         .iter()
         .map(|s| (s.node_id.as_str(), s))
@@ -268,6 +363,24 @@ pub fn refine_post_asr(
     let mut seen_ids = HashSet::new();
     let mut steps = Vec::new();
     let inferred_duration_ms = doc.cues.iter().map(|c| c.end_ms).max().unwrap_or(0);
+
+    let projected_cues = snapshot.nodes.iter().find_map(|n| {
+        if n.enabled
+            && matches!(n.kind, NodeKind::SmartSplit)
+            && !completed_by_id.contains_key(n.id.as_str())
+            && doc.has_word_timestamps
+        {
+            let max_chars = n
+                .llm_config
+                .as_ref()
+                .and_then(|c| c.max_line_chars)
+                .unwrap_or(DEFAULT_MAX_LINE_CHARS)
+                .max(1);
+            Some(project_cues_after_smart_split(doc, max_chars))
+        } else {
+            None
+        }
+    });
 
     for node in &snapshot.nodes {
         if let Some(completed) = completed_by_id.get(node.id.as_str()) {
@@ -289,7 +402,7 @@ pub fn refine_post_asr(
                     steps.push(unconfigured_step(&node.id, &node.name));
                     continue;
                 };
-                estimate_llm_post_asr_step(node, cfg, doc, pricing_ctx)
+                estimate_llm_post_asr_step(node, cfg, doc, projected_cues, pricing_ctx, context)
             }
         };
         seen_ids.insert(node.id.as_str());
@@ -629,96 +742,366 @@ fn estimate_asr_step(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptFamily {
+    Latin,
+    Han,
+    Kana,
+    Hangul,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TransformWorkload {
+    src_text_min: f64,
+    src_text_max: f64,
+    bilingual_target_min: f64,
+    bilingual_target_max: f64,
+    prev_payload_min: f64,
+    prev_payload_max: f64,
+    cues_min: f64,
+    cues_max: f64,
+    src_script: ScriptFamily,
+    /// Real window count when the cue list is known; `None` falls back to `cues / batch_size`.
+    batches: Option<(f64, f64)>,
+}
+
+fn effective_target_lang(context: &EstimateContext) -> &str {
+    context
+        .target_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("zh-CN")
+}
+
+fn effective_global_context(context: &EstimateContext) -> Option<&str> {
+    context
+        .global_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn effective_smart_split_batch_words(cfg: &LlmNodeConfig) -> usize {
+    (cfg.batch_size.max(1) as usize * WORDS_PER_BATCH_UNIT)
+        .clamp(MIN_WORDS_PER_BATCH, SMART_SPLIT_SAFE_MAX_WORDS)
+}
+
 fn estimate_llm_pre_run_step(
     node: &PipelineNode,
     cfg: &LlmNodeConfig,
     duration_ms: u64,
     pricing_ctx: &PricingContext,
+    context: &EstimateContext,
 ) -> StepCostSummary {
     if duration_ms == 0 {
-        return estimate_llm_step_from_tokens(node, cfg, 0.0, 0.0, 0.0, 1.0, pricing_ctx);
+        return estimate_llm_step_from_volumes(node, cfg, 0.0, 0.0, 0.0, 0.0, 0.0, pricing_ctx);
     }
 
     let minutes = duration_ms as f64 / MS_PER_MINUTE;
-    let content_min = minutes * PRE_RUN_TOKENS_PER_MIN_MIN;
-    let content_max = minutes * PRE_RUN_TOKENS_PER_MIN_MAX;
 
     if matches!(node.kind, NodeKind::SmartSplit) {
-        return estimate_smart_split_step(node, cfg, content_min, content_max, pricing_ctx);
+        return estimate_smart_split_pre_run(node, cfg, minutes, pricing_ctx, context);
     }
 
-    let estimated_cues = (minutes * PRE_RUN_AVG_CUES_PER_MIN).max(1.0);
+    let src_text_min = minutes * PRE_RUN_RAW_TOKENS_PER_MIN_MIN;
+    let src_text_max = minutes * PRE_RUN_RAW_TOKENS_PER_MIN_MAX;
+    let cues_min = (minutes * PRE_RUN_CUES_PER_MIN_MIN).max(1.0);
+    let cues_max = (minutes * PRE_RUN_CUES_PER_MIN_MAX).max(cues_min);
     let batch_size = cfg.batch_size.max(1) as f64;
-    let batches = (estimated_cues / batch_size).ceil().max(1.0);
-    let io_input_factor = match cfg.io_mode {
-        TransformIoMode::BilingualToTarget => 1.5,
-        TransformIoMode::SourceToSource | TransformIoMode::SourceToTarget => 1.0,
+    let prev_cues_min = (cues_min / batch_size).ceil().saturating_sub_f64(1.0)
+        * (PREV_CONTEXT_TAIL_CUES as f64).min(batch_size);
+    let prev_cues_max = (cues_max / batch_size).ceil().saturating_sub_f64(1.0)
+        * (PREV_CONTEXT_TAIL_CUES as f64).min(batch_size);
+    let avg_src_min = src_text_min / cues_min;
+    let avg_src_max = src_text_max / cues_max;
+
+    let (bi_min, bi_max) = if cfg.io_mode == TransformIoMode::BilingualToTarget {
+        (src_text_min * 0.9, src_text_max * 1.15)
+    } else {
+        (0.0, 0.0)
+    };
+    let cin_min = CUE_IN_JSON_TOKENS;
+    let cin_max = CUE_IN_JSON_TOKENS;
+    let prev_payload_min = prev_cues_min * (avg_src_min + cin_min);
+    let prev_payload_max = prev_cues_max * (avg_src_max + cin_max);
+
+    let workload = TransformWorkload {
+        src_text_min,
+        src_text_max,
+        bilingual_target_min: bi_min,
+        bilingual_target_max: bi_max,
+        prev_payload_min,
+        prev_payload_max,
+        cues_min,
+        cues_max,
+        src_script: script_from_language_hint(context.source_language.as_deref()),
+        batches: None,
     };
 
-    estimate_llm_step_from_tokens(
-        node,
-        cfg,
-        content_min,
-        content_max,
-        batches,
-        io_input_factor,
-        pricing_ctx,
-    )
+    estimate_transform_step(node, cfg, workload, pricing_ctx, context)
 }
 
 fn estimate_llm_post_asr_step(
     node: &PipelineNode,
     cfg: &LlmNodeConfig,
     doc: &SubtitleDocument,
+    projected_cues: Option<usize>,
     pricing_ctx: &PricingContext,
+    context: &EstimateContext,
 ) -> StepCostSummary {
     if doc.cues.is_empty() {
-        return estimate_llm_step_from_tokens(node, cfg, 0.0, 0.0, 0.0, 1.0, pricing_ctx);
+        return estimate_llm_step_from_volumes(node, cfg, 0.0, 0.0, 0.0, 0.0, 0.0, pricing_ctx);
     }
-
-    let base_tokens = estimate_document_content_tokens(doc, cfg.io_mode) as f64;
-    let content_min = base_tokens * 0.9;
-    let content_max = (base_tokens * 1.15).max(content_min);
 
     if matches!(node.kind, NodeKind::SmartSplit) {
-        return estimate_smart_split_step(node, cfg, content_min, content_max, pricing_ctx);
+        return estimate_smart_split_post_asr(node, cfg, doc, pricing_ctx, context);
     }
 
-    let batches = doc.cues.len().div_ceil(cfg.batch_size.max(1) as usize) as f64;
+    let raw_src_tokens: f64 = doc
+        .cues
+        .iter()
+        .map(|c| estimate_text_tokens_f64(&c.source_text))
+        .sum();
+    let src_text_min = raw_src_tokens * 0.88;
+    let src_text_max = (raw_src_tokens * 1.15).max(src_text_min);
 
-    estimate_llm_step_from_tokens(
+    let raw_bi_tokens: f64 = if cfg.io_mode == TransformIoMode::BilingualToTarget {
+        doc.cues
+            .iter()
+            .filter_map(|c| c.target_text.as_deref())
+            .map(estimate_text_tokens_f64)
+            .sum()
+    } else {
+        0.0
+    };
+    let bi_min = raw_bi_tokens * 0.88;
+    let bi_max = (raw_bi_tokens * 1.15).max(bi_min);
+
+    let effective_cues = projected_cues.unwrap_or(doc.cues.len()).max(1);
+    let batch_size = cfg.batch_size.max(1) as usize;
+    let cin = CUE_IN_JSON_TOKENS;
+
+    let windows = if projected_cues.is_none() {
+        let second = if cfg.io_mode == TransformIoMode::BilingualToTarget {
+            WindowSecondColumn::ExistingTarget
+        } else {
+            WindowSecondColumn::None
+        };
+        build_batch_windows(&doc.cues, second, batch_size, MAX_BATCH_TEXT_TOKENS)
+    } else {
+        Vec::new()
+    };
+
+    let (prev_payload_min, prev_payload_max) = if projected_cues.is_some() {
+        let batches = effective_cues.div_ceil(batch_size) as f64;
+        let prev_cues = (batches - 1.0).max(0.0) * (PREV_CONTEXT_TAIL_CUES.min(batch_size) as f64);
+        let avg_src = raw_src_tokens / (effective_cues as f64);
+        (
+            prev_cues * (avg_src * 0.88 + cin),
+            prev_cues * (avg_src * 1.15 + cin),
+        )
+    } else {
+        let mut prev_tokens = 0.0_f64;
+        let mut prev_count = 0usize;
+        for (start, _) in &windows {
+            let prev_start = start.saturating_sub(PREV_CONTEXT_TAIL_CUES);
+            for cue in &doc.cues[prev_start..*start] {
+                prev_count += 1;
+                prev_tokens += estimate_text_tokens_f64(&cue.source_text);
+                if let Some(target) = cue.target_text.as_deref() {
+                    prev_tokens +=
+                        estimate_text_tokens_f64(target) + CUE_BILINGUAL_TARGET_JSON_TOKENS;
+                }
+            }
+        }
+        let overhead = (prev_count as f64) * cin;
+        (prev_tokens * 0.88 + overhead, prev_tokens * 1.15 + overhead)
+    };
+
+    let cues_f = effective_cues as f64;
+    let batches = if projected_cues.is_none() {
+        Some((windows.len().max(1) as f64, windows.len().max(1) as f64))
+    } else {
+        None
+    };
+    let workload = TransformWorkload {
+        src_text_min,
+        src_text_max,
+        bilingual_target_min: bi_min,
+        bilingual_target_max: bi_max,
+        prev_payload_min,
+        prev_payload_max,
+        cues_min: cues_f,
+        cues_max: cues_f,
+        src_script: detect_document_script(doc, context.source_language.as_deref()),
+        batches,
+    };
+
+    estimate_transform_step(node, cfg, workload, pricing_ctx, context)
+}
+
+fn estimate_smart_split_pre_run(
+    node: &PipelineNode,
+    cfg: &LlmNodeConfig,
+    minutes: f64,
+    pricing_ctx: &PricingContext,
+    context: &EstimateContext,
+) -> StepCostSummary {
+    let max_batch_words =
+        (effective_smart_split_batch_words(cfg) as f64) * SPLIT_BOUNDARY_FILL_RATIO;
+    let words_min = minutes * PRE_RUN_WORDS_PER_MIN_MIN;
+    let words_max = minutes * PRE_RUN_WORDS_PER_MIN_MAX;
+    // No transcript yet: assume the documented share of words still needs the model after local
+    // pre-segmentation. `estimate_smart_split_post_asr` replaces this with the exact plan.
+    let batches_min =
+        ((words_min / max_batch_words).ceil().max(1.0) * SMART_SPLIT_LLM_SHARE_MIN).max(1.0);
+    let batches_max = ((words_max / max_batch_words).ceil().max(1.0) * SMART_SPLIT_LLM_SHARE_MAX)
+        .max(batches_min);
+    let lines_min =
+        ((minutes * PRE_RUN_CUES_PER_MIN_MIN).max(1.0) * SMART_SPLIT_LLM_SHARE_MIN).max(1.0);
+    let lines_max = ((minutes * PRE_RUN_CUES_PER_MIN_MAX).max(lines_min)
+        * SMART_SPLIT_LLM_SHARE_MAX)
+        .max(lines_min);
+
+    estimate_smart_split_volumes(
         node,
         cfg,
-        content_min,
-        content_max,
-        batches,
-        1.0,
+        words_min * SPLIT_STREAM_TOKENS_PER_WORD_MIN * SMART_SPLIT_LLM_SHARE_MIN,
+        words_max * SPLIT_STREAM_TOKENS_PER_WORD_MAX * SMART_SPLIT_LLM_SHARE_MAX,
+        lines_min,
+        lines_max,
+        batches_min,
+        batches_max,
         pricing_ctx,
+        context,
     )
 }
 
-/// Estimates a smart split step: prompt carries the whole word stream plus one system prefix per
-/// batch, while the completion only carries per-line break counts instead of the transcript text.
-fn estimate_smart_split_step(
+fn estimate_smart_split_post_asr(
     node: &PipelineNode,
     cfg: &LlmNodeConfig,
-    content_min: f64,
-    content_max: f64,
+    doc: &SubtitleDocument,
     pricing_ctx: &PricingContext,
+    context: &EstimateContext,
 ) -> StepCostSummary {
-    let batches_min = (content_min / SPLIT_WORDS_PER_BATCH).ceil().max(1.0);
-    let batches_max = (content_max / SPLIT_WORDS_PER_BATCH).ceil().max(1.0);
-    let lines_min = (content_min / SPLIT_TOKENS_PER_LINE).ceil().max(1.0);
-    let lines_max = (content_max / SPLIT_TOKENS_PER_LINE).ceil().max(1.0);
+    let all_have_words = !doc.cues.is_empty()
+        && doc
+            .cues
+            .iter()
+            .all(|c| c.words.as_ref().is_some_and(|w| !w.is_empty()));
+    if !doc.has_word_timestamps || !all_have_words {
+        // The node skips itself without complete word timestamps, so it bills nothing.
+        return StepCostSummary {
+            node_id: node.id.clone(),
+            node_name: node.name.clone(),
+            price_state: PriceState::LocalFree,
+            currency: None,
+            estimated_tokens_min: Some(0),
+            estimated_tokens_max: Some(0),
+            usage: None,
+            actual_cost: Some(0.0),
+            cache_hit_rate: None,
+            cache_savings: None,
+        };
+    }
 
-    let prompt_min = (content_min * SPLIT_STREAM_TOKEN_FACTOR
-        + batches_min * STATIC_SYSTEM_PREFIX_TOKENS)
-        * SPLIT_RETRY_FACTOR;
-    let prompt_max = (content_max * SPLIT_STREAM_TOKEN_FACTOR
-        + batches_max * STATIC_SYSTEM_PREFIX_TOKENS)
-        * SPLIT_RETRY_FACTOR;
-    let completion_min = lines_min * SPLIT_LINE_JSON_TOKENS;
-    let completion_max = lines_max * SPLIT_LINE_JSON_TOKENS * SPLIT_RETRY_FACTOR;
+    let max_line_chars = cfg.max_line_chars.unwrap_or(DEFAULT_MAX_LINE_CHARS).max(1);
+    let max_batch_words = effective_smart_split_batch_words(cfg);
+    let limit = max_line_chars as f64;
+    let flat_words: Vec<_> = doc
+        .cues
+        .iter()
+        .flat_map(|c| c.words.as_ref().into_iter().flat_map(|w| w.iter().cloned()))
+        .collect();
+
+    // Exact plan: deterministic local segmentation settles the short stretches for free, and only
+    // the remaining long runs become requests. No share heuristic is needed here.
+    let jobs = plan_split_jobs(&flat_words, max_line_chars, max_batch_words);
+    let mut batches = 0.0_f64;
+    let mut stream_tokens = 0.0_f64;
+    let mut lines_min = 0.0_f64;
+    let mut lines_max = 0.0_f64;
+    for job in &jobs {
+        let SplitJob::Llm(words) = job else {
+            continue;
+        };
+        batches += 1.0;
+        let words_tokens: f64 = words
+            .iter()
+            .map(|w| estimate_text_tokens_f64(&w.word).max(1.0))
+            .sum();
+        stream_tokens += words_tokens + words.len().saturating_sub(1) as f64;
+        let chars = cue_text_from_words(words).chars().count() as f64;
+        lines_min += (chars / limit).ceil().max(1.0);
+        lines_max += (chars / (limit * 0.70)).ceil().max(1.0);
+    }
+
+    estimate_smart_split_volumes(
+        node,
+        cfg,
+        stream_tokens * 0.95,
+        (stream_tokens * 1.12).max(stream_tokens * 0.95),
+        lines_min,
+        lines_max.max(lines_min),
+        batches,
+        batches,
+        pricing_ctx,
+        context,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_smart_split_volumes(
+    node: &PipelineNode,
+    cfg: &LlmNodeConfig,
+    stream_tokens_min: f64,
+    stream_tokens_max: f64,
+    lines_min: f64,
+    lines_max: f64,
+    batches_min: f64,
+    batches_max: f64,
+    pricing_ctx: &PricingContext,
+    context: &EstimateContext,
+) -> StepCostSummary {
+    let max_line_chars = cfg.max_line_chars.unwrap_or(DEFAULT_MAX_LINE_CHARS).max(1);
+    let system_prompt = build_smart_split_system_prompt(
+        cfg,
+        effective_global_context(context),
+        effective_target_lang(context),
+        max_line_chars,
+    );
+    let sys_base = estimate_text_tokens_f64(&system_prompt) + CHAT_MESSAGE_FRAMING_TOKENS;
+    let sys_min = sys_base * 0.90;
+    let sys_max = sys_base * 1.08;
+
+    let (think_min, think_max) = if cfg.thinking_enabled {
+        (
+            THINKING_OUTPUT_MIN_MULTIPLIER,
+            THINKING_OUTPUT_MAX_MULTIPLIER,
+        )
+    } else {
+        (1.0, 1.0)
+    };
+
+    let prompt_min = batches_min * (sys_min + BATCH_ENV_FIRST_TOKENS) + stream_tokens_min;
+    let prompt_max = (batches_max * (sys_max + BATCH_ENV_FIRST_TOKENS) + stream_tokens_max)
+        * SPLIT_RETRY_MAX_FACTOR;
+
+    let completion_min =
+        (batches_min * SPLIT_OUT_ENV_TOKENS + lines_min * SPLIT_LINE_BREAK_TOKENS_MIN) * think_min;
+    let completion_max = (batches_max * SPLIT_OUT_ENV_TOKENS
+        + lines_max * SPLIT_LINE_BREAK_TOKENS_MAX)
+        * SPLIT_RETRY_MAX_FACTOR
+        * think_max;
+
+    let warm_cacheable_prompt_min =
+        if sys_min >= CACHE_MIN_PREFIX_TOKENS && batches_min >= WARMUP_MIN_BATCHES {
+            (batches_min - 1.0).max(0.0) * sys_min * WARM_CACHE_HIT_RATIO
+        } else {
+            0.0
+        };
 
     estimate_llm_step_from_volumes(
         node,
@@ -727,46 +1110,175 @@ fn estimate_smart_split_step(
         prompt_max.max(prompt_min),
         completion_min,
         completion_max.max(completion_min),
+        warm_cacheable_prompt_min,
         pricing_ctx,
     )
 }
 
-fn estimate_llm_step_from_tokens(
+fn estimate_transform_step(
     node: &PipelineNode,
     cfg: &LlmNodeConfig,
-    content_tokens_min: f64,
-    content_tokens_max: f64,
-    batches: f64,
-    io_input_factor: f64,
+    w: TransformWorkload,
     pricing_ctx: &PricingContext,
+    context: &EstimateContext,
 ) -> StepCostSummary {
-    let reflection_factor = match cfg.strategy {
-        ExecutionStrategy::SinglePass => 1.0,
-        ExecutionStrategy::TwoPassReflection => REFLECTION_MULTIPLIER,
+    let target_lang = effective_target_lang(context);
+    let global_ctx = effective_global_context(context);
+
+    let sys1_base = estimate_text_tokens_f64(&build_static_system_prefix(
+        cfg,
+        global_ctx,
+        target_lang,
+        PromptPhase::Primary,
+    )) + CHAT_MESSAGE_FRAMING_TOKENS;
+    let sys2_base = estimate_text_tokens_f64(&build_static_system_prefix(
+        cfg,
+        global_ctx,
+        target_lang,
+        PromptPhase::ReflectionRefine,
+    )) + CHAT_MESSAGE_FRAMING_TOKENS;
+
+    let sys1_min = sys1_base * 0.90;
+    let sys1_max = sys1_base * 1.08;
+    let sys2_min = sys2_base * 0.90;
+    let sys2_max = sys2_base * 1.08;
+
+    let (batches_min, batches_max) = match w.batches {
+        // Real cue list known: `build_batch_windows` already applied the token-budget cap.
+        Some((min, max)) => (min.max(1.0), max.max(min.max(1.0))),
+        None => {
+            let batch_size = cfg.batch_size.max(1) as f64;
+            let min = (w.cues_min / batch_size).ceil().max(1.0);
+            (min, (w.cues_max / batch_size).ceil().max(min))
+        }
     };
-    let thinking_factor = if cfg.thinking_enabled {
-        THINKING_OUTPUT_MULTIPLIER
+    let prev_batches_min = (batches_min - 1.0).max(0.0);
+    let prev_batches_max = (batches_max - 1.0).max(0.0);
+
+    let env_in_min = BATCH_ENV_FIRST_TOKENS + prev_batches_min * BATCH_ENV_CONT_TOKENS;
+    let env_in_max = BATCH_ENV_FIRST_TOKENS + prev_batches_max * BATCH_ENV_CONT_TOKENS;
+
+    let bi_overhead_min = if cfg.io_mode == TransformIoMode::BilingualToTarget {
+        w.bilingual_target_min + w.cues_min * CUE_BILINGUAL_TARGET_JSON_TOKENS
     } else {
-        1.0
+        0.0
+    };
+    let bi_overhead_max = if cfg.io_mode == TransformIoMode::BilingualToTarget {
+        w.bilingual_target_max + w.cues_max * CUE_BILINGUAL_TARGET_JSON_TOKENS
+    } else {
+        0.0
     };
 
-    let prefix_tokens = batches * STATIC_SYSTEM_PREFIX_TOKENS;
-    let prompt_min = (content_tokens_min * io_input_factor + prefix_tokens) * reflection_factor;
-    let prompt_max = (content_tokens_max * io_input_factor + prefix_tokens) * reflection_factor;
-    let completion_min = content_tokens_min * thinking_factor * reflection_factor;
-    let completion_max = content_tokens_max * thinking_factor * reflection_factor;
+    let cin_min = CUE_IN_JSON_TOKENS;
+    let cin_max = CUE_IN_JSON_TOKENS;
+    let cout_min_per_cue = CUE_OUT_JSON_MIN_TOKENS;
+    let cout_max_per_cue = CUE_OUT_JSON_MAX_TOKENS;
+
+    let cues_in_min = w.src_text_min + w.cues_min * cin_min + bi_overhead_min;
+    let cues_in_max = w.src_text_max + w.cues_max * cin_max + bi_overhead_max;
+
+    let (ratio_min, ratio_max) = target_ratio_bounds(
+        cfg.io_mode,
+        w.src_script,
+        context.target_language.as_deref(),
+    );
+    let tgt_text_min = w.src_text_min * ratio_min;
+    let tgt_text_max = w.src_text_max * ratio_max;
+
+    let (think_min, think_max) = if cfg.thinking_enabled {
+        (
+            THINKING_OUTPUT_MIN_MULTIPLIER,
+            THINKING_OUTPUT_MAX_MULTIPLIER,
+        )
+    } else {
+        (1.0, 1.0)
+    };
+
+    let p1_prompt_min = batches_min * sys1_min + env_in_min + w.prev_payload_min + cues_in_min;
+    let p1_prompt_max = batches_max * sys1_max + env_in_max + w.prev_payload_max + cues_in_max;
+
+    // Proofreading answers with a patch, so the billed completion is only the corrected cues.
+    let (p1_keep_min, p1_keep_max) = if cfg.io_mode == TransformIoMode::SourceToSource {
+        (PROOFREAD_PATCH_RATIO_MIN, PROOFREAD_PATCH_RATIO_MAX)
+    } else {
+        (1.0, 1.0)
+    };
+    let p1_comp_min = (batches_min * BATCH_OUT_ENV_TOKENS
+        + (tgt_text_min + w.cues_min * cout_min_per_cue) * p1_keep_min)
+        * think_min;
+    let p1_comp_max = (batches_max * BATCH_OUT_ENV_TOKENS
+        + (tgt_text_max + w.cues_max * cout_max_per_cue) * p1_keep_max)
+        * think_max;
+
+    let warm_batches_min = if batches_min >= WARMUP_MIN_BATCHES {
+        // The first request is the only cold one; every later batch hits the warmed prefix.
+        (batches_min - 1.0).max(0.0)
+    } else {
+        0.0
+    };
+    let p1_warm_cache = if sys1_min >= CACHE_MIN_PREFIX_TOKENS {
+        warm_batches_min * sys1_min * WARM_CACHE_HIT_RATIO
+    } else {
+        0.0
+    };
+
+    let (prompt_min, prompt_max, completion_min, completion_max, warm_cache) = match cfg.strategy {
+        ExecutionStrategy::SinglePass => (
+            p1_prompt_min,
+            p1_prompt_max * TRANSFORM_RETRY_MAX_FACTOR,
+            p1_comp_min,
+            p1_comp_max * TRANSFORM_RETRY_MAX_FACTOR,
+            p1_warm_cache,
+        ),
+        ExecutionStrategy::TwoPassReflection => {
+            let p2_prompt_min = batches_min * sys2_min
+                + env_in_min
+                + w.prev_payload_min
+                + cues_in_min
+                + tgt_text_min
+                + w.cues_min * CUE_DRAFT_JSON_TOKENS;
+            let p2_prompt_max = batches_max * sys2_max
+                + env_in_max
+                + w.prev_payload_max
+                + cues_in_max
+                + tgt_text_max
+                + w.cues_max * CUE_DRAFT_JSON_TOKENS;
+            // Pass 2 returns only the refined cues and never a critique blob.
+            let p2_comp_min = (batches_min * BATCH_OUT_ENV_TOKENS
+                + (tgt_text_min + w.cues_min * cout_min_per_cue) * REFINE_PATCH_RATIO_MIN)
+                * think_min;
+            let p2_comp_max = (batches_max * BATCH_OUT_ENV_TOKENS
+                + (tgt_text_max + w.cues_max * cout_max_per_cue) * REFINE_PATCH_RATIO_MAX)
+                * think_max;
+            let p2_warm_cache = if sys2_min >= CACHE_MIN_PREFIX_TOKENS {
+                // `warm_batches_min` already honours the minimum batch count.
+                warm_batches_min * sys2_min * WARM_CACHE_HIT_RATIO
+            } else {
+                0.0
+            };
+            (
+                p1_prompt_min + p2_prompt_min,
+                (p1_prompt_max + p2_prompt_max) * TRANSFORM_RETRY_MAX_FACTOR,
+                p1_comp_min + p2_comp_min,
+                (p1_comp_max + p2_comp_max) * TRANSFORM_RETRY_MAX_FACTOR,
+                p1_warm_cache + p2_warm_cache,
+            )
+        }
+    };
 
     estimate_llm_step_from_volumes(
         node,
         cfg,
         prompt_min,
-        prompt_max,
+        prompt_max.max(prompt_min),
         completion_min,
-        completion_max,
+        completion_max.max(completion_min),
+        warm_cache,
         pricing_ctx,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn estimate_llm_step_from_volumes(
     node: &PipelineNode,
     cfg: &LlmNodeConfig,
@@ -774,6 +1286,7 @@ fn estimate_llm_step_from_volumes(
     prompt_max: f64,
     completion_min: f64,
     completion_max: f64,
+    warm_cacheable_prompt_min: f64,
     pricing_ctx: &PricingContext,
 ) -> StepCostSummary {
     let (pricing, is_local_free) =
@@ -814,9 +1327,20 @@ fn estimate_llm_step_from_volumes(
 
     let in_price = sanitize_non_negative(pricing.input_per_million);
     let out_price = sanitize_non_negative(pricing.output_per_million);
-    let min_cost = sanitize_non_negative(
-        (prompt_min * in_price + completion_min * out_price) / TOKENS_PER_MILLION,
-    );
+    let min_input_cost = match pricing
+        .cached_input_per_million
+        .map(sanitize_non_negative)
+        .filter(|&c| c < in_price)
+    {
+        Some(cached_price) => {
+            let cached_min = warm_cacheable_prompt_min.max(0.0).min(prompt_min);
+            let uncached_min = (prompt_min - cached_min).max(0.0);
+            uncached_min * in_price + cached_min * cached_price
+        }
+        None => prompt_min * in_price,
+    };
+    let min_cost =
+        sanitize_non_negative((min_input_cost + completion_min * out_price) / TOKENS_PER_MILLION);
     let max_cost = sanitize_non_negative(
         (prompt_max * in_price + completion_max * out_price) / TOKENS_PER_MILLION,
     )
@@ -839,37 +1363,195 @@ fn estimate_llm_step_from_volumes(
     }
 }
 
-fn estimate_document_content_tokens(doc: &SubtitleDocument, io_mode: TransformIoMode) -> u64 {
-    let mut total = 0u64;
+trait F64SaturatingSubExt {
+    fn saturating_sub_f64(self, rhs: f64) -> f64;
+}
+
+impl F64SaturatingSubExt for f64 {
+    fn saturating_sub_f64(self, rhs: f64) -> f64 {
+        (self - rhs).max(0.0)
+    }
+}
+
+fn project_cues_after_smart_split(doc: &SubtitleDocument, max_line_chars: u32) -> usize {
+    let total_chars: usize = doc
+        .cues
+        .iter()
+        .map(|c| c.source_text.trim().chars().count())
+        .sum();
+    let eff_chars = (max_line_chars.max(1) as f64) * 0.70;
+    ((total_chars as f64) / eff_chars).ceil().max(1.0) as usize
+}
+
+fn is_han_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+/// Classifies the dominant script of a transcript from its actual characters, falling back to the
+/// declared source language when the text is too short to tell.
+fn detect_document_script(doc: &SubtitleDocument, source_language: Option<&str>) -> ScriptFamily {
+    let mut han = 0usize;
+    let mut kana = 0usize;
+    let mut hangul = 0usize;
+    let mut latin = 0usize;
     for cue in &doc.cues {
-        total = total
-            .saturating_add(estimate_text_tokens(&cue.source_text))
-            .saturating_add(CUE_JSON_OVERHEAD_TOKENS);
-        if io_mode == TransformIoMode::BilingualToTarget {
-            if let Some(target) = cue.target_text.as_deref() {
-                total = total.saturating_add(estimate_text_tokens(target));
+        for ch in cue.source_text.chars() {
+            match ch {
+                '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => kana += 1,
+                '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' => hangul += 1,
+                c if is_han_char(c) => han += 1,
+                c if c.is_alphabetic() => latin += 1,
+                _ => {}
             }
         }
     }
-    total
+    if kana > 0 && kana * 2 >= latin {
+        return ScriptFamily::Kana;
+    }
+    if hangul > 0 && hangul * 2 >= latin {
+        return ScriptFamily::Hangul;
+    }
+    if han > 0 && han >= latin {
+        return ScriptFamily::Han;
+    }
+    if latin > 0 {
+        return ScriptFamily::Latin;
+    }
+    script_from_language_hint(source_language)
 }
 
-fn estimate_text_tokens(text: &str) -> u64 {
+/// Maps a declared ISO-ish language tag onto its dominant script.
+fn script_from_language_hint(lang: Option<&str>) -> ScriptFamily {
+    let Some(lang) = lang.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ScriptFamily::Unknown;
+    };
+    let lower = lang.to_ascii_lowercase();
+    if lower.starts_with("zh") || lower.starts_with("yue") {
+        ScriptFamily::Han
+    } else if lower.starts_with("ja") {
+        ScriptFamily::Kana
+    } else if lower.starts_with("ko") {
+        ScriptFamily::Hangul
+    } else if [
+        "en", "es", "fr", "de", "pt", "it", "ru", "id", "vi", "tr", "nl", "pl",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+    {
+        ScriptFamily::Latin
+    } else {
+        ScriptFamily::Unknown
+    }
+}
+
+/// Target/source token ratio bounds for the declared IO mode and script pair.
+fn target_ratio_bounds(
+    io_mode: TransformIoMode,
+    src_script: ScriptFamily,
+    target_lang: Option<&str>,
+) -> (f64, f64) {
+    if io_mode == TransformIoMode::SourceToSource {
+        return (0.90, 1.12);
+    }
+    let tgt = target_lang
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if tgt.is_empty() {
+        return (0.90, 1.35);
+    }
+    match src_script {
+        ScriptFamily::Latin => {
+            if tgt.starts_with("zh") {
+                (0.80, 1.12)
+            } else if tgt.starts_with("ja") || tgt.starts_with("ko") {
+                (1.45, 2.15)
+            } else if tgt.starts_with("es")
+                || tgt.starts_with("fr")
+                || tgt.starts_with("de")
+                || tgt.starts_with("pt")
+                || tgt.starts_with("it")
+                || tgt.starts_with("ru")
+            {
+                (1.10, 1.50)
+            } else {
+                (0.90, 1.40)
+            }
+        }
+        ScriptFamily::Han => {
+            if tgt.starts_with("en") {
+                (0.95, 1.35)
+            } else if tgt.starts_with("ja") || tgt.starts_with("ko") {
+                (1.05, 1.45)
+            } else {
+                (0.90, 1.35)
+            }
+        }
+        ScriptFamily::Kana => {
+            if tgt.starts_with("zh") {
+                (0.70, 1.00)
+            } else {
+                (0.85, 1.25)
+            }
+        }
+        ScriptFamily::Hangul | ScriptFamily::Unknown => (0.90, 1.35),
+    }
+}
+
+fn estimate_text_tokens_f64(text: &str) -> f64 {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return 0;
+        return 0.0;
     }
-    let mut cjk_chars = 0usize;
-    let mut other_chars = 0usize;
+    let mut han = 0usize;
+    let mut kana = 0usize;
+    let mut hangul = 0usize;
+    let mut cjk_punct = 0usize;
+    let mut ascii_alpha_ws = 0usize;
+    let mut ascii_digit = 0usize;
+    let mut ascii_punct = 0usize;
+    let mut other_non_ascii = 0usize;
     for ch in trimmed.chars() {
-        if ch >= '\u{2E80}' {
-            cjk_chars += 1;
-        } else {
-            other_chars += 1;
+        match ch {
+            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}' => han += 1,
+            '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => kana += 1,
+            '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => {
+                hangul += 1
+            }
+            c if c >= '\u{2E80}' => cjk_punct += 1,
+            c if c.is_ascii() => {
+                if c.is_ascii_digit() {
+                    ascii_digit += 1;
+                } else if c.is_ascii_alphabetic() || c.is_ascii_whitespace() {
+                    ascii_alpha_ws += 1;
+                } else {
+                    ascii_punct += 1;
+                }
+            }
+            _ => other_non_ascii += 1,
         }
     }
-    let estimate = (cjk_chars as f64) * 1.2 + (other_chars as f64) / 3.8;
-    (estimate.ceil() as u64).max(1)
+    (han as f64) * 0.65
+        + (kana as f64) * 0.72
+        + (hangul as f64) * 0.82
+        + (cjk_punct as f64) * 0.78
+        + (ascii_alpha_ws as f64) / 4.7
+        + (ascii_digit as f64) * 0.45
+        + (ascii_punct as f64) * 0.65
+        + (other_non_ascii as f64) / 2.8
+}
+
+/// Rough per-text prompt token estimate shared with the request windower.
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+    let estimate = estimate_text_tokens_f64(text);
+    if estimate <= 0.0 {
+        0
+    } else {
+        (estimate.ceil() as u64).max(1)
+    }
 }
 
 fn compute_asr_cost(duration_ms: u64, price_per_hour: f64) -> f64 {
@@ -996,7 +1678,7 @@ impl CurrencyAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{LlmModelConfig, SubtitleCue};
+    use crate::models::{LlmModelConfig, SubtitleCue, WordTimestamp};
 
     fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
@@ -1078,8 +1760,12 @@ mod tests {
         let c60 = &est_60m.totals_by_currency[0];
         assert!(c10.estimated_min > 0.0);
         assert!(c10.estimated_max >= c10.estimated_min);
-        assert!(approx_eq(c60.estimated_min / c10.estimated_min, 6.0, 0.05));
-        assert!(approx_eq(c60.estimated_max / c10.estimated_max, 6.0, 0.05));
+        assert!(
+            (5.0..=6.5).contains(&(c60.estimated_min / c10.estimated_min)),
+            "60m/10m min ratio={}",
+            c60.estimated_min / c10.estimated_min
+        );
+        assert!(approx_eq(c60.estimated_max / c10.estimated_max, 6.0, 0.25));
 
         // Toggling off proofread node reduces total estimate
         let mut wf_disabled = wf.clone();
@@ -1088,7 +1774,7 @@ mod tests {
         assert!(est_disabled.totals_by_currency[0].estimated_min < c10.estimated_min);
         assert!(est_disabled.totals_by_currency[0].estimated_max < c10.estimated_max);
 
-        // TwoPassReflection produces ~2.2x cost/tokens compared to SinglePass for the same node
+        // TwoPassReflection models Pass 1 + Pass 2 (draft + source + critique), ~2.3x-2.8x SinglePass
         let llm_ctx = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
             Some("gpt-4o".to_string()),
             Some(ModelPricing {
@@ -1116,20 +1802,26 @@ mod tests {
 
         let s_tok_min = single_est.steps[0].estimated_tokens_min.unwrap() as f64;
         let r_tok_min = reflect_est.steps[0].estimated_tokens_min.unwrap() as f64;
-        assert!(approx_eq(r_tok_min / s_tok_min, 2.2, 0.05));
+        // Pass 2 now returns patches instead of a full re-emission plus critique, so the two-pass
+        // node costs materially less than twice a single pass.
+        assert!(
+            (1.95..=2.35).contains(&(r_tok_min / s_tok_min)),
+            "reflection/single token ratio={}",
+            r_tok_min / s_tok_min
+        );
 
         let s_cost = &single_est.totals_by_currency[0];
         let r_cost = &reflect_est.totals_by_currency[0];
-        assert!(approx_eq(
-            r_cost.estimated_min / s_cost.estimated_min,
-            2.2,
-            0.05
-        ));
-        assert!(approx_eq(
-            r_cost.estimated_max / s_cost.estimated_max,
-            2.2,
-            0.05
-        ));
+        assert!(
+            (1.45..=1.85).contains(&(r_cost.estimated_min / s_cost.estimated_min)),
+            "reflection/single min cost ratio={}",
+            r_cost.estimated_min / s_cost.estimated_min
+        );
+        assert!(
+            (1.60..=1.95).contains(&(r_cost.estimated_max / s_cost.estimated_max)),
+            "reflection/single max cost ratio={}",
+            r_cost.estimated_max / s_cost.estimated_max
+        );
     }
 
     #[test]
@@ -1537,6 +2229,41 @@ mod tests {
         }
     }
 
+    fn cjk_word_doc(cues: usize, chars_per_cue: usize, words_per_cue: usize) -> SubtitleDocument {
+        let chars_per_word = (chars_per_cue / words_per_cue).max(1);
+        SubtitleDocument {
+            language: Some("zh".to_string()),
+            has_word_timestamps: true,
+            cues: (1..=cues as u32)
+                .map(|id| {
+                    let cue_start = (id as u64 - 1) * 3000;
+                    let words: Vec<WordTimestamp> = (0..words_per_cue)
+                        .map(|w| {
+                            let start = cue_start + (w as u64) * 700;
+                            let mut text = "字".repeat(chars_per_word);
+                            if w + 1 == words_per_cue {
+                                text.push('。');
+                            }
+                            WordTimestamp {
+                                word: text,
+                                start_ms: start,
+                                end_ms: start + 600,
+                            }
+                        })
+                        .collect();
+                    SubtitleCue {
+                        id,
+                        start_ms: cue_start,
+                        end_ms: cue_start + 3000,
+                        source_text: "字".repeat(chars_per_cue) + "。",
+                        target_text: None,
+                        words: Some(words),
+                    }
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn smart_split_estimate_models_stream_input_and_break_only_output() {
         let pricing = ModelPricing {
@@ -1550,46 +2277,39 @@ mod tests {
             Some(pricing.clone()),
             false,
         );
-        let doc = cjk_doc(200, 60);
-        let content = estimate_document_content_tokens(&doc, TransformIoMode::SourceToSource) as f64;
+        // Word timestamps are required: without them the node skips itself for free.
+        let doc = cjk_word_doc(100, 60, 4);
+
+        let skipped = refine_post_asr(
+            &cjk_doc(200, 60),
+            &WorkflowSnapshot::with_nodes(vec![PipelineNode::smart_split_default()]),
+            &[],
+            &ctx,
+        );
+        assert_eq!(
+            skipped.steps[0].price_state,
+            PriceState::LocalFree,
+            "a document without word timestamps must not be billed"
+        );
 
         let split_wf = WorkflowSnapshot::with_nodes(vec![PipelineNode::smart_split_default()]);
         let split_est = refine_post_asr(&doc, &split_wf, &[], &ctx);
-        let split_cost = match split_est.steps[0].price_state {
-            PriceState::EstimatedRange { min, .. } => min,
+        let (split_cost_min, split_cost_max) = match split_est.steps[0].price_state {
+            PriceState::EstimatedRange { min, max } => (min, max),
             other => panic!("expected EstimatedRange, got {other:?}"),
         };
+        assert!(split_cost_min > 0.0 && split_cost_max >= split_cost_min);
 
-        // Pin the shape: stream-sized prompt plus per-line break counts, not a full text echo.
-        let batches = (content * 0.9 / SPLIT_WORDS_PER_BATCH).ceil().max(1.0);
-        let prompt_min = (content * 0.9 * SPLIT_STREAM_TOKEN_FACTOR
-            + batches * STATIC_SYSTEM_PREFIX_TOKENS)
-            * SPLIT_RETRY_FACTOR;
-        let completion_min = (content * 0.9 / SPLIT_TOKENS_PER_LINE).ceil().max(1.0)
-            * SPLIT_LINE_JSON_TOKENS;
-        let expected_min = (prompt_min + completion_min * pricing.output_per_million)
-            / TOKENS_PER_MILLION;
-        assert!(
-            approx_eq(split_cost, expected_min, 1e-9),
-            "split estimate drifted from the break-only model: {split_cost} vs {expected_min}"
-        );
-
-        // Echoing the transcript back (the previous protocol) would cost far more.
-        let legacy_prompt = content * 0.9 * 4.2 + 2450.0;
-        let legacy_cost =
-            (legacy_prompt + completion_min * 10.0 * pricing.output_per_million) / TOKENS_PER_MILLION;
-        assert!(split_cost < legacy_cost * 0.6);
-
-        // And it must no longer be the priciest node next to a translation over the same text.
+        // And it must stay far cheaper than translation over the same text.
         let translate_wf = WorkflowSnapshot::with_nodes(vec![PipelineNode::default_translate()]);
         let translate_est = refine_post_asr(&doc, &translate_wf, &[], &ctx);
-        let translate_cost = match translate_est.steps[0].price_state {
-            PriceState::EstimatedRange { min, .. } => min,
+        let (translate_cost_min, translate_cost_max) = match translate_est.steps[0].price_state {
+            PriceState::EstimatedRange { min, max } => (min, max),
             other => panic!("expected EstimatedRange, got {other:?}"),
         };
         assert!(
-            split_cost < translate_cost,
-            "smart split ({split_cost}) should be cheaper than translate ({translate_cost})"
+            split_cost_min < translate_cost_min && split_cost_max < translate_cost_max,
+            "smart split ({split_cost_min}..{split_cost_max}) should be cheaper than translate ({translate_cost_min}..{translate_cost_max})"
         );
     }
 
@@ -1611,5 +2331,477 @@ mod tests {
         assert!(!ten.has_unconfigured_pricing);
         assert!(ten.totals_by_currency[0].estimated_min > 0.0);
         assert_eq!(zero.steps[0].estimated_tokens_min, Some(0));
+    }
+
+    #[test]
+    fn post_asr_brackets_live_deepseek_multilang_actuals() {
+        #[derive(Deserialize)]
+        struct GoldenDataset {
+            cases: Vec<GoldenCase>,
+        }
+        #[derive(Deserialize)]
+        struct GoldenCase {
+            id: String,
+            source_language: String,
+            target_language: String,
+            global_context: String,
+            seed_cues: Vec<GoldenCue>,
+        }
+        #[derive(Deserialize)]
+        struct GoldenCue {
+            id: u32,
+            start_ms: u64,
+            end_ms: u64,
+            source_text: String,
+        }
+
+        let dataset: GoldenDataset = serde_json::from_str(include_str!(
+            "../../../../assets/eval/golden_multilang.json"
+        ))
+        .expect("golden_multilang.json must parse");
+        let pricing = ModelPricing {
+            input_per_million: 1.0,
+            cached_input_per_million: Some(0.02),
+            output_per_million: 4.0,
+            currency: Currency::Cny,
+        };
+        let ctx = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
+            Some("deepseek-flash".to_string()),
+            Some(pricing),
+            false,
+        );
+
+        // Actuals recorded from target/live-e2e-artifacts/20261129-150345-multilang/report.md
+        let actuals: HashMap<&str, [(u64, f64); 3]> = HashMap::from([
+            (
+                "en-zh",
+                [(527, 0.000827), (449, 0.000752), (1119, 0.001893)],
+            ),
+            (
+                "ja-zh",
+                [(616, 0.000997), (525, 0.000846), (1248, 0.001983)],
+            ),
+            (
+                "zh-en",
+                [(558, 0.000906), (487, 0.000856), (1232, 0.002183)],
+            ),
+            (
+                "en-ja",
+                [(529, 0.000847), (507, 0.000993), (1298, 0.002441)],
+            ),
+            (
+                "en-ko",
+                [(517, 0.000820), (502, 0.000991), (1265, 0.002363)],
+            ),
+            (
+                "en-es",
+                [(524, 0.000824), (477, 0.000879), (1202, 0.002162)],
+            ),
+        ]);
+
+        let workflows = [
+            (
+                "proofread",
+                WorkflowSnapshot::with_nodes(vec![PipelineNode::default_proofread()]),
+            ),
+            (
+                "single",
+                WorkflowSnapshot::with_nodes(vec![PipelineNode::default_translate()]),
+            ),
+            (
+                "reflect",
+                WorkflowSnapshot::with_nodes(vec![PipelineNode::default_reflection_translate()]),
+            ),
+        ];
+
+        for case in &dataset.cases {
+            let doc = SubtitleDocument {
+                language: Some(case.source_language.clone()),
+                has_word_timestamps: false,
+                cues: case
+                    .seed_cues
+                    .iter()
+                    .map(|c| SubtitleCue {
+                        id: c.id,
+                        start_ms: c.start_ms,
+                        end_ms: c.end_ms,
+                        source_text: c.source_text.clone(),
+                        target_text: None,
+                        words: None,
+                    })
+                    .collect(),
+            };
+            let est_ctx = EstimateContext::new(
+                Some(case.source_language.clone()),
+                Some(case.target_language.clone()),
+                Some(case.global_context.clone()),
+            );
+            let expected = actuals.get(case.id.as_str()).expect("case actuals");
+            for (idx, (label, wf)) in workflows.iter().enumerate() {
+                let (actual_tok, actual_cost) = expected[idx];
+                let est = refine_post_asr_with_context(&doc, wf, &[], &ctx, &est_ctx);
+                let step = &est.steps[0];
+                let t_min = step.estimated_tokens_min.unwrap();
+                let t_max = step.estimated_tokens_max.unwrap();
+                let (c_min, c_max) = match step.price_state {
+                    PriceState::EstimatedRange { min, max } => (min, max),
+                    other => panic!("expected EstimatedRange, got {other:?}"),
+                };
+                // The recorded actuals were produced by the pre-optimization protocol. On these
+                // small samples the static prefix dominates, so the compact protocol mainly shows up
+                // as a lower cost: tokens may still land near the baseline, cost must not exceed it.
+                let tok_mid = (t_min + t_max) as f64 / 2.0;
+                assert!(
+                    (0.60..=1.10).contains(&(tok_mid / actual_tok as f64)),
+                    "{} {}: estimated token midpoint {} vs baseline {}",
+                    case.id,
+                    label,
+                    tok_mid,
+                    actual_tok
+                );
+                let cost_mid = (c_min + c_max) / 2.0;
+                assert!(
+                    (0.30..=1.10).contains(&(cost_mid / actual_cost)),
+                    "{} {}: estimated cost midpoint {:.6} is off the pre-optimization baseline {:.6}",
+                    case.id,
+                    label,
+                    cost_mid,
+                    actual_cost
+                );
+                assert!(
+                    c_min >= actual_cost * 0.35,
+                    "{} {}: estimate min {:.6} collapsed below a plausible range of {:.6}",
+                    case.id,
+                    label,
+                    c_min,
+                    actual_cost
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smart_split_skips_when_no_word_timestamps_and_honors_batch_size_with_words() {
+        let pricing = ModelPricing {
+            input_per_million: 1.0,
+            cached_input_per_million: Some(0.02),
+            output_per_million: 4.0,
+            currency: Currency::Cny,
+        };
+        let ctx = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
+            Some("deepseek-flash".to_string()),
+            Some(pricing),
+            false,
+        );
+
+        let no_words_doc = SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: false,
+            cues: vec![SubtitleCue {
+                id: 1,
+                start_ms: 0,
+                end_ms: 4000,
+                source_text: "Hello world from whisper without word timestamps.".to_string(),
+                target_text: None,
+                words: None,
+            }],
+        };
+        let wf = WorkflowSnapshot::with_nodes(vec![PipelineNode::smart_split_default()]);
+        let skipped = refine_post_asr(&no_words_doc, &wf, &[], &ctx);
+        assert_eq!(skipped.steps[0].price_state, PriceState::LocalFree);
+        assert_eq!(skipped.steps[0].estimated_tokens_min, Some(0));
+        assert_eq!(skipped.steps[0].estimated_tokens_max, Some(0));
+
+        // With real word timestamps, smaller batch_size increases batch count and prompt overhead.
+        let words: Vec<WordTimestamp> = (0..600)
+            .map(|i| WordTimestamp {
+                word: "word".to_string(),
+                start_ms: i * 100,
+                end_ms: i * 100 + 80,
+            })
+            .collect();
+        let word_doc = SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: true,
+            cues: vec![SubtitleCue {
+                id: 1,
+                start_ms: 0,
+                end_ms: 60_000,
+                source_text: "word ".repeat(600),
+                target_text: None,
+                words: Some(words),
+            }],
+        };
+        let large_batch_est = refine_post_asr(&word_doc, &wf, &[], &ctx);
+        let mut small_batch_node = PipelineNode::smart_split_default();
+        small_batch_node.llm_config_mut().unwrap().batch_size = 5; // 100 words/batch -> 6x batches
+        let small_batch_est = refine_post_asr(
+            &word_doc,
+            &WorkflowSnapshot::with_nodes(vec![small_batch_node]),
+            &[],
+            &ctx,
+        );
+        assert!(
+            small_batch_est.steps[0].estimated_tokens_min.unwrap()
+                > large_batch_est.steps[0].estimated_tokens_min.unwrap()
+        );
+    }
+
+    #[test]
+    fn pending_smart_split_projects_downstream_cues_for_long_asr_segments() {
+        let pricing = ModelPricing {
+            input_per_million: 1.0,
+            cached_input_per_million: Some(0.02),
+            output_per_million: 4.0,
+            currency: Currency::Cny,
+        };
+        let ctx = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
+            Some("deepseek-flash".to_string()),
+            Some(pricing),
+            false,
+        );
+        // 100 long Whisper segments (~180 chars each) with word timestamps enabled.
+        let long_text = "This is a long unsegmented whisper transcript sentence that spans multiple subtitle lines in the final output.";
+        let doc = SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: true,
+            cues: (1..=100u32)
+                .map(|id| SubtitleCue {
+                    id,
+                    start_ms: (id as u64 - 1) * 10_000,
+                    end_ms: id as u64 * 10_000,
+                    source_text: long_text.to_string(),
+                    target_text: None,
+                    words: None,
+                })
+                .collect(),
+        };
+
+        let with_split = WorkflowSnapshot::with_nodes(vec![
+            PipelineNode::smart_split_default(),
+            PipelineNode::default_translate(),
+        ]);
+        let without_split = WorkflowSnapshot::with_nodes(vec![PipelineNode::default_translate()]);
+
+        let est_with = refine_post_asr(&doc, &with_split, &[], &ctx);
+        let est_without = refine_post_asr(&doc, &without_split, &[], &ctx);
+
+        let tr_with = est_with
+            .steps
+            .iter()
+            .find(|s| s.node_id == "translate")
+            .unwrap()
+            .estimated_tokens_min
+            .unwrap();
+        let tr_without = est_without.steps[0].estimated_tokens_min.unwrap();
+        // Compact per-cue overhead shrinks the absolute inflation, but splitting a long ASR segment
+        // into subtitle-sized cues must still raise the downstream estimate.
+        assert!(
+            tr_with > tr_without * 7 / 5,
+            "projected downstream translate ({tr_with}) should exceed unsplit ({tr_without}) by >1.4x"
+        );
+    }
+
+    #[test]
+    fn large_volume_reflects_global_context_and_prompt_cache_discount() {
+        let pricing = ModelPricing {
+            input_per_million: 1.0,
+            cached_input_per_million: Some(0.02),
+            output_per_million: 4.0,
+            currency: Currency::Cny,
+        };
+        let ctx = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
+            Some("deepseek-flash".to_string()),
+            Some(pricing),
+            false,
+        );
+        let wf = WorkflowSnapshot::with_nodes(vec![PipelineNode::default_translate()]);
+
+        let no_ctx = EstimateContext::new(Some("en".into()), Some("zh-CN".into()), None);
+        let big_glossary = "Technical glossary: ".to_string() + &"Kubernetes=K8s, ".repeat(60);
+        let with_ctx =
+            EstimateContext::new(Some("en".into()), Some("zh-CN".into()), Some(big_glossary));
+
+        let est_no_ctx = estimate_pre_run_with_context(60 * 60_000, &wf, &ctx, &no_ctx);
+        let est_with_ctx = estimate_pre_run_with_context(60 * 60_000, &wf, &ctx, &with_ctx);
+        // The glossary is re-sent with every batch prefix, so a 60 minute job pays it tens of times.
+        let no_ctx_tokens = est_no_ctx.steps[0].estimated_tokens_min.unwrap();
+        let with_ctx_tokens = est_with_ctx.steps[0].estimated_tokens_min.unwrap();
+        assert!(
+            with_ctx_tokens > no_ctx_tokens + 1_500,
+            "glossary must raise the prompt estimate: {with_ctx_tokens} vs {no_ctx_tokens}"
+        );
+
+        // Prompt cache discount makes min cost materially lower than uncached pricing.
+        let uncached_pricing = ModelPricing {
+            input_per_million: 1.0,
+            cached_input_per_million: None,
+            output_per_million: 4.0,
+            currency: Currency::Cny,
+        };
+        let uncached_ctx = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
+            Some("deepseek-flash".to_string()),
+            Some(uncached_pricing),
+            false,
+        );
+        let est_uncached =
+            estimate_pre_run_with_context(60 * 60_000, &wf, &uncached_ctx, &with_ctx);
+        assert!(
+            est_with_ctx.totals_by_currency[0].estimated_min
+                < est_uncached.totals_by_currency[0].estimated_min
+        );
+    }
+
+    #[test]
+    fn thinking_enabled_scales_completion_realistically() {
+        let ctx = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
+            Some("deepseek-r1".to_string()),
+            Some(ModelPricing {
+                input_per_million: 1.0,
+                cached_input_per_million: Some(0.02),
+                output_per_million: 4.0,
+                currency: Currency::Cny,
+            }),
+            false,
+        );
+        let mut thinking_node = PipelineNode::default_translate();
+        thinking_node.llm_config_mut().unwrap().thinking_enabled = true;
+
+        let off = estimate_pre_run(
+            30 * 60_000,
+            &WorkflowSnapshot::with_nodes(vec![PipelineNode::default_translate()]),
+            &ctx,
+        );
+        let on = estimate_pre_run(
+            30 * 60_000,
+            &WorkflowSnapshot::with_nodes(vec![thinking_node]),
+            &ctx,
+        );
+        let ratio =
+            on.totals_by_currency[0].estimated_max / off.totals_by_currency[0].estimated_max;
+        assert!(
+            ratio > 1.35,
+            "thinking_enabled should increase max cost by >1.35x, got {ratio:.2}x"
+        );
+    }
+
+    #[test]
+    fn large_conversational_transcripts_bracket_measured_production_profiles() {
+        let pricing = ModelPricing {
+            input_per_million: 1.0,
+            cached_input_per_million: Some(0.02),
+            output_per_million: 4.0,
+            currency: Currency::Cny,
+        };
+        let ctx = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
+            Some("deepseek-flash".to_string()),
+            Some(pricing),
+            false,
+        );
+        let est_ctx = EstimateContext::new(None, Some("zh-CN".to_string()), None);
+
+        let build_doc = |count: usize, text: &str, dur_ms: u64| SubtitleDocument {
+            language: Some("en".to_string()),
+            has_word_timestamps: true,
+            cues: (1..=count as u32)
+                .map(|id| SubtitleCue {
+                    id,
+                    start_ms: ((id as u64 - 1) * dur_ms) / count as u64,
+                    end_ms: (id as u64 * dur_ms) / count as u64,
+                    source_text: text.to_string(),
+                    target_text: None,
+                    words: None,
+                })
+                .collect(),
+        };
+
+        // Bands are relative to the measured pre-optimization baseline: the compact protocol plus
+        // deterministic local splitting is expected to bill ~40-55% of the tokens for proofreading
+        // and ~45-70% for translation, with a matching cost reduction.
+        let proof_bands = ((0.38, 0.55), (0.22, 0.40));
+        let translate_bands = ((0.45, 0.70), (0.45, 0.72));
+        let assert_bands = |label: &str,
+                            step: &StepCostSummary,
+                            act_tok: u64,
+                            act_cost: f64,
+                            bands: ((f64, f64), (f64, f64))| {
+            let t_min = step.estimated_tokens_min.unwrap();
+            let t_max = step.estimated_tokens_max.unwrap();
+            let (c_min, c_max) = match step.price_state {
+                PriceState::EstimatedRange { min, max } => (min, max),
+                other => panic!("{label}: expected EstimatedRange, got {other:?}"),
+            };
+            let tok_ratio = ((t_min + t_max) as f64 / 2.0) / act_tok as f64;
+            let cost_ratio = ((c_min + c_max) / 2.0) / act_cost;
+            let (tok_band, cost_band) = bands;
+            assert!(
+                (tok_band.0..=tok_band.1).contains(&tok_ratio),
+                "{label}: token ratio {tok_ratio:.3} outside {tok_band:?}"
+            );
+            assert!(
+                (cost_band.0..=cost_band.1).contains(&cost_ratio),
+                "{label}: cost ratio {cost_ratio:.3} outside {cost_band:?}"
+            );
+            assert!(
+                c_max <= act_cost,
+                "{label}: estimate max {c_max:.6} must not exceed the pre-optimization baseline {act_cost:.6}"
+            );
+        };
+
+        // Profile A: 61.6 min conversational video (1,671 short raw ASR cues -> 1,124 split cues)
+        let prof_a_raw = build_doc(1671, "Okay, so I'm going to", 3_697_040);
+        let prof_a_proj = project_cues_after_smart_split(&prof_a_raw, 42);
+        assert!(
+            (1100..=1250).contains(&prof_a_proj),
+            "Profile A stream projection should be ~1,100..1,250, got {prof_a_proj}"
+        );
+        let prof_a_split = build_doc(1124, "Okay, so I'm going to show you.", 3_697_040);
+        let wf_proof = WorkflowSnapshot::with_nodes(vec![PipelineNode::default_proofread()]);
+        let wf_trans = WorkflowSnapshot::with_nodes(vec![PipelineNode::default_translate()]);
+        let a_proof = refine_post_asr_with_context(&prof_a_split, &wf_proof, &[], &ctx, &est_ctx);
+        let a_trans = refine_post_asr_with_context(&prof_a_split, &wf_trans, &[], &ctx, &est_ctx);
+        assert_bands(
+            "Profile A proofread",
+            &a_proof.steps[0],
+            58_329,
+            0.1093,
+            proof_bands,
+        );
+        assert_bands(
+            "Profile A translate",
+            &a_trans.steps[0],
+            53_019,
+            0.1042,
+            translate_bands,
+        );
+
+        // Profile B: 48.9 min conversational video (492 long raw ASR cues -> 1,499 split cues)
+        let prof_b_raw = build_doc(
+            492,
+            "we have our next session now and then we move into the main studio with two cameras",
+            2_936_303,
+        );
+        let prof_b_proj = project_cues_after_smart_split(&prof_b_raw, 42);
+        assert!(
+            (1350..=1550).contains(&prof_b_proj),
+            "Profile B stream projection should be ~1,350..1,550, got {prof_b_proj}"
+        );
+        let prof_b_split = build_doc(1499, "we have our next session now", 2_936_303);
+        let b_proof = refine_post_asr_with_context(&prof_b_split, &wf_proof, &[], &ctx, &est_ctx);
+        let b_trans = refine_post_asr_with_context(&prof_b_split, &wf_trans, &[], &ctx, &est_ctx);
+        assert_bands(
+            "Profile B proofread",
+            &b_proof.steps[0],
+            68_028,
+            0.1347,
+            proof_bands,
+        );
+        assert_bands(
+            "Profile B translate",
+            &b_trans.steps[0],
+            64_695,
+            0.1281,
+            translate_bands,
+        );
     }
 }

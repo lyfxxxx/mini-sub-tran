@@ -11,7 +11,7 @@ pub struct ChatMessage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PromptPhase {
+pub(crate) enum PromptPhase {
     Primary,
     ReflectionCritique,
     ReflectionRefine,
@@ -31,14 +31,8 @@ pub fn build_dual_layer_messages(
 ) -> Vec<ChatMessage> {
     let system_content =
         build_static_system_prefix(node, global_context, target_lang, PromptPhase::Primary);
-    let user_content = build_user_batch_payload(
-        node,
-        target_lang,
-        batch_cues,
-        prev_context,
-        None,
-        "transform",
-    );
+    let user_content =
+        build_user_batch_payload(node, batch_cues, prev_context, None, PromptPhase::Primary);
     vec![
         ChatMessage {
             role: "system".to_string(),
@@ -68,11 +62,10 @@ pub fn build_reflection_critique_messages(
     );
     let user_content = build_user_batch_payload(
         node,
-        target_lang,
         batch_cues,
         prev_context,
         Some(draft_texts),
-        "critique",
+        PromptPhase::ReflectionCritique,
     );
     vec![
         ChatMessage {
@@ -105,11 +98,10 @@ pub fn build_reflection_refine_messages(
     );
     let user_content = build_user_batch_payload(
         node,
-        target_lang,
         batch_cues,
         prev_context,
         Some(draft_texts),
-        "critique_and_refine",
+        PromptPhase::ReflectionRefine,
     );
     vec![
         ChatMessage {
@@ -159,6 +151,8 @@ pub(crate) fn append_global_context_block(
     }
 }
 
+/// Human-readable IO mode label, retained for prompt builders that still spell the mode out.
+#[allow(dead_code)]
 pub(crate) fn io_mode_label(io_mode: TransformIoMode) -> &'static str {
     match io_mode {
         TransformIoMode::SourceToSource => "source_to_source",
@@ -167,7 +161,7 @@ pub(crate) fn io_mode_label(io_mode: TransformIoMode) -> &'static str {
     }
 }
 
-fn build_static_system_prefix(
+pub(crate) fn build_static_system_prefix(
     node: &LlmNodeConfig,
     global_context: Option<&str>,
     target_lang: &str,
@@ -175,42 +169,39 @@ fn build_static_system_prefix(
 ) -> String {
     let clean_lang = target_lang.trim();
     let mode_desc = match node.io_mode {
-        TransformIoMode::SourceToSource => {
-            "Mode: source_to_source (proofread/refine the source subtitle text in its original language)."
-        }
-        TransformIoMode::SourceToTarget => {
-            "Mode: source_to_target (translate/adapt source subtitles into target_language)."
-        }
-        TransformIoMode::BilingualToTarget => {
-            "Mode: bilingual_to_target (produce refined target_language subtitles from source and existing target draft)."
-        }
+        TransformIoMode::SourceToSource => "source_to_source, never translate",
+        TransformIoMode::SourceToTarget => "source_to_target",
+        TransformIoMode::BilingualToTarget => "bilingual_to_target",
     };
 
     // A source-to-source node must never be told a target language: doing so nudges the model to
     // translate, which silently replaces the transcript (observed as English source turning into
     // Chinese before the translate node ever ran).
     let language_line = match node.io_mode {
-        TransformIoMode::SourceToSource => "Output language: the SAME language as each source cue. \n\
-             Translating, romanizing, or switching languages is a hard failure."
-            .to_string(),
+        TransformIoMode::SourceToSource => {
+            "Output language: the SAME language as each source cue; translating or romanizing is a hard failure."
+                .to_string()
+        }
         TransformIoMode::SourceToTarget | TransformIoMode::BilingualToTarget => {
             format!("Target language: {clean_lang}")
         }
     };
 
+    // The static prefix is re-sent with every batch, so it is kept deliberately terse while every
+    // hard rule (1-to-1 mapping, patch semantics, mandatory fixes, no language switch) stays stated.
     let mut prefix = match phase {
-        PromptPhase::Primary => format!(
-            "You are a professional subtitle processing engine.\n\
-             {mode_desc}\n\
-             {language_line}\n\
-             Locked Output Protocol:\n\
-             - Return ONLY a single valid JSON object matching this exact schema:\n\
-               {{\"items\":[{{\"id\":<integer>,\"text\":\"<string>\"}}]}}\n\
-             - Preserve a strict 1-to-1 mapping for every input cue id in \"cues\".\n\
-             - Never merge, split, drop, reorder, or invent cue ids.\n\
-             - Never include ids from \"previous_context_readonly\" in your output.\n\
-             - Every \"text\" value must be non-empty plain subtitle text with no markdown fences, commentary, XML tags, or template placeholders."
-        ),
+        PromptPhase::Primary => match node.io_mode {
+            TransformIoMode::SourceToSource => format!(
+                "Subtitle proofreader ({mode_desc}). {language_line}\n\
+                 Return one JSON object {{\"e\":{{\"<n>\":\"<fixed text>\"}}}}: \"n\" = 1-based cue position in \"c\" (1..N), not a subtitle id; only changed cues ({{\"e\":{{}}}} = clean).\n\
+                 Fix every homophone/ASR typo (incl. wrong-in-context real words), punctuation, capitalization and spacing error; never skip a fixable cue. Keep 1-to-1 cues: no merge/split/reorder/invent or \"prev\" echo; plain text only."
+            ),
+            TransformIoMode::SourceToTarget | TransformIoMode::BilingualToTarget => format!(
+                "Subtitle translator ({mode_desc}). {language_line}\n\
+                 Return one JSON object {{\"t\":{{\"<n>\":\"<translated text>\"}}}}: \"n\" = 1-based cue position in \"c\" (1..N), not a subtitle id; cover every cue once, in order.\n\
+                 Keep 1-to-1 cues: no merge/split/reorder/invent or \"prev\" echo; non-empty plain text only."
+            ),
+        },
         PromptPhase::ReflectionCritique => format!(
             "You are a strict subtitle quality reviewer (Pass 2 Critique).\n\
              {mode_desc}\n\
@@ -222,17 +213,10 @@ fn build_static_system_prefix(
              - Never output markdown code fences or extra commentary."
         ),
         PromptPhase::ReflectionRefine => format!(
-            "You are a professional subtitle editor performing Pass 2 Critique & Refine.\n\
-             {mode_desc}\n\
-             {language_line}\n\
-             Review each Pass-1 \"draft_text\" against the source cue and glossary for accuracy, terminology consistency, natural phrasing, and subtitle conciseness, then output the refined final subtitle for every cue.\n\
-             Locked Output Protocol:\n\
-             - Return ONLY a single valid JSON object matching this exact schema:\n\
-               {{\"critique\":\"<brief review>\",\"items\":[{{\"id\":<integer>,\"text\":\"<refined string>\"}}]}}\n\
-             - Preserve a strict 1-to-1 mapping for every input cue id in \"cues\".\n\
-             - Never merge, split, drop, reorder, or invent cue ids.\n\
-             - Never include ids from \"previous_context_readonly\" in your output.\n\
-             - Every \"text\" value must be non-empty plain subtitle text with no markdown fences, commentary, XML tags, or template placeholders."
+            "Subtitle editor, Pass 2 refinement ({mode_desc}). {language_line}\n\
+             Input \"c\" maps cue numbers to [source text, pass-1 draft]; improve accuracy, terminology and natural phrasing where the draft falls short.\n\
+             Return one JSON object {{\"e\":{{\"<n>\":\"<refined text>\"}}}}: \"n\" = 1-based cue position in \"c\" (1..N), not a subtitle id; only improved cues ({{\"e\":{{}}}} = all accepted).\n\
+             No critique field, markdown or commentary; keep 1-to-1 cues and phrasing concise without losing meaning."
         ),
     };
 
@@ -255,56 +239,43 @@ fn build_static_system_prefix(
 
 fn build_user_batch_payload(
     node: &LlmNodeConfig,
-    target_lang: &str,
     batch_cues: &[SubtitleCue],
     prev_context: &[SubtitleCue],
     draft_texts: Option<&HashMap<u32, String>>,
-    task_name: &str,
+    phase: PromptPhase,
 ) -> String {
-    let prev_json: Vec<Value> = prev_context
-        .iter()
-        .map(|cue| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("id".to_string(), json!(cue.id));
-            obj.insert("source".to_string(), json!(cue.source_text));
-            if let Some(ref target) = cue.target_text {
-                obj.insert("target".to_string(), json!(target));
+    // `prev` and `c` deliberately carry no ids: numbering cues 1..N inside the batch keeps the
+    // protocol cheap and makes it impossible for the model to echo a stale global id from context.
+    let entry_value = |cue: &SubtitleCue| -> Value {
+        match (node.io_mode, phase, draft_texts) {
+            // Pass 2 of a two-pass run must always carry the Pass-1 draft, including bilingual
+            // nodes: reading `target_text` there would silently discard the whole draft pass.
+            (_, PromptPhase::ReflectionCritique | PromptPhase::ReflectionRefine, Some(drafts)) => {
+                Value::Array(vec![
+                    json!(cue.source_text),
+                    json!(drafts.get(&cue.id).map(String::as_str).unwrap_or_default()),
+                ])
             }
-            Value::Object(obj)
-        })
-        .collect();
+            (TransformIoMode::BilingualToTarget, _, _) => Value::Array(vec![
+                json!(cue.source_text),
+                json!(cue.target_text.as_deref().unwrap_or_default()),
+            ]),
+            _ => json!(cue.source_text),
+        }
+    };
 
-    let cues_json: Vec<Value> = batch_cues
-        .iter()
-        .map(|cue| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("id".to_string(), json!(cue.id));
-            obj.insert("source".to_string(), json!(cue.source_text));
-            if matches!(node.io_mode, TransformIoMode::BilingualToTarget) {
-                if let Some(ref target) = cue.target_text {
-                    obj.insert("target".to_string(), json!(target));
-                }
-            }
-            if let Some(drafts) = draft_texts {
-                if let Some(draft) = drafts.get(&cue.id) {
-                    obj.insert("draft_text".to_string(), json!(draft));
-                }
-            }
-            Value::Object(obj)
-        })
-        .collect();
+    let prev_json: Vec<Value> = prev_context.iter().map(entry_value).collect();
+
+    let mut cues_obj = serde_json::Map::with_capacity(batch_cues.len());
+    for (idx, cue) in batch_cues.iter().enumerate() {
+        cues_obj.insert((idx + 1).to_string(), entry_value(cue));
+    }
 
     let mut root = serde_json::Map::new();
-    root.insert("task".to_string(), json!(task_name));
-    root.insert("io_mode".to_string(), json!(io_mode_label(node.io_mode)));
-    root.insert("target_language".to_string(), json!(target_lang.trim()));
     if !prev_json.is_empty() {
-        root.insert(
-            "previous_context_readonly".to_string(),
-            Value::Array(prev_json),
-        );
+        root.insert("prev".to_string(), Value::Array(prev_json));
     }
-    root.insert("cues".to_string(), Value::Array(cues_json));
+    root.insert("c".to_string(), Value::Object(cues_obj));
     Value::Object(root).to_string()
 }
 
@@ -360,10 +331,26 @@ mod tests {
             );
             assert!(m1[0].content.contains(lang), "missing target_lang={lang}");
             assert!(m1[0].content.contains("Rust=Rust语言"));
-            assert!(m1[0].content.contains("\"items\""));
+            assert!(m1[0].content.contains("\"t\""));
+            assert!(m1[0].content.contains("1..N"));
             assert!(!m1[0].content.contains("{{"));
-            assert!(!m1[0].content.contains("}}"));
+            assert!(!m1[0].content.contains("{{context}}"));
+            assert!(!m1[0].content.contains("{{target"));
             assert_ne!(m1[1].content, m2[1].content);
+
+            // Compact payload: no global ids, 1-based positions only, prev carries no ids.
+            let payload: Value = serde_json::from_str(&m2[1].content).unwrap();
+            assert!(payload.get("task").is_none());
+            assert!(payload.get("io_mode").is_none());
+            assert!(payload.get("target_language").is_none());
+            assert!(payload.get("cues").is_none());
+            let cues = payload["c"].as_object().unwrap();
+            assert_eq!(cues.len(), 2);
+            assert_eq!(cues["1"], Value::String("Async IO".to_string()));
+            assert_eq!(cues["2"], Value::String("Zero cost".to_string()));
+            let prev = payload["prev"].as_array().unwrap();
+            assert_eq!(prev.len(), 2);
+            assert!(prev.iter().all(Value::is_string));
         }
 
         // Also verify global_context is still placed in messages[0] even if template omits {{context}}.
@@ -413,6 +400,32 @@ mod tests {
     }
 
     #[test]
+    fn proofread_prefix_demands_patch_output_and_forbids_cautious_omission() {
+        let node = PipelineNode::default_proofread().llm_config.unwrap();
+        let msgs = build_dual_layer_messages(
+            &node,
+            None,
+            "zh-CN",
+            &[make_cue(1, "Helo world", None)],
+            &[],
+        );
+        let system = &msgs[0].content;
+        assert!(system.contains("\"e\""));
+        assert!(system.contains("1..N"));
+        assert!(
+            system.contains("homophone") && system.contains("punctuation"),
+            "must enumerate fixable defect classes: {system}"
+        );
+        assert!(
+            !system.to_ascii_lowercase().contains("unsure, so leave it")
+                || system.contains("not allowed"),
+            "must not weaken recall: {system}"
+        );
+        let payload: Value = serde_json::from_str(&msgs[1].content).unwrap();
+        assert_eq!(payload["c"]["1"], Value::String("Helo world".to_string()));
+    }
+
+    #[test]
     fn reflection_prompts_preserve_static_prefix_and_include_draft() {
         let mut node = PipelineNode::default_reflection_translate()
             .llm_config
@@ -445,9 +458,75 @@ mod tests {
             build_reflection_refine_messages(&node, Some("Ctx"), "zh-CN", &batch2, &prev2, &draft2);
         assert_eq!(r1[0], r2[0]);
         assert!(!r1[0].content.contains("{{"));
-        assert!(r1[0].content.contains("\"items\""));
+        assert!(r1[0].content.contains("\"e\""));
+        assert!(
+            !r1[0].content.contains("\"critique\""),
+            "Pass 2 must not bill a critique field any more: {}",
+            r1[0].content
+        );
         assert!(r1[1].content.contains("你好"));
         assert!(r2[1].content.contains("世界"));
+        let payload: Value = serde_json::from_str(&r1[1].content).unwrap();
+        assert_eq!(payload["c"]["1"][0], Value::String("Hello".to_string()));
+        assert_eq!(payload["c"]["1"][1], Value::String("你好".to_string()));
+    }
+
+    #[test]
+    fn bilingual_reflection_pass2_carries_pass1_draft_not_stale_target() {
+        let node = LlmNodeConfig {
+            io_mode: TransformIoMode::BilingualToTarget,
+            strategy: ExecutionStrategy::TwoPassReflection,
+            prompt_template: "Polish {{target_lang}} subtitles.".to_string(),
+            ..Default::default()
+        };
+        let batch = vec![make_cue(10, "Fast subtitle", Some("快速字幕"))];
+        let mut drafts = HashMap::new();
+        drafts.insert(10, "更快的字幕草稿".to_string());
+
+        let refine = build_reflection_refine_messages(&node, None, "zh-CN", &batch, &[], &drafts);
+        let payload: Value = serde_json::from_str(&refine[1].content).unwrap();
+        assert_eq!(
+            payload["c"]["1"][1],
+            Value::String("更快的字幕草稿".to_string()),
+            "Pass 2 must send the Pass-1 draft, never the pre-existing target text"
+        );
+
+        let critique =
+            build_reflection_critique_messages(&node, None, "zh-CN", &batch, &[], &drafts);
+        let critique_payload: Value = serde_json::from_str(&critique[1].content).unwrap();
+        assert_eq!(
+            critique_payload["c"]["1"][1],
+            Value::String("更快的字幕草稿".to_string())
+        );
+
+        // Pass 1 of the same node still pairs source with the existing target subtitle.
+        let primary = build_dual_layer_messages(&node, None, "zh-CN", &batch, &[]);
+        let primary_payload: Value = serde_json::from_str(&primary[1].content).unwrap();
+        assert_eq!(
+            primary_payload["c"]["1"][1],
+            Value::String("快速字幕".to_string())
+        );
+    }
+
+    #[test]
+    fn reflection_refine_prefix_never_pins_a_foreign_target_language() {
+        let mut node = PipelineNode::default_proofread().llm_config.unwrap();
+        node.strategy = ExecutionStrategy::TwoPassReflection;
+        assert_eq!(node.io_mode, TransformIoMode::SourceToSource);
+
+        let batch = vec![make_cue(1, "Helo world", None)];
+        let mut drafts = HashMap::new();
+        drafts.insert(1, "Hello world".to_string());
+        let msgs = build_reflection_refine_messages(&node, None, "zh-CN", &batch, &[], &drafts);
+        let system = &msgs[0].content;
+
+        assert!(system.contains("SAME language"));
+        assert!(
+            !system.contains("in the target language"),
+            "source_to_source Pass 2 must not contradict its own language rule: {system}"
+        );
+        assert!(!system.contains("Target language:"));
+        assert!(system.contains("concise without losing meaning"));
     }
 
     #[test]
