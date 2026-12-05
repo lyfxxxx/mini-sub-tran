@@ -1,14 +1,21 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
-import { Check, FolderOpen, HardDrive, Save, Trash2 } from 'lucide-vue-next';
+import { Check, FolderOpen, HardDrive, Minus, Plus, Save, Trash2 } from 'lucide-vue-next';
 import { isMockRuntime } from '@/api/client';
 import type { AppSettings, ExportFormat, ThemeMode } from '@/bindings';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import { SUPPORTED_UI_LOCALES, useI18n } from '@/composables/useI18n';
-import { ACCENT_PRESETS, normalizeHexColor, useTheme } from '@/composables/useTheme';
+import {
+  ACCENT_PRESETS,
+  computeAccessibleAccentText,
+  computeAccessibleForeground,
+  contrastRatio,
+  normalizeHexColor,
+  useTheme,
+} from '@/composables/useTheme';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { formatBytes } from '@/utils/format';
@@ -17,7 +24,7 @@ import { cloneData } from '@/utils/workflow';
 const HEX_COLOR_RE = /^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
 const { t, setUiLanguage } = useI18n();
-const { applyTheme } = useTheme();
+const { applyTheme, resolvedTheme } = useTheme();
 const appStore = useAppStore();
 const configStore = useConfigStore();
 
@@ -44,6 +51,34 @@ let activeSavePromise: Promise<void> | null = null;
 let pendingFlush = false;
 let pendingToast = false;
 let suppressWatchSync = false;
+
+const uiLanguageSummary = computed(() =>
+  [
+    t('settings.uiLanguageOptions.system'),
+    ...SUPPORTED_UI_LOCALES.map((loc) => t(`settings.uiLanguageOptions.${loc}`)),
+  ].join(' / '),
+);
+
+const themeModesSummary = computed(() =>
+  (['system', 'light', 'dark'] as ThemeMode[])
+    .map((mode) => t(`settings.themeModes.${mode}`))
+    .join(' / '),
+);
+
+const wcagBadges = computed(() => {
+  const accent = normalizeHexColor(draft.accent_color);
+  const fg = computeAccessibleForeground(accent);
+  const btnRatio = contrastRatio(accent, fg);
+  const textHex = computeAccessibleAccentText(accent, resolvedTheme.value);
+  const surfaceHex = resolvedTheme.value === 'dark' ? '#2C2C2E' : '#FFFFFF';
+  const textRatio = contrastRatio(textHex, surfaceHex);
+  return {
+    btnRatio,
+    textRatio,
+    btnOk: btnRatio >= 4.5,
+    textOk: textRatio >= 4.5,
+  };
+});
 
 function normalizeUsdRate(raw: string): number | null {
   const parsed = raw.trim() ? Number.parseFloat(raw) : null;
@@ -170,6 +205,15 @@ function onCustomHexInput(event: Event): void {
   }
 }
 
+function selectExportFormat(format: ExportFormat): void {
+  draft.default_export_format = format;
+}
+
+function stepConcurrency(delta: -1 | 1): void {
+  const current = Math.max(1, Number(draft.cloud_concurrency) || 1);
+  draft.cloud_concurrency = Math.min(16, Math.max(1, current + delta));
+}
+
 async function chooseExportDir(): Promise<void> {
   if (isMockRuntime()) {
     return;
@@ -201,9 +245,9 @@ async function clearAllCache(): Promise<void> {
 </script>
 
 <template>
-  <div>
-    <WorkspaceHeader :title="t('settings.title')" :subtitle="t('settings.subtitle')">
-      <template #meta>
+  <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
+    <WorkspaceHeader :centered="true" :title="t('settings.title')" :subtitle="t('settings.subtitle')">
+      <template #actions>
         <span
           v-if="hasUnsavedChanges"
           data-testid="settings-unsaved-hint"
@@ -211,14 +255,11 @@ async function clearAllCache(): Promise<void> {
         >
           {{ t('settings.unsavedChanges') }}
         </span>
-      </template>
-
-      <template #actions>
         <button
           type="button"
           data-testid="save-settings-btn"
           :disabled="saving"
-          class="btn-accent inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold shadow-clarity"
+          class="btn-accent inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold shadow-clarity shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           @click="persistSettings(true)"
         >
           <Save class="w-4 h-4" />
@@ -227,229 +268,347 @@ async function clearAllCache(): Promise<void> {
       </template>
     </WorkspaceHeader>
 
-    <div class="max-w-5xl mx-auto p-6 space-y-5">
-      <ToastBanner
-        data-testid="settings-saved-toast"
-        :message="savedToast ? t('settings.savedToast') : null"
-        tone="success"
-        @close="savedToast = false"
-      />
+    <div class="fluid-scroll flex-1 min-h-0 bg-app">
+      <div class="stage-inner py-5 space-y-5">
+        <ToastBanner
+          data-testid="settings-saved-toast"
+          :message="savedToast ? t('settings.savedToast') : null"
+          tone="success"
+          @close="savedToast = false"
+        />
 
-      <!-- Language & Default Target Language -->
-      <section class="clarity-card p-5 space-y-4">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <label class="block space-y-1.5">
-            <span class="text-xs font-medium text-ink-secondary">{{ t('settings.uiLanguage') }}</span>
-            <select
-              :value="draft.ui_language"
-              data-testid="settings-ui-language"
-              class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              @change="onUiLanguageChange"
-            >
-              <option value="system">{{ t('settings.uiLanguageOptions.system') }}</option>
-              <option v-for="loc in SUPPORTED_UI_LOCALES" :key="loc" :value="loc">
-                {{ t(`settings.uiLanguageOptions.${loc}`) }}
-              </option>
-            </select>
-          </label>
-
-          <div class="space-y-1.5">
-            <span class="block text-xs font-medium text-ink-secondary">
-              {{ t('settings.defaultTargetLanguage') }}
+        <!-- Unit card 1: language & appearance -->
+        <section class="clarity-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-border-soft flex items-center justify-between gap-3">
+            <h2 class="text-sm font-semibold text-ink min-w-0 truncate">
+              {{ t('settings.uiLanguage') }} · {{ t('settings.appearance') }}
+            </h2>
+            <span class="text-xs px-2 py-0.5 rounded-full bg-surface-muted text-ink-secondary shrink-0">
+              {{ t('settings.instantBadge') }}
             </span>
-            <TargetLanguageSelector
-              v-model="draft.default_target_language"
-              select-test-id="settings-target-language"
-              custom-input-test-id="settings-custom-target-language"
-            />
           </div>
-        </div>
-      </section>
 
-      <!-- Appearance & Accent Color -->
-      <section class="clarity-card p-5 space-y-4">
-        <div class="space-y-2">
-          <span class="block text-xs font-medium text-ink-secondary">{{ t('settings.appearance') }}</span>
-          <div
-            role="tablist"
-            :aria-label="t('settings.appearance')"
-            class="inline-flex gap-1 p-1 rounded-[12px] bg-surface-muted border border-hairline"
-          >
-            <button
-              v-for="mode in (['system', 'light', 'dark'] as ThemeMode[])"
-              :key="mode"
-              type="button"
-              role="tab"
-              :aria-selected="draft.theme_mode === mode"
-              :data-testid="`theme-mode-${mode}`"
-              class="px-3.5 py-1.5 rounded-[9px] text-xs font-medium transition-colors"
-              :class="
-                draft.theme_mode === mode
-                  ? 'bg-surface text-ink shadow-tab'
-                  : 'text-ink-secondary hover:text-ink'
-              "
-              @click="selectThemeMode(mode)"
-            >
-              {{ t(`settings.themeModes.${mode}`) }}
-            </button>
-          </div>
-        </div>
+          <div class="divide-y divide-border-soft">
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('settings.uiLanguage') }}</div>
+                <div class="text-xs text-ink-muted mt-0.5 truncate">{{ uiLanguageSummary }}</div>
+              </div>
+              <div class="sm:w-[300px] shrink-0">
+                <select
+                  :value="draft.ui_language"
+                  data-testid="settings-ui-language"
+                  :aria-label="t('settings.uiLanguage')"
+                  class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @change="onUiLanguageChange"
+                >
+                  <option value="system">{{ t('settings.uiLanguageOptions.system') }}</option>
+                  <option v-for="loc in SUPPORTED_UI_LOCALES" :key="loc" :value="loc">
+                    {{ t(`settings.uiLanguageOptions.${loc}`) }}
+                  </option>
+                </select>
+              </div>
+            </div>
 
-        <div class="space-y-2.5 pt-2 border-t border-hairline">
-          <span class="block text-xs font-medium text-ink-secondary">{{ t('settings.accentColor') }}</span>
-          <div class="flex flex-wrap items-center gap-3">
-            <button
-              v-for="preset in ACCENT_PRESETS"
-              :key="preset.id"
-              type="button"
-              :data-testid="`accent-preset-${preset.id}`"
-              :aria-label="t(preset.nameKey)"
-              :title="t(preset.nameKey)"
-              class="w-8 h-8 rounded-full flex items-center justify-center border-2 transition-transform hover:scale-105"
-              :style="{
-                backgroundColor: preset.hex,
-                borderColor:
-                  draft.accent_color === preset.hex ? 'var(--text-primary)' : 'transparent',
-              }"
-              @click="selectAccentHex(preset.hex)"
-            >
-              <Check
-                v-if="draft.accent_color === preset.hex"
-                class="w-4 h-4"
-                style="color: var(--accent-fg)"
-              />
-            </button>
-
-            <div class="flex items-center gap-2 ml-2">
-              <label
-                class="relative w-8 h-8 rounded-full border border-hairline cursor-pointer shrink-0 overflow-hidden shadow-tab focus-within:ring-2 focus-within:ring-[var(--accent)]"
-                :style="{ backgroundColor: draft.accent_color }"
-                :title="t('settings.customAccentHex')"
-              >
-                <input
-                  data-testid="accent-color-picker"
-                  type="color"
-                  :value="draft.accent_color"
-                  :aria-label="t('settings.customAccentHex')"
-                  class="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                  @input="selectAccentHex(($event.target as HTMLInputElement).value)"
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('settings.defaultTargetLanguage') }}</div>
+                <div class="text-xs text-ink-muted mt-0.5 truncate">
+                  {{ t('languages.customPlaceholder') }}
+                </div>
+              </div>
+              <div class="sm:w-[300px] shrink-0">
+                <TargetLanguageSelector
+                  v-model="draft.default_target_language"
+                  select-test-id="settings-target-language"
+                  custom-input-test-id="settings-custom-target-language"
                 />
-              </label>
-              <label class="flex items-center gap-1.5 text-xs text-ink-secondary">
-                <span>{{ t('settings.customAccentHex') }}</span>
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('settings.appearance') }}</div>
+                <div class="text-xs text-ink-muted mt-0.5 truncate">{{ themeModesSummary }}</div>
+              </div>
+              <div class="sm:w-[300px] shrink-0 flex sm:justify-end">
+                <div
+                  role="tablist"
+                  :aria-label="t('settings.appearance')"
+                  class="inline-flex gap-1 p-1 rounded-[12px] bg-surface-muted border border-hairline"
+                >
+                  <button
+                    v-for="mode in (['system', 'light', 'dark'] as ThemeMode[])"
+                    :key="mode"
+                    type="button"
+                    role="tab"
+                    :aria-selected="draft.theme_mode === mode"
+                    :data-testid="`theme-mode-${mode}`"
+                    class="px-3 py-1 rounded-[9px] text-xs font-medium transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    :class="
+                      draft.theme_mode === mode
+                        ? 'bg-surface text-ink shadow-tab'
+                        : 'text-ink-secondary hover:text-ink'
+                    "
+                    @click="selectThemeMode(mode)"
+                  >
+                    {{ t(`settings.themeModes.${mode}`) }}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('settings.accentColor') }}</div>
+                <div class="flex flex-wrap items-center gap-2 mt-2">
+                  <span
+                    class="text-xs px-2 py-0.5 rounded-full tabular-nums"
+                    :class="
+                      wcagBadges.btnOk
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    "
+                  >
+                    {{ t('settings.wcagBtnBadge') }} {{ wcagBadges.btnRatio.toFixed(2) }}:1
+                  </span>
+                  <span
+                    class="text-xs px-2 py-0.5 rounded-full tabular-nums"
+                    :class="
+                      wcagBadges.textOk
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    "
+                  >
+                    {{ t('settings.wcagTextBadge') }} {{ wcagBadges.textRatio.toFixed(2) }}:1 (AA)
+                  </span>
+                </div>
+              </div>
+              <div class="sm:w-[300px] shrink-0 flex flex-wrap items-center sm:justify-end gap-2">
+                <button
+                  v-for="preset in ACCENT_PRESETS"
+                  :key="preset.id"
+                  type="button"
+                  :data-testid="`accent-preset-${preset.id}`"
+                  :aria-label="t(preset.nameKey)"
+                  :title="t(preset.nameKey)"
+                  class="w-7 h-7 rounded-full flex items-center justify-center border-2 transition-transform hover:scale-105 shrink-0"
+                  :style="{
+                    backgroundColor: preset.hex,
+                    borderColor:
+                      draft.accent_color === preset.hex ? 'var(--text-primary)' : 'transparent',
+                  }"
+                  @click="selectAccentHex(preset.hex)"
+                >
+                  <Check
+                    v-if="draft.accent_color === preset.hex"
+                    class="w-4 h-4"
+                    style="color: var(--accent-fg)"
+                  />
+                </button>
+
+                <label
+                  class="relative w-7 h-7 rounded-full border border-hairline cursor-pointer shrink-0 overflow-hidden shadow-tab focus-within:ring-2 focus-within:ring-[var(--accent)] ml-1"
+                  :style="{ backgroundColor: draft.accent_color }"
+                  :title="t('settings.customAccentHex')"
+                >
+                  <input
+                    data-testid="accent-color-picker"
+                    type="color"
+                    :value="draft.accent_color"
+                    :aria-label="t('settings.customAccentHex')"
+                    class="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                    @input="selectAccentHex(($event.target as HTMLInputElement).value)"
+                  />
+                </label>
                 <!-- ui-gate-allow: hex-uppercase -->
-                <input :value="customHexInput" data-testid="accent-custom-hex" type="text" maxlength="7" placeholder="#007AFF" class="w-24 rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-xs font-mono text-ink uppercase focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]" @input="onCustomHexInput" />
-              </label>
+                <input :value="customHexInput" data-testid="accent-custom-hex" type="text" maxlength="7" :aria-label="t('settings.customAccentHex')" placeholder="#007AFF" class="w-24 rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-xs font-mono text-ink uppercase focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]" @input="onCustomHexInput" />
+              </div>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <!-- Export, Concurrency & Tray -->
-      <section class="clarity-card p-5 space-y-4">
-        <h2 class="text-sm font-semibold text-ink">{{ t('settings.exportSection') }}</h2>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div class="space-y-1.5">
-            <span class="block text-xs font-medium text-ink-secondary">
-              {{ t('settings.defaultExportDir') }}
+        <!-- Unit card 2: export & concurrency -->
+        <section class="clarity-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-border-soft flex items-center justify-between gap-3">
+            <h2 class="text-sm font-semibold text-ink min-w-0 truncate">{{ t('settings.exportSection') }}</h2>
+            <span class="text-xs px-2 py-0.5 rounded-full bg-surface-muted text-ink-secondary shrink-0">
+              {{ t('settings.manualSaveBadge') }}
             </span>
-            <div class="flex items-center gap-2">
-              <input
-                v-model="draft.default_export_dir"
-                type="text"
-                class="flex-1 rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              />
-              <button
-                v-if="!isMockRuntime()"
-                type="button"
-                class="inline-flex items-center gap-1 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs text-ink hover:bg-hover-bg"
-                @click="chooseExportDir"
-              >
-                <FolderOpen class="w-3.5 h-3.5" />
-                <span>{{ t('settings.chooseDir') }}</span>
-              </button>
-            </div>
           </div>
 
-          <label class="block space-y-1.5">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('settings.defaultExportFormat') }}
+          <div class="divide-y divide-border-soft">
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('settings.defaultExportDir') }}</div>
+                <div class="text-xs text-ink-muted mt-0.5 truncate">{{ t('settings.chooseDir') }}</div>
+              </div>
+              <div class="sm:w-[300px] shrink-0 flex items-center gap-2">
+                <input
+                  v-model="draft.default_export_dir"
+                  type="text"
+                  :aria-label="t('settings.defaultExportDir')"
+                  class="flex-1 min-w-0 rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                />
+                <button
+                  v-if="!isMockRuntime()"
+                  type="button"
+                  class="inline-flex items-center gap-1 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs text-ink hover:bg-hover-bg shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @click="chooseExportDir"
+                >
+                  <FolderOpen class="w-3.5 h-3.5" />
+                  <span>{{ t('settings.chooseDir') }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('settings.defaultExportFormat') }}</div>
+                <div class="text-xs text-ink-muted mt-0.5 truncate">{{ t('styleExport.selectFormatTitle') }}</div>
+              </div>
+              <div class="sm:w-[300px] shrink-0 flex sm:justify-end">
+                <div
+                  role="radiogroup"
+                  :aria-label="t('settings.defaultExportFormat')"
+                  class="inline-flex gap-1 p-1 rounded-[12px] bg-surface-muted border border-hairline"
+                >
+                  <button
+                    v-for="fmt in (['ass', 'srt'] as ExportFormat[])"
+                    :key="fmt"
+                    type="button"
+                    role="radio"
+                    :aria-checked="draft.default_export_format === fmt"
+                    :data-testid="`settings-default-export-format-${fmt}`"
+                    class="px-4 py-1 rounded-[9px] text-xs font-medium tabular-nums transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    :class="
+                      draft.default_export_format === fmt
+                        ? 'bg-surface text-ink shadow-tab'
+                        : 'text-ink-secondary hover:text-ink'
+                    "
+                    @click="selectExportFormat(fmt)"
+                  >
+                    .{{ fmt.toUpperCase() }}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('settings.cloudConcurrency') }}</div>
+                <div class="text-xs text-ink-muted mt-0.5 truncate">
+                  {{ t('settings.decreaseConcurrency') }} / {{ t('settings.increaseConcurrency') }}
+                </div>
+              </div>
+              <div class="sm:w-[300px] shrink-0 flex sm:justify-end">
+                <div class="inline-flex items-center h-9 rounded-[10px] border border-hairline bg-input-bg overflow-hidden">
+                  <button
+                    type="button"
+                    data-testid="settings-decrease-concurrency"
+                    :aria-label="t('settings.decreaseConcurrency')"
+                    :disabled="draft.cloud_concurrency <= 1"
+                    class="w-9 h-full flex items-center justify-center text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="stepConcurrency(-1)"
+                  >
+                    <Minus class="w-3.5 h-3.5" />
+                  </button>
+                  <span class="w-10 text-center text-sm font-semibold tabular-nums text-ink border-x border-border-soft leading-[34px]">
+                    {{ Math.max(1, Number(draft.cloud_concurrency) || 1) }}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="settings-increase-concurrency"
+                    :aria-label="t('settings.increaseConcurrency')"
+                    :disabled="draft.cloud_concurrency >= 16"
+                    class="w-9 h-full flex items-center justify-center text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="stepConcurrency(1)"
+                  >
+                    <Plus class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('settings.usdToCnyRate') }}</div>
+                <div class="text-xs text-ink-muted mt-0.5 truncate">{{ t('models.currency') }}</div>
+              </div>
+              <div class="sm:w-[300px] shrink-0 flex sm:justify-end">
+                <input
+                  v-model="draft.usd_to_cny_rate"
+                  type="text"
+                  inputmode="decimal"
+                  placeholder="7.2"
+                  :aria-label="t('settings.usdToCnyRate')"
+                  class="w-[140px] rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm tabular-nums text-right text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                />
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('settings.traySection') }}</div>
+                <div class="text-xs text-ink-muted mt-0.5">{{ t('settings.minimizeToTray') }}</div>
+              </div>
+              <div class="sm:w-[300px] shrink-0 flex sm:justify-end">
+                <label class="inline-flex items-center gap-2.5 cursor-pointer text-xs text-ink">
+                  <span class="clarity-switch">
+                    <input
+                      v-model="draft.minimize_to_tray_on_close"
+                      type="checkbox"
+                      :aria-label="t('settings.minimizeToTray')"
+                    />
+                    <span class="clarity-switch-track" aria-hidden="true" />
+                  </span>
+                  <span>{{ t('settings.minimizeToTray') }}</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Unit card 3: task cache -->
+        <section class="clarity-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-border-soft flex items-center justify-between gap-3">
+            <h2 class="text-sm font-semibold text-ink min-w-0 truncate">{{ t('settings.cacheSection') }}</h2>
+            <span class="text-xs px-2 py-0.5 rounded-full bg-surface-muted text-ink-secondary shrink-0">
+              {{ t('settings.instantBadge') }}
             </span>
-            <select
-              v-model="draft.default_export_format"
-              data-testid="settings-default-export-format"
-              class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          </div>
+
+          <div class="px-5 py-4 flex flex-wrap items-center justify-between gap-6 bg-rose-50 dark:bg-rose-500/10">
+            <div class="flex items-start gap-3 min-w-0">
+              <HardDrive class="w-5 h-5 mt-0.5 shrink-0 text-rose-600 dark:text-rose-300" />
+              <div class="min-w-0 space-y-1">
+                <p v-if="configStore.cacheStats" class="text-sm font-medium tabular-nums text-rose-700 dark:text-rose-300">
+                  {{ t('settings.cacheSize') }}:
+                  <strong class="font-semibold">{{ formatBytes(configStore.cacheStats.total_bytes) }}</strong>
+                  · {{ t('settings.cacheTaskCount', { count: configStore.cacheStats.task_count }) }}
+                </p>
+                <p v-else class="text-sm font-medium text-rose-700 dark:text-rose-300">
+                  {{ t('settings.cacheSection') }}
+                </p>
+                <p v-if="configStore.cacheStats" class="text-xs font-mono text-rose-700/80 dark:text-rose-300/80 truncate">
+                  {{ configStore.cacheStats.cache_dir }}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid="clear-cache-btn"
+              :disabled="clearingCache"
+              class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] border border-rose-300 dark:border-rose-500/40 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/10 disabled:opacity-50 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="clearAllCache"
             >
-              <option value="ass">.ASS</option>
-              <option value="srt">.SRT</option>
-            </select>
-          </label>
-
-          <label class="block space-y-1.5">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('settings.cloudConcurrency') }}
-            </span>
-            <input
-              v-model.number="draft.cloud_concurrency"
-              type="number"
-              min="1"
-              max="16"
-              class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm tabular-nums text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            />
-          </label>
-
-          <label class="block space-y-1.5">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('settings.usdToCnyRate') }}
-            </span>
-            <input
-              v-model="draft.usd_to_cny_rate"
-              type="text"
-              placeholder="7.2"
-              class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm tabular-nums text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            />
-          </label>
-        </div>
-
-        <label class="flex items-center gap-2.5 pt-2 border-t border-hairline text-xs text-ink cursor-pointer">
-          <input
-            v-model="draft.minimize_to_tray_on_close"
-            type="checkbox"
-            class="rounded accent-[var(--accent)]"
-          />
-          <span>{{ t('settings.minimizeToTray') }}</span>
-        </label>
-      </section>
-
-      <!-- Cache Management -->
-      <section class="clarity-card p-5 flex flex-wrap items-center justify-between gap-4">
-        <div class="flex items-start gap-3">
-          <HardDrive class="w-5 h-5 text-ink-secondary mt-0.5" />
-          <div class="space-y-0.5">
-            <h2 class="text-sm font-semibold text-ink">{{ t('settings.cacheSection') }}</h2>
-            <p v-if="configStore.cacheStats" class="text-xs text-ink-secondary tabular-nums">
-              {{ t('settings.cacheSize') }}:
-              <strong class="text-ink">{{ formatBytes(configStore.cacheStats.total_bytes) }}</strong>
-              · {{ t('settings.cacheTaskCount', { count: configStore.cacheStats.task_count }) }}
-            </p>
-            <p v-if="configStore.cacheStats" class="text-xs text-ink-muted">
-              {{ configStore.cacheStats.cache_dir }}
-            </p>
+              <Trash2 class="w-3.5 h-3.5" />
+              <span>{{ t('settings.clearAllCache') }}</span>
+            </button>
           </div>
-        </div>
-
-        <button
-          type="button"
-          data-testid="clear-cache-btn"
-          :disabled="clearingCache"
-          class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] border border-hairline text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
-          @click="clearAllCache"
-        >
-          <Trash2 class="w-3.5 h-3.5" />
-          <span>{{ t('settings.clearAllCache') }}</span>
-        </button>
-      </section>
+        </section>
+      </div>
     </div>
   </div>
 </template>
