@@ -57,7 +57,7 @@ onUnmounted(() => {
         v-if="errorMessage"
         data-testid="global-error-banner"
         role="alert"
-        class="mx-6 mt-4 px-4 py-2.5 rounded-[12px] border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 flex items-start justify-between gap-3 text-xs"
+        class="mx-6 mt-4 shrink-0 px-4 py-2.5 rounded-[12px] border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 flex items-start justify-between gap-3 text-xs"
       >
         <div class="flex items-start gap-2 min-w-0">
           <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
@@ -96,7 +96,7 @@ onUnmounted(() => {
         />
       </div>
 
-      <div class="flex-1 min-h-0 overflow-y-auto">
+      <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
         <NewTaskView v-if="appStore.activeView === 'new-task'" />
         <BatchView v-else-if="appStore.activeView === 'batch'" />
         <WorkflowPresetsView v-else-if="appStore.activeView === 'presets'" />

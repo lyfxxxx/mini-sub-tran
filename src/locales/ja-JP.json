@@ -25,7 +25,8 @@
     "emptyHistory": "タスクはまだありません",
     "batchGroup": "バッチ ({count})",
     "collapse": "折りたたむ",
-    "expand": "展開"
+    "expand": "展開",
+    "toggleTheme": "ライト / ダークを切替"
   },
   "status": {
     "pending": "待機中",
@@ -80,7 +81,19 @@
     "batchName": "バッチ名",
     "batchNamePlaceholder": "任意のバッチ名（空欄の場合は自動命名）",
     "duration": "再生時間",
-    "noFilesYet": "メディアファイルを選択するとストリーム情報と推定コストが表示されます"
+    "noFilesYet": "メディアファイルを選択するとストリーム情報と推定コストが表示されます",
+    "scopeSingle": "単一ファイルの見積り",
+    "scopeBatch": "{count} ファイル合計の見積り",
+    "enabledSteps": "有効 {enabled} / {total} ステップ",
+    "skippedSavedHint": "このステップは無効です。直近の有効時の見積りを表示しています",
+    "skipped": "スキップ済み（{amount} 節約）",
+    "requiredStep": "固定ステップ",
+    "glossaryFilled": "用語集 入力済み",
+    "glossaryEmpty": "用語集 未入力",
+    "asrLocalFree": "ローカル認識 · 無料",
+    "asrCloudPaid": "クラウド認識 · 従量課金",
+    "batchQueueBadge": "バッチキュー",
+    "startBatchWithCount": "バッチジョブを作成（{count} ファイル）"
   },
   "batch": {
     "title": "バッチタスクキュー",
@@ -116,7 +129,9 @@
     "tabs": {
       "pipeline": "処理フロー",
       "proofread": "字幕校正",
-      "styleExport": "スタイル・出力"
+      "styleExport": "スタイル・出力",
+      "runInfo": "実行詳細",
+      "nodeParams": "ノードパラメータ"
     },
     "backToBatch": "バッチ一覧に戻る",
     "overviewCost": "タスクコスト概要",
@@ -174,7 +189,15 @@
       "logSummary": "実行サマリー"
     },
     "noTaskSelected": "左の履歴からタスクを選択するか、新規作成してください",
-    "placeholderNote": "このタスクの処理フロー・字幕校正・スタイル出力ワークスペース"
+    "placeholderNote": "このタスクの処理フロー・字幕校正・スタイル出力ワークスペース",
+    "meter": {
+      "input": "通常入力",
+      "cache": "キャッシュ",
+      "output": "通常出力",
+      "thinking": "思考"
+    },
+    "upstreamCacheReuse": "上流キャッシュの再利用",
+    "advancedTuning": "詳細チューニング"
   },
   "proofread": {
     "title": "バイリンガル字幕校正",
@@ -276,7 +299,55 @@
     },
     "saveTemplateAction": "保存",
     "exportJobStatus": "出力・合成ジョブ",
-    "exportQueued": "出力キューに追加しました"
+    "exportQueued": "出力キューに追加しました",
+    "liveSyncBadge": "スタイルをリアルタイム反映",
+    "prevCue": "前のキュー",
+    "nextCue": "次のキュー",
+    "originalRatioBadge": "元動画 {ratio} · {width}×{height}",
+    "selectFormatTitle": "出力形式を選択",
+    "equalPeerHint": "5 形式は同列の単一選択です。右のメインボタンが選択に追従します",
+    "trackMode": {
+      "both": "同時表示",
+      "primary": "主字幕のみ",
+      "secondary": "副字幕のみ"
+    },
+    "formats": {
+      "srt": {
+        "title": ".SRT 字幕",
+        "sub": "プレーンテキスト字幕",
+        "pill": "軽量・汎用",
+        "desc": "テキストとタイムコードのみを出力し、スタイルは含みません",
+        "cta": ".SRT を出力"
+      },
+      "ass": {
+        "title": ".ASS 字幕",
+        "sub": "スタイル完全保持",
+        "pill": "現在のバイリンガルスタイルを保持",
+        "desc": "主/副字幕のスタイルを保った標準 .ASS ファイルを出力します",
+        "cta": ".ASS を出力"
+      },
+      "soft_sub_mkv": {
+        "title": "ソフト字幕 MKV",
+        "sub": "字幕トラックを内封",
+        "pill": "映像の再エンコードなし",
+        "desc": "字幕を独立トラックとして MKV に内封し、画質劣化はありません",
+        "cta": "ソフト字幕 MKV を出力"
+      },
+      "soft_sub_mp4": {
+        "title": "ソフト字幕 MP4",
+        "sub": "字幕トラックを内封",
+        "pill": "プレーヤー互換性が高い",
+        "desc": "字幕を独立トラックとして MP4 に内封し、表示を切り替えられます",
+        "cta": "ソフト字幕 MP4 を出力"
+      },
+      "hard_sub_mp4": {
+        "title": "ハード字幕 MP4",
+        "sub": "映像に焼き込み",
+        "pill": "再エンコードが必要",
+        "desc": "字幕を映像に焼き込むため、どのプレーヤーでも表示されます",
+        "cta": "ハード字幕 MP4 を出力"
+      }
+    }
   },
   "cost": {
     "stage": {
@@ -462,7 +533,14 @@
     "advancedSha256": "高度な検証（SHA-256）",
     "expectedSha256": "SHA-256 チェックサム（64桁の16進数）",
     "sha256Placeholder": "64桁の16進数 SHA-256 チェックサムを入力（任意）",
-    "sha256InvalidError": "実ダウンロードを開始する前に有効な 64桁の SHA-256 チェックサムを入力してください"
+    "sha256InvalidError": "実ダウンロードを開始する前に有効な 64桁の SHA-256 チェックサムを入力してください",
+    "editModel": "モデルを編集",
+    "saveModel": "モデルを保存",
+    "cloudBilledBadge": "クラウド課金",
+    "manualPathImport": "パスを手動でインポート",
+    "coreComponentsTitle": "コアコンポーネントの準備状況",
+    "coreComponentsHint": "不足しているコンポーネントは対応するステップを実行できません",
+    "threadsHint": "推論スレッド数。物理コア数以下を推奨します"
   },
   "settings": {
     "title": "設定",
@@ -506,7 +584,13 @@
     "clearAllCache": "キャッシュをすべて削除",
     "saveSettings": "設定を保存",
     "savedToast": "設定を保存しました",
-    "unsavedChanges": "未保存の変更があります"
+    "unsavedChanges": "未保存の変更があります",
+    "instantBadge": "即時反映",
+    "manualSaveBadge": "編集後に保存",
+    "wcagBtnBadge": "ボタンのコントラスト",
+    "wcagTextBadge": "テキストのコントラスト",
+    "decreaseConcurrency": "並列数を減らす",
+    "increaseConcurrency": "並列数を増やす"
   },
   "workflow": {
     "preset": {
@@ -551,5 +635,14 @@
     "proofread_overwrite_requires_confirmation": "確認が必要です：パイプラインの再実行は手動校正の内容を上書きします。残したい場合は先に校正テキストを書き出すかコピーしてから続行してください。",
     "other": "操作に失敗しました：想定外のエラーが発生しました。再試行し、改善しない場合はログを確認するかアプリを再起動してください。詳細：{detail}",
     "partial_probe_failed": "一部のファイルを追加できません：{detail} に音声トラックがないか解析できません。残りのファイルは追加済みです。これらのファイルを確認して個別に再取り込みしてください。"
+  },
+  "dock": {
+    "toggleNodeDetail": "ノード詳細",
+    "toggleStyleParams": "字幕スタイル",
+    "toggleNodeParams": "ノードパラメータ",
+    "expand": "展開",
+    "collapse": "折りたたむ",
+    "resizerTitle": "左右にドラッグして幅を調整、ダブルクリックで初期値に戻す",
+    "resetWidthToast": "既定の幅に戻しました"
   }
 }

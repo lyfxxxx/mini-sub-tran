@@ -25,7 +25,8 @@
     "emptyHistory": "暫無歷史任務",
     "batchGroup": "批次任務 ({count})",
     "collapse": "收合",
-    "expand": "展開"
+    "expand": "展開",
+    "toggleTheme": "切換淺色 / 深色"
   },
   "status": {
     "pending": "等待中",
@@ -80,7 +81,19 @@
     "batchName": "批次名稱",
     "batchNamePlaceholder": "可選批次名稱（留空自動產生）",
     "duration": "時長",
-    "noFilesYet": "選擇媒體檔案後將在此顯示音軌資訊與費用預估"
+    "noFilesYet": "選擇媒體檔案後將在此顯示音軌資訊與費用預估",
+    "scopeSingle": "單檔預估",
+    "scopeBatch": "{count} 個檔案合計預估",
+    "enabledSteps": "已啟用 {enabled} / {total} 步",
+    "skippedSavedHint": "此節點已關閉，此處顯示其最近一次啟用時的預估費用",
+    "skipped": "已跳過（省 {amount}）",
+    "requiredStep": "固定階段",
+    "glossaryFilled": "術語表已填寫",
+    "glossaryEmpty": "術語表未填寫",
+    "asrLocalFree": "本機辨識 · 免費",
+    "asrCloudPaid": "雲端辨識 · 依用量計費",
+    "batchQueueBadge": "批次佇列",
+    "startBatchWithCount": "建立批次任務（{count} 個檔案）"
   },
   "batch": {
     "title": "批次任務佇列",
@@ -116,7 +129,9 @@
     "tabs": {
       "pipeline": "處理流程",
       "proofread": "字幕校對",
-      "styleExport": "字幕樣式與匯出"
+      "styleExport": "字幕樣式與匯出",
+      "runInfo": "執行詳情",
+      "nodeParams": "節點參數"
     },
     "backToBatch": "返回批次清單",
     "overviewCost": "整體費用彙總",
@@ -174,7 +189,15 @@
       "logSummary": "執行摘要"
     },
     "noTaskSelected": "請從左側選擇一個任務，或新增任務",
-    "placeholderNote": "此任務的處理流程、字幕校對與樣式匯出工作區"
+    "placeholderNote": "此任務的處理流程、字幕校對與樣式匯出工作區",
+    "meter": {
+      "input": "一般輸入",
+      "cache": "快取命中",
+      "output": "一般輸出",
+      "thinking": "思考"
+    },
+    "upstreamCacheReuse": "上游快取重用",
+    "advancedTuning": "進階調校"
   },
   "proofread": {
     "title": "雙欄字幕校對",
@@ -276,7 +299,55 @@
     },
     "saveTemplateAction": "儲存",
     "exportJobStatus": "匯出與合成任務",
-    "exportQueued": "已加入匯出佇列"
+    "exportQueued": "已加入匯出佇列",
+    "liveSyncBadge": "即時樣式疊加",
+    "prevCue": "上一句",
+    "nextCue": "下一句",
+    "originalRatioBadge": "原影片 {ratio} · {width}×{height}",
+    "selectFormatTitle": "選擇匯出格式",
+    "equalPeerHint": "5 種格式同級單選，右側主按鈕隨選擇動態切換",
+    "trackMode": {
+      "both": "同時展開",
+      "primary": "僅主字幕",
+      "secondary": "僅副字幕"
+    },
+    "formats": {
+      "srt": {
+        "title": ".SRT 字幕",
+        "sub": "純文字字幕檔",
+        "pill": "輕量通用",
+        "desc": "僅輸出文字與時間碼，不包含任何樣式資訊",
+        "cta": "匯出 .SRT 字幕"
+      },
+      "ass": {
+        "title": ".ASS 字幕",
+        "sub": "完整樣式字幕",
+        "pill": "完整保留目前雙語樣式",
+        "desc": "輸出標準 .ASS 字幕檔，完整保留主/副字幕樣式",
+        "cta": "匯出 .ASS 字幕"
+      },
+      "soft_sub_mkv": {
+        "title": "軟字幕 MKV",
+        "sub": "內嵌字幕軌",
+        "pill": "不重新編碼畫面",
+        "desc": "將字幕作為獨立軌封裝進 MKV，畫質零損失",
+        "cta": "匯出軟字幕 MKV"
+      },
+      "soft_sub_mp4": {
+        "title": "軟字幕 MP4",
+        "sub": "內嵌字幕軌",
+        "pill": "播放器相容性最好",
+        "desc": "將字幕作為獨立軌封裝進 MP4，播放器可自由開關",
+        "cta": "匯出軟字幕 MP4"
+      },
+      "hard_sub_mp4": {
+        "title": "硬字幕 MP4",
+        "sub": "字幕燒錄進畫面",
+        "pill": "需要重新編碼",
+        "desc": "將字幕直接燒錄進畫面，任何播放器都能正常顯示",
+        "cta": "匯出硬字幕 MP4"
+      }
+    }
   },
   "cost": {
     "stage": {
@@ -462,7 +533,14 @@
     "advancedSha256": "進階校驗（SHA-256）",
     "expectedSha256": "預期 SHA-256 校驗值（64 位十六進位）",
     "sha256Placeholder": "輸入 64 位十六進位 SHA-256 校驗值（可選）",
-    "sha256InvalidError": "開始真實下載前請輸入有效的 64 位十六進位 SHA-256 校驗值"
+    "sha256InvalidError": "開始真實下載前請輸入有效的 64 位十六進位 SHA-256 校驗值",
+    "editModel": "編輯模型",
+    "saveModel": "儲存模型",
+    "cloudBilledBadge": "雲端計費",
+    "manualPathImport": "手動路徑匯入",
+    "coreComponentsTitle": "核心元件就緒清單",
+    "coreComponentsHint": "以下元件缺少時，對應流程步驟將無法執行",
+    "threadsHint": "推論執行緒數，建議不超過實體核心數"
   },
   "settings": {
     "title": "應用設定",
@@ -506,7 +584,13 @@
     "clearAllCache": "一鍵清理全部快取",
     "saveSettings": "儲存設定",
     "savedToast": "設定已儲存",
-    "unsavedChanges": "有未儲存的變更"
+    "unsavedChanges": "有未儲存的變更",
+    "instantBadge": "即時生效",
+    "manualSaveBadge": "修改後點擊儲存",
+    "wcagBtnBadge": "按鈕對比度",
+    "wcagTextBadge": "文字對比度",
+    "decreaseConcurrency": "減少並行數",
+    "increaseConcurrency": "增加並行數"
   },
   "workflow": {
     "preset": {
@@ -551,5 +635,14 @@
     "proofread_overwrite_requires_confirmation": "需要先確認覆蓋：重跑流程會覆蓋目前的手動校對內容。如需保留，請先匯出或複製校對文字，再確認繼續。",
     "other": "操作失敗：發生未預期的錯誤。請重試；若持續失敗，請查看日誌或重新啟動應用程式。詳情：{detail}",
     "partial_probe_failed": "部分檔案無法加入：{detail} 缺少音軌或無法解析。其餘檔案已正常入列，請檢查這些檔案後單獨重新匯入。"
+  },
+  "dock": {
+    "toggleNodeDetail": "節點詳情",
+    "toggleStyleParams": "字幕樣式",
+    "toggleNodeParams": "節點參數",
+    "expand": "展開",
+    "collapse": "收合",
+    "resizerTitle": "左右拖曳調整右欄寬度，雙擊恢復預設",
+    "resetWidthToast": "已恢復預設寬度"
   }
 }

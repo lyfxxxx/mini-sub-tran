@@ -25,7 +25,8 @@
     "emptyHistory": "No tasks yet",
     "batchGroup": "Batch ({count})",
     "collapse": "Collapse",
-    "expand": "Expand"
+    "expand": "Expand",
+    "toggleTheme": "Toggle light / dark"
   },
   "status": {
     "pending": "Pending",
@@ -80,7 +81,19 @@
     "batchName": "Batch Name",
     "batchNamePlaceholder": "Optional batch title (auto-named if left blank)",
     "duration": "Duration",
-    "noFilesYet": "Select media files above to preview stream info and estimated cost"
+    "noFilesYet": "Select media files above to preview stream info and estimated cost",
+    "scopeSingle": "Single-file estimate",
+    "scopeBatch": "Combined estimate for {count} files",
+    "enabledSteps": "{enabled} of {total} steps enabled",
+    "skippedSavedHint": "This step is disabled; the figure shows its last enabled estimate",
+    "skipped": "Skipped (saves {amount})",
+    "requiredStep": "Required stage",
+    "glossaryFilled": "Glossary filled",
+    "glossaryEmpty": "Glossary empty",
+    "asrLocalFree": "Local ASR · free",
+    "asrCloudPaid": "Cloud ASR · pay per use",
+    "batchQueueBadge": "Batch queue",
+    "startBatchWithCount": "Create batch job ({count} files)"
   },
   "batch": {
     "title": "Batch Queue",
@@ -116,7 +129,9 @@
     "tabs": {
       "pipeline": "Pipeline",
       "proofread": "Proofread",
-      "styleExport": "Style & Export"
+      "styleExport": "Style & Export",
+      "runInfo": "Run details",
+      "nodeParams": "Node parameters"
     },
     "backToBatch": "Back to Batch",
     "overviewCost": "Task Cost Summary",
@@ -174,7 +189,15 @@
       "logSummary": "Execution Summary"
     },
     "noTaskSelected": "Select a task from history or create a new one",
-    "placeholderNote": "Detailed Pipeline, Proofread, and Style Preview workspace for this task"
+    "placeholderNote": "Detailed Pipeline, Proofread, and Style Preview workspace for this task",
+    "meter": {
+      "input": "Regular input",
+      "cache": "Cache hit",
+      "output": "Regular output",
+      "thinking": "Thinking"
+    },
+    "upstreamCacheReuse": "Upstream cache reuse",
+    "advancedTuning": "Advanced tuning"
   },
   "proofread": {
     "title": "Bilingual Proofreading",
@@ -276,7 +299,55 @@
     },
     "saveTemplateAction": "Save",
     "exportJobStatus": "Export Jobs",
-    "exportQueued": "Export job queued"
+    "exportQueued": "Export job queued",
+    "liveSyncBadge": "Live style overlay",
+    "prevCue": "Previous cue",
+    "nextCue": "Next cue",
+    "originalRatioBadge": "Source {ratio} · {width}×{height}",
+    "selectFormatTitle": "Choose export format",
+    "equalPeerHint": "Five peer options; the primary button follows your choice",
+    "trackMode": {
+      "both": "Both tracks",
+      "primary": "Primary only",
+      "secondary": "Secondary only"
+    },
+    "formats": {
+      "srt": {
+        "title": ".SRT subtitles",
+        "sub": "Plain-text subtitle file",
+        "pill": "Lightweight & universal",
+        "desc": "Text and timecodes only, with no styling information",
+        "cta": "Export .SRT"
+      },
+      "ass": {
+        "title": ".ASS subtitles",
+        "sub": "Fully styled subtitles",
+        "pill": "Keeps the current bilingual styling",
+        "desc": "Writes a standard .ASS file preserving primary and secondary styles",
+        "cta": "Export .ASS"
+      },
+      "soft_sub_mkv": {
+        "title": "Soft-sub MKV",
+        "sub": "Muxed subtitle track",
+        "pill": "No video re-encode",
+        "desc": "Muxes the subtitles as a separate track into MKV with zero quality loss",
+        "cta": "Export soft-sub MKV"
+      },
+      "soft_sub_mp4": {
+        "title": "Soft-sub MP4",
+        "sub": "Muxed subtitle track",
+        "pill": "Best player compatibility",
+        "desc": "Muxes the subtitles into MP4 so players can toggle them freely",
+        "cta": "Export soft-sub MP4"
+      },
+      "hard_sub_mp4": {
+        "title": "Hard-sub MP4",
+        "sub": "Subtitles burned in",
+        "pill": "Requires re-encoding",
+        "desc": "Burns the subtitles into the picture so any player shows them",
+        "cta": "Export hard-sub MP4"
+      }
+    }
   },
   "cost": {
     "stage": {
@@ -462,7 +533,14 @@
     "advancedSha256": "Advanced Verification (SHA-256)",
     "expectedSha256": "Expected SHA-256 (64 hex chars)",
     "sha256Placeholder": "Enter 64-character hex SHA-256 checksum (optional)",
-    "sha256InvalidError": "Please enter a valid 64-character SHA-256 checksum before downloading"
+    "sha256InvalidError": "Please enter a valid 64-character SHA-256 checksum before downloading",
+    "editModel": "Edit model",
+    "saveModel": "Save model",
+    "cloudBilledBadge": "Cloud billed",
+    "manualPathImport": "Manual path import",
+    "coreComponentsTitle": "Core components checklist",
+    "coreComponentsHint": "Missing components block the matching pipeline steps",
+    "threadsHint": "Inference threads; keep it at or below the physical core count"
   },
   "settings": {
     "title": "Settings",
@@ -506,7 +584,13 @@
     "clearAllCache": "Clear All Cache",
     "saveSettings": "Save Settings",
     "savedToast": "Settings saved",
-    "unsavedChanges": "Unsaved changes"
+    "unsavedChanges": "Unsaved changes",
+    "instantBadge": "Applies immediately",
+    "manualSaveBadge": "Save after editing",
+    "wcagBtnBadge": "Button contrast",
+    "wcagTextBadge": "Text contrast",
+    "decreaseConcurrency": "Decrease concurrency",
+    "increaseConcurrency": "Increase concurrency"
   },
   "workflow": {
     "preset": {
@@ -551,5 +635,14 @@
     "proofread_overwrite_requires_confirmation": "Confirmation required: rerunning the pipeline overwrites your manual proofreading. Export or copy the current text first, then confirm to continue.",
     "other": "Operation failed: an unexpected error occurred. Retry, and check the logs or restart the app if it persists. Details: {detail}",
     "partial_probe_failed": "Some files were skipped: {detail} has no audio track or cannot be parsed. The remaining files were added normally; inspect and re-import the skipped ones."
+  },
+  "dock": {
+    "toggleNodeDetail": "Node detail",
+    "toggleStyleParams": "Subtitle style",
+    "toggleNodeParams": "Node parameters",
+    "expand": "Expand",
+    "collapse": "Collapse",
+    "resizerTitle": "Drag to resize the panel, double-click to reset",
+    "resetWidthToast": "Width reset to default"
   }
 }

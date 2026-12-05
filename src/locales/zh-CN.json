@@ -25,7 +25,8 @@
     "emptyHistory": "暂无历史任务",
     "batchGroup": "批量任务 ({count})",
     "collapse": "收起",
-    "expand": "展开"
+    "expand": "展开",
+    "toggleTheme": "切换浅色 / 深色"
   },
   "status": {
     "pending": "等待中",
@@ -80,7 +81,19 @@
     "batchName": "批次名称",
     "batchNamePlaceholder": "可选批次名称（留空自动生成）",
     "duration": "时长",
-    "noFilesYet": "选择媒体文件后将在此显示音轨详情与费用预估"
+    "noFilesYet": "选择媒体文件后将在此显示音轨详情与费用预估",
+    "scopeSingle": "单文件预估",
+    "scopeBatch": "{count} 个文件合计预估",
+    "enabledSteps": "已启用 {enabled} / {total} 步",
+    "skippedSavedHint": "该节点已关闭，此处显示其最近一次启用时的预估费用",
+    "skipped": "已跳过（省 {amount}）",
+    "requiredStep": "固定阶段",
+    "glossaryFilled": "术语表已填写",
+    "glossaryEmpty": "术语表未填写",
+    "asrLocalFree": "本地识别 · 免费",
+    "asrCloudPaid": "云端识别 · 按量计费",
+    "batchQueueBadge": "批量队列",
+    "startBatchWithCount": "创建批量任务（{count} 个文件）"
   },
   "batch": {
     "title": "批量任务队列",
@@ -116,7 +129,9 @@
     "tabs": {
       "pipeline": "处理流程",
       "proofread": "字幕校对",
-      "styleExport": "字幕样式与导出"
+      "styleExport": "字幕样式与导出",
+      "runInfo": "运行详情",
+      "nodeParams": "节点参数"
     },
     "backToBatch": "返回批量列表",
     "overviewCost": "整体费用汇总",
@@ -174,7 +189,15 @@
       "logSummary": "执行摘要"
     },
     "noTaskSelected": "请从左侧选择一个任务，或新建任务",
-    "placeholderNote": "此任务的处理流程、字幕校对与样式导出工作区"
+    "placeholderNote": "此任务的处理流程、字幕校对与样式导出工作区",
+    "meter": {
+      "input": "常规输入",
+      "cache": "缓存命中",
+      "output": "常规输出",
+      "thinking": "思考"
+    },
+    "upstreamCacheReuse": "上游缓存复用",
+    "advancedTuning": "高级调优"
   },
   "proofread": {
     "title": "双栏字幕校对",
@@ -276,7 +299,55 @@
     },
     "saveTemplateAction": "保存",
     "exportJobStatus": "导出与合成任务",
-    "exportQueued": "已加入导出队列"
+    "exportQueued": "已加入导出队列",
+    "liveSyncBadge": "实时样式叠加",
+    "prevCue": "上一句",
+    "nextCue": "下一句",
+    "originalRatioBadge": "原视频 {ratio} · {width}×{height}",
+    "selectFormatTitle": "选择导出格式",
+    "equalPeerHint": "5 种格式平级单选，右侧主按钮随选择动态切换",
+    "trackMode": {
+      "both": "同时展开",
+      "primary": "仅主字幕",
+      "secondary": "仅副字幕"
+    },
+    "formats": {
+      "srt": {
+        "title": ".SRT 字幕",
+        "sub": "纯文本字幕文件",
+        "pill": "轻量通用",
+        "desc": "仅输出文本与时间码，不包含任何样式信息",
+        "cta": "导出 .SRT 字幕"
+      },
+      "ass": {
+        "title": ".ASS 字幕",
+        "sub": "完整样式字幕",
+        "pill": "完整保留当前双语样式",
+        "desc": "输出标准 .ASS 字幕文件，完整保留主/副字幕样式",
+        "cta": "导出 .ASS 字幕"
+      },
+      "soft_sub_mkv": {
+        "title": "软字幕 MKV",
+        "sub": "内封字幕轨道",
+        "pill": "不重新编码画面",
+        "desc": "将字幕作为独立轨道封装进 MKV，画质零损失",
+        "cta": "导出软字幕 MKV"
+      },
+      "soft_sub_mp4": {
+        "title": "软字幕 MP4",
+        "sub": "内封字幕轨道",
+        "pill": "播放器兼容性最好",
+        "desc": "将字幕作为独立轨道封装进 MP4，播放器可自由开关",
+        "cta": "导出软字幕 MP4"
+      },
+      "hard_sub_mp4": {
+        "title": "硬字幕 MP4",
+        "sub": "字幕烧录进画面",
+        "pill": "需要重新编码",
+        "desc": "将字幕直接烧录进画面，任何播放器都能正常显示",
+        "cta": "导出硬字幕 MP4"
+      }
+    }
   },
   "cost": {
     "stage": {
@@ -462,7 +533,14 @@
     "advancedSha256": "高级校验（SHA-256）",
     "expectedSha256": "期望 SHA-256 校验值（64 位十六进制）",
     "sha256Placeholder": "输入 64 位十六进制 SHA-256 校验值（可选）",
-    "sha256InvalidError": "开始真实下载前请输入有效的 64 位十六进制 SHA-256 校验值"
+    "sha256InvalidError": "开始真实下载前请输入有效的 64 位十六进制 SHA-256 校验值",
+    "editModel": "编辑模型",
+    "saveModel": "保存模型",
+    "cloudBilledBadge": "云端计费",
+    "manualPathImport": "手动路径导入",
+    "coreComponentsTitle": "核心组件就绪清单",
+    "coreComponentsHint": "以下组件缺失时，对应流程步骤将无法运行",
+    "threadsHint": "推理线程数，建议不超过物理核心数"
   },
   "settings": {
     "title": "应用设置",
@@ -506,7 +584,13 @@
     "clearAllCache": "一键清理全部缓存",
     "saveSettings": "保存设置",
     "savedToast": "设置已保存",
-    "unsavedChanges": "有未保存的更改"
+    "unsavedChanges": "有未保存的更改",
+    "instantBadge": "即时生效",
+    "manualSaveBadge": "修改后点击保存",
+    "wcagBtnBadge": "按钮对比度",
+    "wcagTextBadge": "文字对比度",
+    "decreaseConcurrency": "减少并发数",
+    "increaseConcurrency": "增加并发数"
   },
   "workflow": {
     "preset": {
@@ -551,5 +635,14 @@
     "proofread_overwrite_requires_confirmation": "需要先确认覆盖：重跑流水线会覆盖当前手工校对内容。如需保留，请先导出或复制校对文本，再确认继续。",
     "other": "操作失败：发生未预期的错误。请重试；若持续失败，请查看日志或重启应用。详情：{detail}",
     "partial_probe_failed": "部分文件无法加入：{detail} 缺少音轨或无法解析。其余文件已正常入列，请检查这些文件后单独重新导入。"
+  },
+  "dock": {
+    "toggleNodeDetail": "节点详情",
+    "toggleStyleParams": "字幕样式",
+    "toggleNodeParams": "节点参数",
+    "expand": "展开",
+    "collapse": "收起",
+    "resizerTitle": "左右拖动调节右栏宽度，双击恢复默认",
+    "resetWidthToast": "已恢复默认宽度"
   }
 }
