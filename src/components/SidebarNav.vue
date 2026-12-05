@@ -4,15 +4,18 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
-  Film,
-  Layers,
+  Moon,
   Plus,
   Settings,
   Sliders,
+  Subtitles,
+  Sun,
 } from 'lucide-vue-next';
 import type { TaskHistoryItem, TaskStatus } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
+import { useTheme } from '@/composables/useTheme';
 import { useAppStore, type WorkspaceView } from '@/stores/useAppStore';
+import { useConfigStore } from '@/stores/useConfigStore';
 
 type HistoryEntry =
   | { kind: 'standalone'; item: TaskHistoryItem }
@@ -29,7 +32,9 @@ const STATUS_DOT_CLASSES: Record<TaskStatus, string> = {
 };
 
 const { t } = useI18n();
+const { resolvedTheme, applyTheme } = useTheme();
 const appStore = useAppStore();
+const configStore = useConfigStore();
 
 const collapsedBatches = reactive<Record<string, boolean>>({});
 
@@ -78,17 +83,46 @@ function formatLangPair(item: TaskHistoryItem): string {
 function statusDotClass(status: TaskStatus): string {
   return STATUS_DOT_CLASSES[status] ?? STATUS_DOT_CLASSES.pending;
 }
+
+function toggleTheme(): void {
+  const nextMode: 'light' | 'dark' = resolvedTheme.value === 'dark' ? 'light' : 'dark';
+  applyTheme(nextMode, configStore.settings.accent_color);
+  configStore
+    .saveSettings({ ...configStore.settings, theme_mode: nextMode })
+    .catch((err) => appStore.setError(err));
+}
 </script>
 
 <template>
   <aside
     class="w-[212px] xl:w-[236px] shrink-0 h-full flex flex-col bg-sidebar border-r border-hairline select-none"
   >
-    <div class="p-3.5 pb-2 space-y-3 border-b border-hairline">
-      <div class="flex items-center px-1">
-        <span class="text-sm font-semibold tracking-tight text-ink">{{ t('app.name') }}</span>
+    <!-- Brand + quick light/dark toggle -->
+    <div class="h-12 shrink-0 px-3.5 flex items-center justify-between border-b border-hairline">
+      <div class="flex items-center gap-2 min-w-0 font-semibold text-sm text-ink">
+        <span
+          class="w-[22px] h-[22px] rounded-md inline-flex items-center justify-center shrink-0 bg-accent text-accent-fg"
+        >
+          <Subtitles class="w-3.5 h-3.5" />
+        </span>
+        <span class="truncate whitespace-nowrap">{{ t('app.name') }}</span>
       </div>
 
+      <button
+        type="button"
+        data-testid="quick-theme-btn"
+        :aria-label="t('nav.toggleTheme')"
+        :title="t('nav.toggleTheme')"
+        class="p-1.5 rounded-[8px] text-ink-muted hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] shrink-0"
+        @click="toggleTheme"
+      >
+        <Moon v-if="resolvedTheme !== 'dark'" class="w-4 h-4" />
+        <Sun v-else class="w-4 h-4" />
+      </button>
+    </div>
+
+    <!-- Primary CTA -->
+    <div class="p-3 pb-2 shrink-0">
       <button
         type="button"
         data-testid="nav-new-task"
@@ -98,90 +132,93 @@ function statusDotClass(status: TaskStatus): string {
         <Plus class="w-4 h-4 shrink-0" />
         <span>{{ t('nav.newTask') }}</span>
       </button>
-
-      <nav data-testid="nav-config-section" class="space-y-1 pt-1">
-        <div class="px-2 pb-1 text-xs font-medium text-ink-muted">
-          {{ t('nav.configSection') }}
-        </div>
-
-        <button
-          type="button"
-          data-testid="nav-presets"
-          class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-[13px] transition-colors"
-          :class="
-            isConfigActive('presets')
-              ? 'bg-active-bg text-active-fg font-medium'
-              : 'text-ink-secondary hover:bg-hover-bg hover:text-ink'
-          "
-          @click="appStore.navigateTo('presets')"
-        >
-          <Sliders class="w-4 h-4 shrink-0" />
-          <span class="truncate">{{ t('nav.workflowPresets') }}</span>
-        </button>
-
-        <button
-          type="button"
-          data-testid="nav-models"
-          class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-[13px] transition-colors"
-          :class="
-            isConfigActive('models')
-              ? 'bg-active-bg text-active-fg font-medium'
-              : 'text-ink-secondary hover:bg-hover-bg hover:text-ink'
-          "
-          @click="appStore.navigateTo('models')"
-        >
-          <Cpu class="w-4 h-4 shrink-0" />
-          <span class="truncate">{{ t('nav.modelsEngines') }}</span>
-        </button>
-
-        <button
-          type="button"
-          data-testid="nav-settings"
-          class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-[13px] transition-colors"
-          :class="
-            isConfigActive('settings')
-              ? 'bg-active-bg text-active-fg font-medium'
-              : 'text-ink-secondary hover:bg-hover-bg hover:text-ink'
-          "
-          @click="appStore.navigateTo('settings')"
-        >
-          <Settings class="w-4 h-4 shrink-0" />
-          <span class="truncate">{{ t('nav.settings') }}</span>
-        </button>
-      </nav>
     </div>
 
-    <section
-      data-testid="nav-history-section"
-      class="flex-1 min-h-0 overflow-y-auto thin-scroll p-3 space-y-2"
+    <!-- Workspace configuration (pinned above history) -->
+    <nav
+      data-testid="nav-config-section"
+      class="px-2 pb-2.5 shrink-0 flex flex-col gap-0.5 border-b border-hairline"
+      :aria-label="t('nav.configSection')"
     >
-      <div class="px-2 text-xs font-medium text-ink-muted">
+      <div class="px-2 pt-1.5 pb-1 text-xs font-medium text-ink-muted">
+        {{ t('nav.configSection') }}
+      </div>
+
+      <button
+        type="button"
+        data-testid="nav-presets"
+        class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-[13px] transition-colors"
+        :class="
+          isConfigActive('presets')
+            ? 'bg-active-bg text-active-fg font-medium'
+            : 'text-ink-secondary hover:bg-hover-bg hover:text-ink'
+        "
+        @click="appStore.navigateTo('presets')"
+      >
+        <Sliders class="w-4 h-4 shrink-0" />
+        <span class="truncate">{{ t('nav.workflowPresets') }}</span>
+      </button>
+
+      <button
+        type="button"
+        data-testid="nav-models"
+        class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-[13px] transition-colors"
+        :class="
+          isConfigActive('models')
+            ? 'bg-active-bg text-active-fg font-medium'
+            : 'text-ink-secondary hover:bg-hover-bg hover:text-ink'
+        "
+        @click="appStore.navigateTo('models')"
+      >
+        <Cpu class="w-4 h-4 shrink-0" />
+        <span class="truncate">{{ t('nav.modelsEngines') }}</span>
+      </button>
+
+      <button
+        type="button"
+        data-testid="nav-settings"
+        class="w-full flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-[13px] transition-colors"
+        :class="
+          isConfigActive('settings')
+            ? 'bg-active-bg text-active-fg font-medium'
+            : 'text-ink-secondary hover:bg-hover-bg hover:text-ink'
+        "
+        @click="appStore.navigateTo('settings')"
+      >
+        <Settings class="w-4 h-4 shrink-0" />
+        <span class="truncate">{{ t('nav.settings') }}</span>
+      </button>
+    </nav>
+
+    <!-- History: flat navigation rows, scrolls independently -->
+    <section data-testid="nav-history-section" class="flex-1 min-h-0 overflow-y-auto thin-scroll px-2 pb-3">
+      <div class="px-2 pt-2.5 pb-1 text-xs font-medium text-ink-muted">
         {{ t('nav.historySection') }}
       </div>
 
       <div
         v-if="groupedHistory.length === 0"
-        class="px-3 py-6 text-center text-xs text-ink-muted rounded-[12px] border border-dashed border-hairline"
+        class="px-3 py-6 text-center text-xs text-ink-muted"
       >
         {{ t('nav.emptyHistory') }}
       </div>
 
-      <div v-else class="space-y-1.5">
+      <div v-else class="flex flex-col gap-0.5">
         <template
           v-for="entry in groupedHistory"
           :key="entry.kind === 'batch' ? `batch-${entry.batchId}` : `task-${entry.item.id}`"
         >
           <!-- Batch group -->
-          <div
-            v-if="entry.kind === 'batch'"
-            class="rounded-[12px] border border-hairline bg-surface/60 overflow-hidden"
-          >
-            <div class="flex items-center gap-1 px-2 py-1.5">
+          <div v-if="entry.kind === 'batch'" class="flex flex-col">
+            <div
+              class="flex items-center gap-0.5 rounded-[10px] pr-1 transition-colors hover:bg-hover-bg"
+            >
               <button
                 type="button"
                 :data-testid="`toggle-batch-${entry.batchId}`"
                 :aria-label="isBatchCollapsed(entry.batchId) ? t('nav.expand') : t('nav.collapse')"
-                class="p-1 rounded-[8px] text-ink-muted hover:text-ink hover:bg-hover-bg"
+                :title="isBatchCollapsed(entry.batchId) ? t('nav.expand') : t('nav.collapse')"
+                class="w-6 h-6 inline-flex items-center justify-center rounded-[8px] text-ink-muted hover:text-ink shrink-0"
                 @click.stop="toggleBatchCollapse(entry.batchId)"
               >
                 <ChevronRight v-if="isBatchCollapsed(entry.batchId)" class="w-3.5 h-3.5" />
@@ -191,64 +228,50 @@ function statusDotClass(status: TaskStatus): string {
               <button
                 type="button"
                 :data-testid="`history-batch-${entry.batchId}`"
-                class="flex-1 min-w-0 flex items-center justify-between gap-2 px-2 py-1 rounded-[8px] text-left text-xs transition-colors"
+                class="flex-1 min-w-0 flex items-center gap-2 py-1.5 pr-1 text-left text-[13px] font-medium transition-colors"
                 :class="
                   appStore.activeView === 'batch' && appStore.selectedBatchId === entry.batchId
-                    ? 'bg-active-bg text-active-fg font-medium'
-                    : 'text-ink font-medium hover:bg-hover-bg'
+                    ? 'bg-active-bg text-active-fg'
+                    : 'text-ink-secondary hover:text-ink'
                 "
                 @click="appStore.openBatch(entry.batchId)"
               >
-                <span class="flex items-center gap-1.5 min-w-0">
-                  <Layers class="w-3.5 h-3.5 shrink-0" />
-                  <span class="truncate">
-                    {{ entry.batchName || t('nav.batchGroup', { count: entry.items.length }) }}
-                  </span>
+                <span class="w-2 h-2 rounded-full shrink-0 bg-sky-500" aria-hidden="true" />
+                <span class="truncate flex-1">
+                  {{ entry.batchName || t('nav.batchGroup', { count: entry.items.length }) }}
                 </span>
-                <span class="tabular-nums text-xs opacity-80 shrink-0">
+                <span class="tabular-nums text-xs text-ink-muted shrink-0">
                   {{ entry.items.length }}
                 </span>
               </button>
             </div>
 
-            <div v-if="!isBatchCollapsed(entry.batchId)" class="pl-5 pr-1.5 pb-1.5 space-y-1">
+            <div v-if="!isBatchCollapsed(entry.batchId)" class="pl-4 flex flex-col gap-0.5 mb-1">
               <button
                 v-for="child in entry.items"
                 :key="child.id"
                 type="button"
                 :data-testid="`history-task-${child.id}`"
-                class="w-full flex flex-col gap-1 px-2.5 py-1.5 rounded-[10px] text-left transition-colors"
+                class="w-full flex items-start gap-2 pl-2 pr-2 py-1.5 rounded-[10px] text-left transition-colors"
                 :class="
                   appStore.activeView === 'task-detail' && appStore.selectedTaskId === child.id
                     ? 'bg-active-bg text-active-fg font-medium'
-                    : 'hover:bg-hover-bg text-ink'
+                    : 'text-ink hover:bg-hover-bg'
                 "
                 @click="appStore.openTask(child.id)"
               >
-                <span class="text-[13px] font-medium truncate">{{ child.title }}</span>
-                <span class="flex items-center justify-between gap-1 text-xs">
-                  <span
-                    class="truncate tabular-nums"
-                    :class="
-                      appStore.activeView === 'task-detail' && appStore.selectedTaskId === child.id
-                        ? ''
-                        : 'text-ink-secondary'
-                    "
-                  >
+                <span
+                  class="w-2 h-2 rounded-full shrink-0 mt-1.5"
+                  :class="statusDotClass(child.status)"
+                  aria-hidden="true"
+                />
+                <span class="min-w-0 flex-1">
+                  <span class="block truncate text-[13px] leading-tight">{{ child.title }}</span>
+                  <span class="block truncate text-xs text-ink-muted tabular-nums leading-tight mt-0.5">
                     {{ formatLangPair(child) }}
                   </span>
-                  <span
-                    class="inline-flex items-center shrink-0"
-                    :title="t(`status.${child.status}`)"
-                  >
-                    <span
-                      class="w-2 h-2 rounded-full"
-                      :class="statusDotClass(child.status)"
-                      aria-hidden="true"
-                    />
-                    <span class="sr-only">{{ t(`status.${child.status}`) }}</span>
-                  </span>
                 </span>
+                <span class="sr-only">{{ t(`status.${child.status}`) }}</span>
               </button>
             </div>
           </div>
@@ -258,41 +281,26 @@ function statusDotClass(status: TaskStatus): string {
             v-else
             type="button"
             :data-testid="`history-task-${entry.item.id}`"
-            class="w-full flex flex-col gap-1 px-3 py-2 rounded-[12px] border text-left transition-colors"
+            class="w-full flex items-start gap-2 pl-2 pr-2 py-1.5 rounded-[10px] text-left transition-colors"
             :class="
               appStore.activeView === 'task-detail' && appStore.selectedTaskId === entry.item.id
-                ? 'bg-active-bg text-active-fg font-medium border-border-soft'
-                : 'border-hairline bg-surface/70 hover:bg-hover-bg text-ink'
+                ? 'bg-active-bg text-active-fg font-medium'
+                : 'text-ink hover:bg-hover-bg'
             "
             @click="appStore.openTask(entry.item.id)"
           >
-            <span class="flex items-center gap-1.5 min-w-0">
-              <Film class="w-3.5 h-3.5 shrink-0 opacity-75" />
-              <span class="text-[13px] font-medium truncate">{{ entry.item.title }}</span>
-            </span>
-            <span class="flex items-center justify-between gap-2 text-xs">
-              <span
-                class="truncate tabular-nums"
-                :class="
-                  appStore.activeView === 'task-detail' && appStore.selectedTaskId === entry.item.id
-                    ? ''
-                    : 'text-ink-secondary'
-                "
-              >
+            <span
+              class="w-2 h-2 rounded-full shrink-0 mt-1.5"
+              :class="statusDotClass(entry.item.status)"
+              aria-hidden="true"
+            />
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-[13px] leading-tight">{{ entry.item.title }}</span>
+              <span class="block truncate text-xs text-ink-muted tabular-nums leading-tight mt-0.5">
                 {{ formatLangPair(entry.item) }}
               </span>
-              <span
-                class="inline-flex items-center shrink-0"
-                :title="t(`status.${entry.item.status}`)"
-              >
-                <span
-                  class="w-2 h-2 rounded-full"
-                  :class="statusDotClass(entry.item.status)"
-                  aria-hidden="true"
-                />
-                <span class="sr-only">{{ t(`status.${entry.item.status}`) }}</span>
-              </span>
             </span>
+            <span class="sr-only">{{ t(`status.${entry.item.status}`) }}</span>
           </button>
         </template>
       </div>

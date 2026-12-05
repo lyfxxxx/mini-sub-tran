@@ -640,149 +640,151 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="clarity-card p-4 flex-1 min-h-0 flex flex-col gap-3">
-    <!-- Header & Toolbar -->
-    <div class="flex flex-wrap items-center justify-between gap-3 shrink-0">
-      <div class="flex flex-wrap items-center gap-2.5 min-w-0">
-        <h2 class="text-sm font-semibold text-ink">{{ t('proofread.title') }}</h2>
+  <div ref="rootRef" class="flex-1 min-h-0 flex flex-col overflow-hidden bg-app">
+    <!-- Cardless toolbar -->
+    <div class="shrink-0 border-b border-hairline bg-app">
+      <div class="stage-inner py-2.5 space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center gap-2.5 min-w-0">
+            <span class="text-[13px] font-semibold tabular-nums text-ink whitespace-nowrap">
+              {{ t('proofread.cueCount', { count: localCues.length }) }}
+            </span>
 
-        <span class="text-xs px-2 py-0.5 rounded-full bg-surface-muted text-ink-secondary tabular-nums">
-          {{ t('proofread.cueCount', { count: localCues.length }) }}
-        </span>
+            <div class="relative">
+              <Search class="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref="searchInputRef"
+                v-model="searchQuery"
+                data-testid="proofread-search"
+                type="search"
+                :placeholder="t('proofread.searchPlaceholder')"
+                class="pl-8 pr-3 py-1.5 rounded-[10px] border border-hairline bg-input-bg text-xs text-ink w-52 xl:w-56 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              />
+            </div>
 
-        <span
-          v-if="qualityChecking"
-          data-testid="proofread-quality-checking"
-          class="text-xs px-2 py-0.5 rounded-full bg-surface-muted text-ink-muted"
-        >
-          {{ t('proofread.qualityChecking') }}
-        </span>
-        <span
-          v-else-if="qualityReport && issueCount === 0"
-          data-testid="proofread-quality-passed"
-          class="text-xs px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-        >
-          {{ t('proofread.qualityPassed') }}
-        </span>
-        <span
-          v-else-if="issueCount > 0"
-          data-testid="proofread-quality-summary"
-          class="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 tabular-nums"
-        >
-          {{ t('proofread.qualitySummary', { count: issueCount }) }}
-        </span>
+            <div
+              role="group"
+              :aria-label="t('proofread.title')"
+              class="inline-flex p-0.5 rounded-[10px] bg-surface-muted border border-hairline gap-0.5 shrink-0"
+            >
+              <button
+                type="button"
+                data-testid="proofread-filter-all"
+                :aria-pressed="filterMode === 'all'"
+                class="px-2.5 py-1 rounded-[8px] text-xs whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                :class="
+                  filterMode === 'all'
+                    ? 'bg-surface text-ink shadow-tab font-semibold'
+                    : 'text-ink-muted hover:text-ink font-medium'
+                "
+                @click="filterMode = 'all'"
+              >
+                {{ t('proofread.filterAll') }}
+              </button>
+              <button
+                type="button"
+                data-testid="proofread-filter-issues"
+                :data-issue-count="issueCount"
+                :aria-pressed="filterMode === 'issues'"
+                class="px-2.5 py-1 rounded-[8px] text-xs whitespace-nowrap tabular-nums transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                :class="
+                  filterMode === 'issues'
+                    ? 'bg-surface text-ink shadow-tab font-semibold'
+                    : 'text-ink-muted hover:text-ink font-medium'
+                "
+                @click="filterMode = 'issues'"
+              >
+                {{ t('proofread.filterIssues', { count: issueCount }) }}
+              </button>
+            </div>
 
-        <span
-          v-if="searchQuery.trim()"
-          class="text-xs px-2 py-0.5 rounded-full bg-accent-soft text-accent-text tabular-nums"
-        >
-          {{ t('proofread.filterMatches', { count: filteredCues.length }) }}
-        </span>
+            <span
+              v-if="qualityChecking"
+              data-testid="proofread-quality-checking"
+              class="text-xs px-2 py-0.5 rounded-full bg-surface-muted text-ink-muted whitespace-nowrap"
+            >
+              {{ t('proofread.qualityChecking') }}
+            </span>
+            <span
+              v-else-if="qualityReport && issueCount === 0"
+              data-testid="proofread-quality-passed"
+              class="text-xs px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 whitespace-nowrap"
+            >
+              {{ t('proofread.qualityPassed') }}
+            </span>
+            <span
+              v-else-if="issueCount > 0"
+              data-testid="proofread-quality-summary"
+              class="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 tabular-nums whitespace-nowrap"
+            >
+              {{ t('proofread.qualitySummary', { count: issueCount }) }}
+            </span>
 
-        <span
-          v-if="isDirtyOrManual"
-          data-testid="proofread-manual-badge"
-          class="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/25"
-        >
-          {{ t('proofread.manualDirtyBadge') }}
-        </span>
+            <span
+              v-if="searchQuery.trim()"
+              class="text-xs px-2 py-0.5 rounded-full bg-accent-soft text-accent-text tabular-nums whitespace-nowrap"
+            >
+              {{ t('proofread.filterMatches', { count: filteredCues.length }) }}
+            </span>
 
-        <span
-          v-if="hasUnsavedEdits"
-          class="text-xs text-amber-600 dark:text-amber-400"
-        >
-          {{ t('proofread.unsavedChanges') }}
-        </span>
+            <span
+              v-if="isDirtyOrManual"
+              data-testid="proofread-manual-badge"
+              class="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/25 whitespace-nowrap"
+            >
+              {{ t('proofread.manualDirtyBadge') }}
+            </span>
 
-        <span
-          v-else-if="savedNotice"
-          data-testid="proofread-saved-badge"
-          class="text-xs text-emerald-600 dark:text-emerald-400"
-        >
-          {{ t('proofread.saved') }}
-        </span>
-      </div>
+            <span
+              v-if="hasUnsavedEdits"
+              class="text-xs text-amber-600 dark:text-amber-400 whitespace-nowrap"
+            >
+              {{ t('proofread.unsavedChanges') }}
+            </span>
 
-      <div class="flex flex-wrap items-center gap-2.5">
-        <div
-          role="group"
-          :aria-label="t('proofread.title')"
-          class="inline-flex p-0.5 rounded-[10px] bg-surface-muted border border-hairline gap-0.5 shrink-0"
-        >
-          <button
-            type="button"
-            data-testid="proofread-filter-all"
-            :aria-pressed="filterMode === 'all'"
-            class="px-2.5 py-1 rounded-[8px] text-xs whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            :class="
-              filterMode === 'all'
-                ? 'bg-surface text-ink shadow-tab font-semibold'
-                : 'text-ink-muted hover:text-ink font-medium'
-            "
-            @click="filterMode = 'all'"
-          >
-            {{ t('proofread.filterAll') }}
-          </button>
-          <button
-            type="button"
-            data-testid="proofread-filter-issues"
-            :data-issue-count="issueCount"
-            :aria-pressed="filterMode === 'issues'"
-            class="px-2.5 py-1 rounded-[8px] text-xs whitespace-nowrap tabular-nums transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            :class="
-              filterMode === 'issues'
-                ? 'bg-surface text-ink shadow-tab font-semibold'
-                : 'text-ink-muted hover:text-ink font-medium'
-            "
-            @click="filterMode = 'issues'"
-          >
-            {{ t('proofread.filterIssues', { count: issueCount }) }}
-          </button>
+            <span
+              v-else-if="savedNotice"
+              data-testid="proofread-saved-badge"
+              class="text-xs text-emerald-600 dark:text-emerald-400 whitespace-nowrap"
+            >
+              {{ t('proofread.saved') }}
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="save-proofread-btn"
+              :disabled="disabled || saving || hasTimeErrors || localCues.length === 0"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="saveChanges"
+            >
+              <Save class="w-3.5 h-3.5" />
+              <span>{{ t('proofread.save') }}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="proofread-next-style-btn"
+              class="btn-accent inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="emit('next-step')"
+            >
+              <span>{{ t('proofread.nextToStyle') }}</span>
+              <ArrowRight class="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
-        <div class="relative">
-          <Search class="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            ref="searchInputRef"
-            v-model="searchQuery"
-            data-testid="proofread-search"
-            type="search"
-            :placeholder="t('proofread.searchPlaceholder')"
-            class="pl-8 pr-3 py-1.5 rounded-[10px] border border-hairline bg-input-bg text-xs text-ink w-56 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-          />
-        </div>
-
-        <button
-          type="button"
-          data-testid="save-proofread-btn"
-          :disabled="disabled || saving || hasTimeErrors || localCues.length === 0"
-          class="btn-accent inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-          @click="saveChanges"
-        >
-          <Save class="w-3.5 h-3.5" />
-          <span>{{ t('proofread.save') }}</span>
-        </button>
-
-        <button
-          type="button"
-          data-testid="proofread-next-style-btn"
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-          @click="emit('next-step')"
-        >
-          <span>{{ t('proofread.nextToStyle') }}</span>
-          <ArrowRight class="w-3.5 h-3.5" />
-        </button>
+        <p class="text-xs text-ink-muted" data-testid="proofread-shortcuts-hint">
+          {{ t('proofread.shortcutsHint') }}
+        </p>
       </div>
     </div>
-
-    <p class="text-xs text-ink-muted shrink-0 -mt-1" data-testid="proofread-shortcuts-hint">
-      {{ t('proofread.shortcutsHint') }}
-    </p>
 
     <!-- Empty State -->
     <div
       v-if="localCues.length === 0"
-      class="flex-1 min-h-[240px] flex items-center justify-center py-12 text-center text-sm text-ink-muted border border-dashed border-hairline rounded-[12px]"
+      class="flex-1 min-h-0 flex items-center justify-center px-6 py-12 text-center text-sm text-ink-muted"
     >
       {{ t('proofread.empty') }}
     </div>
@@ -791,207 +793,206 @@ onBeforeUnmount(() => {
     <div
       v-else-if="filteredCues.length === 0"
       data-testid="proofread-filter-empty"
-      class="flex-1 min-h-[240px] flex items-center justify-center py-12 text-center text-sm text-ink-muted border border-dashed border-hairline rounded-[12px]"
+      class="flex-1 min-h-0 flex items-center justify-center px-6 py-12 text-center text-sm text-ink-muted"
     >
       {{ t('proofread.filterMatches', { count: 0 }) }}
     </div>
 
-    <!-- Virtualized Bilingual Table -->
-    <div
-      v-else
-      class="flex-1 min-h-0 flex flex-col rounded-[12px] border border-hairline overflow-hidden bg-surface"
-    >
-      <div
-        class="grid grid-cols-12 gap-2 px-3 py-2 bg-surface-muted/80 border-b border-hairline text-[13px] font-medium text-ink-muted shrink-0"
-      >
-        <div class="col-span-1">{{ t('proofread.colIndex') }}</div>
-        <div class="col-span-2">{{ t('proofread.colTime') }}</div>
-        <div class="col-span-4">{{ t('proofread.colSource') }}</div>
-        <div class="col-span-4">{{ t('proofread.colTarget') }}</div>
-        <div class="col-span-1 text-right"></div>
-      </div>
-
-      <div
-        ref="scrollContainerRef"
-        data-testid="proofread-scroll-container"
-        class="flex-1 min-h-[360px] overflow-y-auto thin-scroll relative"
-      >
+    <!-- Virtualized bilingual sheet (cardless, zero transitions) -->
+    <div v-else class="flex-1 min-h-0 flex flex-col overflow-hidden">
+      <div class="stage-inner flex-1 min-h-0 flex flex-col">
         <div
-          :style="{
-            height: `${totalSize}px`,
-            position: 'relative',
-            width: '100%',
-          }"
+          class="grid grid-cols-12 gap-2 px-2 py-2 bg-app border-b border-hairline text-xs font-semibold text-ink-muted shrink-0 sticky top-0 z-10"
+        >
+          <div class="col-span-1">{{ t('proofread.colIndex') }}</div>
+          <div class="col-span-2">{{ t('proofread.colTime') }}</div>
+          <div class="col-span-4">{{ t('proofread.colSource') }}</div>
+          <div class="col-span-4">{{ t('proofread.colTarget') }}</div>
+          <div class="col-span-1 text-right"></div>
+        </div>
+
+        <div
+          ref="scrollContainerRef"
+          data-testid="proofread-scroll-container"
+          class="flex-1 min-h-0 overflow-y-auto thin-scroll relative"
         >
           <div
-            v-for="row in renderedRows"
-            :key="String(row.vRow.key)"
-            :data-index="row.vRow.index"
-            :data-cue-id="row.cue?.id"
-            :data-issue-severity="row.issue?.severity"
-            data-testid="cue-row"
-            class="grid grid-cols-12 gap-2 items-center px-3 py-1.5 border-b border-border-soft border-l-[3px] bg-surface hover:bg-hover-bg"
-            :class="[
-              row.timeError ? 'z-20' : 'z-0',
-              row.issue
-                ? row.issue.severity === 'danger'
-                  ? 'border-l-[color:var(--color-danger)]'
-                  : 'border-l-[color:var(--color-warning)]'
-                : 'border-l-transparent',
-            ]"
             :style="{
-              position: 'absolute',
-              top: 0,
-              left: 0,
+              height: `${totalSize}px`,
+              position: 'relative',
               width: '100%',
-              height: `${row.vRow.size}px`,
-              transform: `translateY(${row.vRow.start}px)`,
             }"
           >
-            <template v-if="row.cue">
-              <div class="col-span-1 min-w-0 flex flex-col items-start gap-0.5">
-                <span class="text-xs font-medium tabular-nums text-ink-muted">
-                  #{{ row.cue.id }}
-                </span>
-                <span
-                  v-if="row.issue"
-                  :data-testid="`cue-issue-${row.cue.id}`"
-                  :title="issueTitle(row.issue)"
-                  :aria-label="issueTitle(row.issue)"
-                  class="inline-flex items-center px-1 rounded-[4px] text-xs font-medium whitespace-nowrap"
-                  :class="
-                    row.issue.severity === 'danger'
-                      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                  "
-                >
-                  {{ issueShortLabel(row.issue) }}
-                  <span v-if="row.issue.reasons.length > 1" class="ml-0.5 tabular-nums">
-                    +{{ row.issue.reasons.length - 1 }}
+            <div
+              v-for="row in renderedRows"
+              :key="String(row.vRow.key)"
+              :data-index="row.vRow.index"
+              :data-cue-id="row.cue?.id"
+              :data-issue-severity="row.issue?.severity"
+              data-testid="cue-row"
+              class="grid grid-cols-12 gap-2 items-center px-2 py-1.5 border-b border-border-soft border-l-[3px] bg-app hover:bg-hover-bg"
+              :class="[
+                row.timeError ? 'z-20' : 'z-0',
+                row.issue
+                  ? row.issue.severity === 'danger'
+                    ? 'border-l-[color:var(--color-danger)]'
+                    : 'border-l-[color:var(--color-warning)]'
+                  : 'border-l-transparent',
+              ]"
+              :style="{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                width: '100%',
+                height: `${row.vRow.size}px`,
+                transform: `translateY(${row.vRow.start}px)`,
+              }"
+            >
+              <template v-if="row.cue">
+                <div class="col-span-1 min-w-0 flex flex-col items-start gap-0.5">
+                  <span class="text-xs font-medium tabular-nums text-ink-muted">
+                    #{{ row.cue.id }}
                   </span>
-                </span>
-              </div>
-
-              <div class="col-span-2 relative space-y-0.5">
-                <div class="flex items-center gap-1">
-                  <input
-                    :data-testid="`cue-start-${row.cue.id}`"
-                    type="text"
-                    :disabled="disabled"
-                    :aria-label="t('proofread.startTime')"
-                    :value="displayStartTime(row.cue)"
-                    class="w-full rounded-[6px] border px-1.5 py-0.5 text-xs tabular-nums text-ink focus:outline-none focus:border-accent focus:bg-input-bg"
+                  <span
+                    v-if="row.issue"
+                    :data-testid="`cue-issue-${row.cue.id}`"
+                    :title="issueTitle(row.issue)"
+                    :aria-label="issueTitle(row.issue)"
+                    class="inline-flex items-center px-1 rounded-[4px] text-xs font-medium whitespace-nowrap"
                     :class="
-                      row.timeError
-                        ? 'border-rose-500 bg-rose-500/5'
-                        : 'border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70'
+                      row.issue.severity === 'danger'
+                        ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                     "
-                    @input="
-                      onTimestampInput(
-                        row.cue.id,
-                        'start',
-                        ($event.target as HTMLInputElement).value,
-                      )
-                    "
-                    @blur="onTimestampBlur(row.cue.id)"
-                  />
-                </div>
-                <div class="flex items-center gap-1">
-                  <input
-                    :data-testid="`cue-end-${row.cue.id}`"
-                    type="text"
-                    :disabled="disabled"
-                    :aria-label="t('proofread.endTime')"
-                    :value="displayEndTime(row.cue)"
-                    class="w-full rounded-[6px] border px-1.5 py-0.5 text-xs tabular-nums text-ink focus:outline-none focus:border-accent focus:bg-input-bg"
-                    :class="
-                      row.timeError
-                        ? 'border-rose-500 bg-rose-500/5'
-                        : 'border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70'
-                    "
-                    @input="
-                      onTimestampInput(
-                        row.cue.id,
-                        'end',
-                        ($event.target as HTMLInputElement).value,
-                      )
-                    "
-                    @blur="onTimestampBlur(row.cue.id)"
-                  />
-                </div>
-                <div
-                  v-if="row.timeError"
-                  :data-testid="`cue-time-error-${row.cue.id}`"
-                  role="alert"
-                  class="absolute left-0 z-20 w-max max-w-[260px] rounded-[8px] bg-surface shadow-clarity pointer-events-none"
-                  :class="
-                    row.vRow.index > 0 && row.vRow.index === filteredCues.length - 1
-                      ? 'bottom-full mb-1'
-                      : 'top-full mt-1'
-                  "
-                >
-                  <p
-                    class="px-2.5 py-1 rounded-[8px] border border-rose-500/35 bg-rose-500/10 text-xs font-medium text-rose-600 dark:text-rose-400 leading-snug"
                   >
-                    {{ row.timeError }}
-                  </p>
+                    {{ issueShortLabel(row.issue) }}
+                    <span v-if="row.issue.reasons.length > 1" class="ml-0.5 tabular-nums">
+                      +{{ row.issue.reasons.length - 1 }}
+                    </span>
+                  </span>
                 </div>
-              </div>
 
-              <div class="col-span-4">
-                <textarea
-                  :data-testid="`cue-source-${row.cue.id}`"
-                  rows="2"
-                  :disabled="disabled"
-                  :placeholder="t('proofread.sourcePlaceholder')"
-                  :value="row.cue.source_text"
-                  class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-sm leading-snug text-ink disabled:opacity-60"
-                  @input="
-                    updateSourceText(row.cue.id, ($event.target as HTMLTextAreaElement).value)
-                  "
-                />
-              </div>
+                <div class="col-span-2 relative space-y-0.5">
+                  <div class="flex items-center gap-1">
+                    <input
+                      :data-testid="`cue-start-${row.cue.id}`"
+                      type="text"
+                      :disabled="disabled"
+                      :aria-label="t('proofread.startTime')"
+                      :value="displayStartTime(row.cue)"
+                      class="w-full rounded-[6px] border px-1.5 py-0.5 text-xs tabular-nums text-ink focus:outline-none focus:border-accent focus:bg-input-bg"
+                      :class="
+                        row.timeError
+                          ? 'border-rose-500 bg-rose-500/5'
+                          : 'border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70'
+                      "
+                      @input="
+                        onTimestampInput(
+                          row.cue.id,
+                          'start',
+                          ($event.target as HTMLInputElement).value,
+                        )
+                      "
+                      @blur="onTimestampBlur(row.cue.id)"
+                    />
+                  </div>
+                  <div class="flex items-center gap-1">
+                    <input
+                      :data-testid="`cue-end-${row.cue.id}`"
+                      type="text"
+                      :disabled="disabled"
+                      :aria-label="t('proofread.endTime')"
+                      :value="displayEndTime(row.cue)"
+                      class="w-full rounded-[6px] border px-1.5 py-0.5 text-xs tabular-nums text-ink focus:outline-none focus:border-accent focus:bg-input-bg"
+                      :class="
+                        row.timeError
+                          ? 'border-rose-500 bg-rose-500/5'
+                          : 'border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70'
+                      "
+                      @input="
+                        onTimestampInput(
+                          row.cue.id,
+                          'end',
+                          ($event.target as HTMLInputElement).value,
+                        )
+                      "
+                      @blur="onTimestampBlur(row.cue.id)"
+                    />
+                  </div>
+                  <div
+                    v-if="row.timeError"
+                    :data-testid="`cue-time-error-${row.cue.id}`"
+                    role="alert"
+                    class="absolute left-0 z-20 w-max max-w-[260px] rounded-[8px] bg-surface shadow-clarity pointer-events-none"
+                    :class="
+                      row.vRow.index > 0 && row.vRow.index === filteredCues.length - 1
+                        ? 'bottom-full mb-1'
+                        : 'top-full mt-1'
+                    "
+                  >
+                    <p
+                      class="px-2.5 py-1 rounded-[8px] border border-rose-500/35 bg-rose-500/10 text-xs font-medium text-rose-600 dark:text-rose-400 leading-snug"
+                    >
+                      {{ row.timeError }}
+                    </p>
+                  </div>
+                </div>
 
-              <div class="col-span-4">
-                <textarea
-                  :data-testid="`cue-target-${row.cue.id}`"
-                  rows="2"
-                  :disabled="disabled"
-                  :placeholder="t('proofread.targetPlaceholder')"
-                  :value="row.cue.target_text ?? ''"
-                  class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-sm leading-snug text-ink disabled:opacity-60"
-                  @input="
-                    updateTargetText(row.cue.id, ($event.target as HTMLTextAreaElement).value)
-                  "
-                  @keydown="onTargetKeydown($event, row.cue.id)"
-                />
-              </div>
+                <div class="col-span-4">
+                  <textarea
+                    :data-testid="`cue-source-${row.cue.id}`"
+                    rows="2"
+                    :disabled="disabled"
+                    :placeholder="t('proofread.sourcePlaceholder')"
+                    :value="row.cue.source_text"
+                    class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-sm leading-snug text-ink disabled:opacity-60"
+                    @input="
+                      updateSourceText(row.cue.id, ($event.target as HTMLTextAreaElement).value)
+                    "
+                  />
+                </div>
 
-              <div class="col-span-1 flex items-center justify-end gap-1">
-                <button
-                  type="button"
-                  :data-testid="`cue-merge-${row.cue.id}`"
-                  :disabled="disabled || row.cue.id === lastCueId"
-                  :title="t('proofread.mergeNext')"
-                  :aria-label="t('proofread.mergeNext')"
-                  class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  @click="mergeWithNext(row.cue.id)"
-                >
-                  <GitMerge class="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  :data-testid="`cue-delete-${row.cue.id}`"
-                  :disabled="disabled"
-                  :title="t('proofread.deleteCue')"
-                  :aria-label="t('proofread.deleteCue')"
-                  class="p-1.5 rounded-[8px] border border-hairline text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  @click="deleteCue(row.cue.id)"
-                >
-                  <Trash2 class="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </template>
+                <div class="col-span-4">
+                  <textarea
+                    :data-testid="`cue-target-${row.cue.id}`"
+                    rows="2"
+                    :disabled="disabled"
+                    :placeholder="t('proofread.targetPlaceholder')"
+                    :value="row.cue.target_text ?? ''"
+                    class="block w-full resize-none rounded-[8px] border border-transparent bg-transparent hover:border-hairline hover:bg-input-bg/70 focus:border-accent focus:bg-input-bg focus:outline-none px-2 py-1 text-sm leading-snug text-ink disabled:opacity-60"
+                    @input="
+                      updateTargetText(row.cue.id, ($event.target as HTMLTextAreaElement).value)
+                    "
+                    @keydown="onTargetKeydown($event, row.cue.id)"
+                  />
+                </div>
+
+                <div class="col-span-1 flex items-center justify-end gap-1">
+                  <button
+                    type="button"
+                    :data-testid="`cue-merge-${row.cue.id}`"
+                    :disabled="disabled || row.cue.id === lastCueId"
+                    :title="t('proofread.mergeNext')"
+                    :aria-label="t('proofread.mergeNext')"
+                    class="p-1.5 rounded-[8px] border border-hairline text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="mergeWithNext(row.cue.id)"
+                  >
+                    <GitMerge class="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    :data-testid="`cue-delete-${row.cue.id}`"
+                    :disabled="disabled"
+                    :title="t('proofread.deleteCue')"
+                    :aria-label="t('proofread.deleteCue')"
+                    class="p-1.5 rounded-[8px] border border-hairline text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="deleteCue(row.cue.id)"
+                  >
+                    <Trash2 class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </template>
+            </div>
           </div>
         </div>
       </div>

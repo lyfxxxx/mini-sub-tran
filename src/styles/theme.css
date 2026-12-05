@@ -20,13 +20,18 @@
   --text-muted: #6e6e73;
   --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.05);
   --shadow-tab: 0 1px 3px rgba(0, 0, 0, 0.10);
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.06);
 
   --accent: #007AFF;
   --accent-soft: rgba(0, 122, 255, 0.14);
   --accent-fg: #ffffff;
   --accent-text: #0066d6;
+  --accent-ring: rgba(0, 122, 255, 0.28);
   --active-bg: rgba(0, 122, 255, 0.11);
   --active-fg: #0066d6;
+
+  /* Unified centered stage upper bound (single source of truth for all views). */
+  --stage-max-w: 1200px;
 
   --radius-control: 10px;
   --radius-card: 12px;
@@ -61,10 +66,13 @@
   --text-muted: #98989d;
   --shadow-card: 0 4px 14px rgba(0, 0, 0, 0.22);
   --shadow-tab: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.28);
 
   --accent-text: #64b5ff;
+  --accent-ring: rgba(10, 132, 255, 0.36);
   --active-bg: rgba(10, 132, 255, 0.20);
   --active-fg: #64b5ff;
+  --stage-max-w: 1200px;
 
   --color-success: #34d399;
   --color-warning: #fbbf24;
@@ -139,6 +147,228 @@ body,
 .thin-scroll::-webkit-scrollbar-thumb:hover {
   background-color: rgba(128, 128, 128, 0.42);
 }
+
+/* =========================================================================
+   Layout & control primitives (v2 seamless canvas)
+   ========================================================================= */
+
+/* Centered 1200px stage shared by every header, unit card and sticky footer. */
+.stage-inner {
+  width: 100%;
+  max-width: var(--stage-max-w);
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+/* Scroll body with a reserved scrollbar gutter: switching tabs never shifts content. */
+.fluid-scroll {
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+/* 6px invisible drag hot zone for the docked inspector panel. */
+.dock-resizer {
+  width: 6px;
+  margin-left: -3px;
+  margin-right: -2px;
+  position: relative;
+  flex-shrink: 0;
+  cursor: col-resize;
+  z-index: 15;
+  touch-action: none;
+}
+
+.dock-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background-color: var(--border-hairline);
+  transition:
+    background-color var(--dur-fast) var(--ease-out-expo),
+    width var(--dur-fast) var(--ease-out-expo);
+}
+
+.dock-resizer:hover::after,
+.dock-resizer.dragging::after,
+.dock-resizer:focus-visible::after {
+  width: 2px;
+  background-color: var(--accent);
+}
+
+.dock-resizer:focus-visible {
+  outline: none;
+}
+
+.dock-resizer:focus-visible::after {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+body.is-resizing,
+body.is-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+/* Native colour swatch wrapper used by the style inspector. */
+.color-box-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 26px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-surface);
+  cursor: pointer;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.color-box-wrap input[type='color'] {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.color-box-wrap input[type='color']::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.color-box-wrap input[type='color']::-webkit-color-swatch {
+  border: none;
+  border-radius: 4px;
+}
+
+/* Structured tables that live inside a single unit card (never a second card). */
+.clarity-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.clarity-table th {
+  text-align: left;
+  padding: 9px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background-color: var(--bg-surface-muted);
+  border-bottom: 1px solid var(--border-hairline);
+  white-space: nowrap;
+}
+
+.clarity-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  vertical-align: middle;
+}
+
+.clarity-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.clarity-table tbody tr:hover {
+  background-color: var(--bg-hover);
+}
+
+/* Flat accordion used for secondary form groups. */
+details.clarity-details > summary {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--dur-fast) var(--ease-out-expo);
+}
+
+details.clarity-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.clarity-details > summary:hover {
+  background-color: var(--bg-hover);
+}
+
+details.clarity-details .chev {
+  transition: transform var(--dur-fast) var(--ease-out-expo);
+}
+
+details.clarity-details[open] .chev {
+  transform: rotate(90deg);
+}
+
+/* Accessible switch with a real (visually hidden) checkbox so `setValue` and keyboard focus work. */
+.clarity-switch {
+  position: relative;
+  display: inline-flex;
+  width: 36px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.clarity-switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.clarity-switch-track {
+  position: absolute;
+  inset: 0;
+  background-color: var(--border-strong);
+  border-radius: 9999px;
+  transition: background-color var(--dur-fast) var(--ease-out-expo);
+}
+
+.clarity-switch-track::before {
+  content: '';
+  position: absolute;
+  height: 16px;
+  width: 16px;
+  left: 2px;
+  bottom: 2px;
+  background-color: #ffffff;
+  border-radius: 50%;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+  transition: transform var(--dur-fast) var(--ease-out-expo);
+}
+
+.clarity-switch input:checked + .clarity-switch-track {
+  background-color: var(--accent);
+}
+
+.clarity-switch input:checked + .clarity-switch-track::before {
+  transform: translateX(16px);
+}
+
+.clarity-switch input:disabled {
+  cursor: not-allowed;
+}
+
+.clarity-switch input:disabled + .clarity-switch-track {
+  opacity: 0.5;
+}
+
+.clarity-switch input:focus-visible + .clarity-switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 
 @media (prefers-reduced-motion: reduce) {
   *,

@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch, type Ref } from 'vue';
-import { AlertTriangle, ArrowLeft, Pause, Play } from 'lucide-vue-next';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  PanelRightClose,
+  PanelRightOpen,
+  Pause,
+  Play,
+} from 'lucide-vue-next';
 import { CoreClientError } from '@/api/client';
 import PipelineStepList from '@/components/PipelineStepList.vue';
 import ProofreadTable from '@/components/ProofreadTable.vue';
@@ -26,6 +33,9 @@ const taskStore = useTaskStore();
 const activeTab = ref<DetailTab>('pipeline');
 const togglingExecution = ref(false);
 const resumeConfirmOpen = ref(false);
+/** Dock state is per tab; the header toggle is the single entry point for collapse. */
+const pipelineDockOpen = ref(true);
+const styleDockOpen = ref(true);
 let pipelineExposed: PipelineExposedApi | null = null;
 
 const tabs = computed<Array<{ id: DetailTab; label: string }>>(() => [
@@ -42,6 +52,24 @@ function registerPipelineRef(el: unknown): void {
 
 const task = computed(() => taskStore.activeTaskDetail?.task ?? null);
 const proofreadDoc = computed(() => taskStore.activeProofreadDoc);
+
+const showDockToggle = computed(() => activeTab.value !== 'proofread');
+const activeDockOpen = computed(() =>
+  activeTab.value === 'style' ? styleDockOpen.value : pipelineDockOpen.value,
+);
+const dockToggleLabel = computed(() => {
+  const target =
+    activeTab.value === 'style' ? t('dock.toggleStyleParams') : t('dock.toggleNodeDetail');
+  return `${activeDockOpen.value ? t('dock.collapse') : t('dock.expand')} ${target}`;
+});
+
+function toggleActiveDock(): void {
+  if (activeTab.value === 'style') {
+    styleDockOpen.value = !styleDockOpen.value;
+    return;
+  }
+  pipelineDockOpen.value = !pipelineDockOpen.value;
+}
 
 watch(
   () => appStore.selectedTaskId,
@@ -126,24 +154,26 @@ async function handleResume(allowOverwrite = false): Promise<void> {
 </script>
 
 <template>
-  <div
-    data-testid="task-detail-view"
-    :class="activeTab === 'proofread' ? 'h-full flex flex-col' : 'min-h-full flex flex-col'"
-  >
-    <div v-if="taskStore.loadingTask && !task" class="max-w-7xl w-full mx-auto p-6">
-      <div class="clarity-card p-8 text-center text-sm text-ink-muted">
-        {{ t('common.loading') }}
+  <div data-testid="task-detail-view" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+    <div v-if="taskStore.loadingTask && !task" class="flex-1 min-h-0 fluid-scroll">
+      <div class="stage-inner py-5">
+        <div class="clarity-card p-8 text-center text-sm text-ink-muted">
+          {{ t('common.loading') }}
+        </div>
       </div>
     </div>
 
-    <div v-else-if="!task" class="max-w-7xl w-full mx-auto p-6">
-      <div class="clarity-card p-8 text-center text-sm text-ink-muted">
-        {{ t('taskDetail.noTaskSelected') }}
+    <div v-else-if="!task" class="flex-1 min-h-0 fluid-scroll">
+      <div class="stage-inner py-5">
+        <div class="clarity-card p-8 text-center text-sm text-ink-muted">
+          {{ t('taskDetail.noTaskSelected') }}
+        </div>
       </div>
     </div>
 
     <template v-else>
       <WorkspaceHeader
+        :centered="false"
         :title="displayTitle"
         :full-title="task.title"
         title-test-id="task-detail-title"
@@ -196,7 +226,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
               role="tab"
               :data-testid="`tab-${tab.id}`"
               :aria-selected="activeTab === tab.id"
-              class="px-3 py-1 rounded-[8px] text-[13px] whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              class="px-2.5 xl:px-3 py-1 rounded-[8px] text-[13px] whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               :class="
                 activeTab === tab.id
                   ? 'bg-surface text-ink shadow-tab font-semibold'
@@ -213,11 +243,12 @@ async function handleResume(allowOverwrite = false): Promise<void> {
             type="button"
             data-testid="task-pause-btn"
             :disabled="togglingExecution"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            :aria-label="t('taskDetail.pause')"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="handlePause"
           >
             <Pause class="w-3.5 h-3.5" />
-            <span>{{ t('taskDetail.pause') }}</span>
+            <span class="hidden xl:inline">{{ t('taskDetail.pause') }}</span>
           </button>
 
           <button
@@ -225,25 +256,44 @@ async function handleResume(allowOverwrite = false): Promise<void> {
             type="button"
             data-testid="task-resume-btn"
             :disabled="togglingExecution"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-active-bg text-active-fg text-xs font-semibold hover:brightness-95 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            :aria-label="t('taskDetail.resume')"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-active-bg text-active-fg text-xs font-semibold hover:brightness-95 disabled:opacity-50 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             @click="handleResume(false)"
           >
             <Play class="w-3.5 h-3.5" />
-            <span>{{ t('taskDetail.resume') }}</span>
+            <span class="hidden xl:inline">{{ t('taskDetail.resume') }}</span>
+          </button>
+
+          <button
+            v-if="showDockToggle"
+            type="button"
+            data-testid="task-dock-toggle-btn"
+            :aria-expanded="activeDockOpen"
+            :aria-label="dockToggleLabel"
+            :title="dockToggleLabel"
+            class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[10px] border text-xs font-medium shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            :class="
+              activeDockOpen
+                ? 'bg-active-bg text-active-fg border-transparent'
+                : 'bg-surface text-ink-secondary border-hairline hover:bg-hover-bg'
+            "
+            @click="toggleActiveDock"
+          >
+            <PanelRightClose v-if="activeDockOpen" class="w-4 h-4" />
+            <PanelRightOpen v-else class="w-4 h-4" />
+            <span class="hidden xl:inline">{{ dockToggleLabel }}</span>
           </button>
         </template>
       </WorkspaceHeader>
 
       <!-- Tab Content -->
-      <div
-        class="max-w-7xl w-full mx-auto p-6"
-        :class="activeTab === 'proofread' ? 'flex-1 min-h-0 flex flex-col' : 'space-y-5'"
-      >
+      <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
         <KeepAlive :max="3">
           <PipelineStepList
             v-if="activeTab === 'pipeline'"
             :key="`pipeline-${task.id}`"
             :ref="registerPipelineRef"
+            v-model:dock-open="pipelineDockOpen"
           />
 
           <ProofreadTable
@@ -263,6 +313,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
             :key="`style-${task.id}`"
             :task="task"
             :cues="proofreadDoc?.doc.cues"
+            v-model:dock-open="styleDockOpen"
           />
         </KeepAlive>
       </div>

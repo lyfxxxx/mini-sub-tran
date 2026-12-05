@@ -24,10 +24,12 @@ import SidebarNav from '@/components/SidebarNav.vue';
 import CostSummaryPopover from '@/components/CostSummaryPopover.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
+import ResizableRightDock from '@/components/ResizableRightDock.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import PipelineStepList from '@/components/PipelineStepList.vue';
 import ProofreadTable from '@/components/ProofreadTable.vue';
 import StylePreviewPanel from '@/components/StylePreviewPanel.vue';
+import LlmProvidersTab from '@/components/models/LlmProvidersTab.vue';
 import NewTaskView from '@/views/NewTaskView.vue';
 import BatchView from '@/views/BatchView.vue';
 import ModelsEnginesView from '@/views/ModelsEnginesView.vue';
@@ -211,7 +213,7 @@ describe('Phase 3 Task 3 UI component gates', () => {
     await wrapper.get('[data-testid="batch-export-btn"]').trigger('click');
     const modal = wrapper.get('[data-testid="batch-export-modal"]');
     await modal.get('[data-testid="batch-export-style-select"]').setValue('style-cinema');
-    await modal.get('[data-testid="batch-export-target-select"]').setValue('hard_sub_mp4');
+    await modal.get('[data-testid="batch-export-format-hard_sub_mp4"]').trigger('click');
     await modal.get('[data-testid="batch-export-submit-btn"]').trigger('click');
     await flushPromises();
 
@@ -681,8 +683,9 @@ describe('Phase 3 Task 4 UI component gates', () => {
     await nextTick();
     expect(wrapper.find('[data-testid="preview-subtitle-overlay"]').exists()).toBe(true);
 
-    // Export .ass & queue hard_sub_mp4 with active edited style
-    await wrapper.get('[data-testid="export-ass-btn"]').trigger('click');
+    // Export .ass & queue hard_sub_mp4 with active edited style via the peer format cards
+    await wrapper.get('[data-testid="export-format-ass"]').trigger('click');
+    await wrapper.get('[data-testid="export-submit-btn"]').trigger('click');
     await flushPromises();
     expect(exportSubSpy).toHaveBeenCalledWith(
       'task-1',
@@ -693,7 +696,8 @@ describe('Phase 3 Task 4 UI component gates', () => {
       }),
     );
 
-    await wrapper.get('[data-testid="export-hard-mp4-btn"]').trigger('click');
+    await wrapper.get('[data-testid="export-format-hard-mp4"]').trigger('click');
+    await wrapper.get('[data-testid="export-submit-btn"]').trigger('click');
     await flushPromises();
     expect(queueExportSpy).toHaveBeenCalledWith([
       {
@@ -1072,7 +1076,8 @@ describe('Phase 3 Task 4 UI component gates', () => {
     await flushPromises();
 
     // Export once so exportedNotice appears on task-1
-    await wrapper.get('[data-testid="export-ass-btn"]').trigger('click');
+    await wrapper.get('[data-testid="export-format-ass"]').trigger('click');
+    await wrapper.get('[data-testid="export-submit-btn"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-testid="export-notice"]').exists()).toBe(true);
 
@@ -1440,12 +1445,14 @@ describe('UI redesign Task 4: TargetLanguageSelector, NewTaskView, BatchView & S
     expect(systemBtn.classes()).toContain('bg-surface');
     expect(systemBtn.classes()).toContain('shadow-tab');
 
-    const exportFormatSelect = wrapper
-      .findAll('select')
-      .find((s) => s.find('option[value="srt"]').exists());
-    expect(exportFormatSelect).toBeDefined();
-    await exportFormatSelect!.setValue('srt');
+    const exportFormatSrt = wrapper.get('[data-testid="settings-default-export-format-srt"]');
+    expect(exportFormatSrt.attributes('aria-checked')).toBe('false');
+    await exportFormatSrt.trigger('click');
     await nextTick();
+
+    expect(
+      wrapper.get('[data-testid="settings-default-export-format-srt"]').attributes('aria-checked'),
+    ).toBe('true');
 
     const unsavedHint = wrapper.get('[data-testid="settings-unsaved-hint"]');
     expect(unsavedHint.text()).toContain(useI18n().t('settings.unsavedChanges'));
@@ -1653,25 +1660,27 @@ describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable &
     expect(Number.isFinite(fontPx)).toBe(true);
     expect(fontPx).toBeGreaterThan(8);
 
-    // No duplicate pill buttons; keep select + all 5 export buttons
+    // No duplicate pill buttons; keep the template select and all 5 peer format cards
     expect(wrapper.findAll('[data-testid^="style-template-pill-"]')).toHaveLength(0);
     expect(wrapper.find('[data-testid="style-template-select"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="export-srt-btn"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="export-ass-btn"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="export-soft-mkv-btn"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="export-soft-mp4-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-format-srt"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-format-ass"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-format-soft-mkv"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-format-soft-mp4"]').exists()).toBe(true);
 
-    const hardBtn = wrapper.get('[data-testid="export-hard-mp4-btn"]');
-    expect(hardBtn.classes()).toContain('btn-accent');
+    const hardCard = wrapper.get('[data-testid="export-format-hard-mp4"]');
+    expect(hardCard.attributes('role')).toBe('radio');
+    const submitBtn = wrapper.get('[data-testid="export-submit-btn"]');
+    expect(submitBtn.classes()).toContain('btn-accent');
     expect(wrapper.get('[data-testid="precise-preview-btn"]').classes()).not.toContain('btn-accent');
 
     // Also verify null media_probe and narrow ResizeObserver width clamp (>= 0.25)
     const origResizeObserver = globalThis.ResizeObserver;
     const resizeState: {
-      cb: ((entries: Array<{ contentRect: { width: number } }>) => void) | null;
+      cb: ((entries: Array<{ contentRect: { width: number; height: number } }>) => void) | null;
     } = { cb: null };
     globalThis.ResizeObserver = class {
-      constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) {
+      constructor(cb: (entries: Array<{ contentRect: { width: number; height: number } }>) => void) {
         resizeState.cb = cb;
       }
       observe() {}
@@ -1692,7 +1701,7 @@ describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable &
 
       expect(resizeState.cb).not.toBeNull();
       // Trigger tiny width (100px / 1920px < 0.25) -> clamped to 0.25 -> 52 * 0.25 = 13px > 8px
-      resizeState.cb!([{ contentRect: { width: 100 } }]);
+      resizeState.cb!([{ contentRect: { width: 100, height: 56 } }]);
       await nextTick();
       const clampedPx = Number.parseFloat(
         (wrapper2.get('[data-testid="preview-primary-line"]').element as HTMLElement).style.fontSize,
@@ -1701,7 +1710,7 @@ describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable &
       expect(clampedPx).toBeGreaterThanOrEqual(13);
 
       // Trigger width = 0 -> falls back safely to 0.48 -> > 20px
-      resizeState.cb!([{ contentRect: { width: 0 } }]);
+      resizeState.cb!([{ contentRect: { width: 0, height: 0 } }]);
       await nextTick();
       const zeroFallbackPx = Number.parseFloat(
         (wrapper2.get('[data-testid="preview-primary-line"]').element as HTMLElement).style.fontSize,
@@ -2489,6 +2498,245 @@ describe('Review P1: ProofreadTable shortcuts survive an empty filter result', (
 
     expect((document.activeElement as HTMLElement).dataset.testid).toBe('cue-target-1');
 
+    wrapper.unmount();
+  });
+});
+
+describe('Layout v2 code review regressions (dock scroll, meter tooltips, stale savings, presets)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    window.localStorage.clear();
+  });
+
+  function setInnerWidth(width: number): void {
+    Object.defineProperty(window, 'innerWidth', { value: width, configurable: true });
+  }
+
+  it('dock_scroll_body_is_scrollable_and_width_is_viewport_clamped_and_reset_on_double_click', async () => {
+    setInnerWidth(1024);
+    // Requested 900px must be clamped to floor(1024 * 0.42) = 430px.
+    window.localStorage.setItem('dock-test-width', '900');
+
+    const wrapper = mount(ResizableRightDock, {
+      props: {
+        storageKey: 'dock-test-width',
+        open: true,
+        defaultWidth: 390,
+        minWidth: 300,
+        maxWidth: 580,
+      },
+      slots: { default: '<div data-testid="dock-body-content">body</div>' },
+    });
+    await nextTick();
+
+    // P0-1: `.thin-scroll` alone only styles the scrollbar, it must also scroll.
+    const body = wrapper.get('[data-testid="dock-scroll-body"]');
+    expect(body.classes()).toContain('overflow-y-auto');
+    expect(body.classes()).toContain('min-h-0');
+    expect(wrapper.find('[data-testid="dock-body-content"]').exists()).toBe(true);
+
+    expect(wrapper.get('aside').attributes('style')).toContain('width: 430px');
+
+    await wrapper.get('.dock-resizer').trigger('dblclick');
+    await flushPromises();
+    expect(wrapper.get('aside').attributes('style')).toContain('width: 390px');
+    expect(wrapper.emitted('reset-width')?.at(-1)).toEqual([390]);
+    expect(window.localStorage.getItem('dock-test-width')).toBe('390');
+    wrapper.unmount();
+
+    // A wide viewport stops at maxWidth (580), never at 900.
+    setInnerWidth(1920);
+    window.localStorage.setItem('dock-test-width', '900');
+    const wide = mount(ResizableRightDock, {
+      props: {
+        storageKey: 'dock-test-width',
+        open: true,
+        defaultWidth: 390,
+        minWidth: 300,
+        maxWidth: 580,
+      },
+      slots: { default: '<div />' },
+    });
+    await nextTick();
+    expect(wide.get('aside').attributes('style')).toContain('width: 580px');
+    wide.unmount();
+
+    // Closing the dock removes both the panel and the drag handle.
+    const closed = mount(ResizableRightDock, {
+      props: { storageKey: 'dock-test-width', open: false },
+      slots: { default: '<div />' },
+    });
+    await nextTick();
+    expect(closed.find('aside').exists()).toBe(false);
+    expect(closed.find('.dock-resizer').exists()).toBe(false);
+    closed.unmount();
+  });
+
+  it('context_meter_segments_partition_the_total_and_tooltips_match_the_legend', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(PipelineStepList);
+    await flushPromises();
+
+    // Deterministic usage: 1000 prompt (400 cached) + 500 completion (200 reasoning).
+    const detail = taskStore.activeTaskDetail!;
+    detail.task.cost_summary = {
+      stage: 'pre_run',
+      steps: [],
+      total_usage: {
+        prompt_tokens: 1000,
+        completion_tokens: 500,
+        cached_tokens: 400,
+        reasoning_tokens: 200,
+      },
+      overall_cache_hit_rate: 0.4,
+      totals_by_currency: [],
+      has_unconfigured_pricing: false,
+    };
+    await nextTick();
+
+    const expected: Record<string, number> = {
+      input: 600,
+      cache: 400,
+      output: 300,
+      thinking: 200,
+    };
+    const total = 1500;
+
+    let widthSum = 0;
+    for (const [key, value] of Object.entries(expected)) {
+      const seg = wrapper.get(`[data-testid="meter-seg-${key}"]`);
+      const widthPct = Number.parseFloat(
+        ((seg.element as HTMLElement).style.width || '0').replace('%', ''),
+      );
+      expect(Number.isFinite(widthPct)).toBe(true);
+      expect(widthPct).toBeCloseTo((value / total) * 100, 2);
+      widthSum += widthPct;
+
+      const legendText = wrapper.get(`[data-testid="meter-legend-pct-${key}"]`).text();
+      const legendPct = legendText.match(/([\d.]+)%/)?.[1];
+      const tooltip = seg.attributes('title') ?? '';
+      const tooltipPct = tooltip.match(/\(([\d.]+)%\)/)?.[1];
+      // P1-1: the tooltip must not multiply the already-percentage value by 100 again.
+      expect(legendPct, `legend for ${key}`).toBeTruthy();
+      expect(tooltipPct, `tooltip for ${key} (${tooltip})`).toBe(legendPct);
+    }
+    expect(widthSum).toBeCloseTo(100, 1);
+    expect(wrapper.get('[data-testid="meter-seg-input"]').attributes('title')).not.toContain(
+      '(4000%)',
+    );
+    wrapper.unmount();
+  });
+
+  it('new_task_disabled_node_savings_are_cleared_when_files_or_preset_change', async () => {
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+    // `loadAll` applies the persisted UI language, so pin zh-CN again for stable assertions.
+    useI18n().setUiLanguage('zh-CN');
+
+    const wrapper = mount(NewTaskView);
+    await flushPromises();
+
+    const fileInput = wrapper.get('[data-testid="media-file-input"]');
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [
+        new File(['a'], 'stale_a.mp4', { type: 'video/mp4' }),
+        new File(['b'], 'stale_b.mp4', { type: 'video/mp4' }),
+      ],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="toggle-node-translate"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="toggle-node-translate"]').setValue(false);
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('已跳过');
+
+    // P1-4: dropping one file invalidates the remembered "would have cost" figure, so the
+    // closed node must stop advertising a saving computed from the old file list.
+    await wrapper.get('[data-testid="remove-selected-file-0"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('已跳过');
+
+    await wrapper.get('[data-testid="toggle-node-translate"]').setValue(true);
+    await flushPromises();
+    await wrapper.get('[data-testid="toggle-node-translate"]').setValue(false);
+    await flushPromises();
+    expect(wrapper.text()).toContain('已跳过');
+
+    // Switching the workflow template invalidates it as well.
+    await wrapper.get('[data-testid="workflow-preset-select"]').setValue('preset-fast');
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('已跳过');
+    wrapper.unmount();
+  });
+
+  it('presets_view_keeps_a_single_duplicate_testid_and_the_fixed_stage_guidance_links_to_models', async () => {
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(WorkflowPresetsView);
+    await flushPromises();
+
+    await wrapper.get('[data-testid="preset-item-preset-default"]').trigger('click');
+    await flushPromises();
+
+    // Selecting a built-in LLM node mounts the dock form next to the basic-info card.
+    const smartSplitRow = wrapper.get('[data-testid="preset-node-smart_split"]');
+    await smartSplitRow.find('button').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="dock-duplicate-preset-btn"]').exists()).toBe(true);
+    expect(wrapper.findAll('[data-testid="duplicate-preset-btn"]')).toHaveLength(1);
+
+    // P1-3: the fixed-stage guidance is an actionable button, not a decorative paragraph.
+    const asrRow = wrapper.get('[data-testid="preset-node-asr"]');
+    await asrRow.find('button').trigger('click');
+    await flushPromises();
+
+    const guidance = wrapper.get('[data-testid="preset-fixed-stage-guidance"]');
+    const goModels = guidance.get('[data-testid="preset-goto-models-btn"]');
+    expect(goModels.element.tagName).toBe('BUTTON');
+    await goModels.trigger('click');
+    await flushPromises();
+    expect(appStore.activeView).toBe('models');
+    wrapper.unmount();
+  });
+
+  it('llm_providers_tab_falls_back_to_the_first_remaining_model_when_the_default_is_deleted', async () => {
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(LlmProvidersTab);
+    await flushPromises();
+
+    const defaultSelect = wrapper.get('[data-testid="llm-default-model-select"]');
+    expect((defaultSelect.element as HTMLSelectElement).value).toBe('gpt-4o-mini');
+
+    // P1-5: deleting the current default must not leave a dangling model id behind.
+    await wrapper.get('[data-testid="remove-llm-model-0"]').trigger('click');
+    await flushPromises();
+
+    expect((defaultSelect.element as HTMLSelectElement).value).toBe('gpt-4o');
+
+    await wrapper.get('[data-testid="remove-llm-model-0"]').trigger('click');
+    await flushPromises();
+    expect((defaultSelect.element as HTMLSelectElement).value).toBe('');
     wrapper.unmount();
   });
 });

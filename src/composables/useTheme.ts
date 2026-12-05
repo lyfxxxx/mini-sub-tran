@@ -188,6 +188,7 @@ function writeThemeToDom(resolved: 'light' | 'dark', accentHex: string): void {
   const soft = computeAccentSoft(normalized, resolved === 'dark' ? 0.2 : 0.14);
   const textHex = computeAccessibleAccentText(normalized, resolved);
   const activeBg = computeAccentSoft(normalized, resolved === 'dark' ? 0.2 : 0.11);
+  const accentRing = computeAccentSoft(normalized, resolved === 'dark' ? 0.36 : 0.28);
 
   resolvedTheme.value = resolved;
   accentColor.value = normalized;
@@ -204,6 +205,7 @@ function writeThemeToDom(resolved: 'light' | 'dark', accentHex: string): void {
   root.style.setProperty('--accent-soft', soft);
   root.style.setProperty('--accent-fg', fg);
   root.style.setProperty('--accent-text', textHex);
+  root.style.setProperty('--accent-ring', accentRing);
   root.style.setProperty('--active-bg', activeBg);
   root.style.setProperty('--active-fg', textHex);
 }

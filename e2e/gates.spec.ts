@@ -99,8 +99,9 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
     const costSummary = page.getByTestId('new-task-cost-summary');
     await expect(costSummary).toBeVisible();
     await expect(costSummary.getByTestId('cost-total-range')).toContainText(/\$\d+\.\d+/);
-    await expect(costSummary.getByTestId('cost-breakdown-toggle')).toBeVisible();
-    await expect(costSummary.getByTestId('cost-step-translate')).toContainText(/\$\d+\.\d+/);
+    // Per-step costs live in the pipeline preview card, and the sticky footer keeps the total.
+    await expect(page.getByTestId('cost-step-translate')).toContainText(/\$\d+\.\d+/);
+    await expect(page.getByTestId('toggle-node-translate')).toBeVisible();
 
     await page.getByTestId('start-tasks-btn').click();
     await expect(page.getByTestId('task-detail-view')).toBeVisible();
@@ -216,11 +217,13 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
       )
       .toBe(true);
 
-    await page.getByTestId('export-ass-btn').click();
+    await page.getByTestId('export-format-ass').click();
+    await page.getByTestId('export-submit-btn').click();
     await expect(page.getByTestId('export-notice')).toBeVisible();
     await expect(page.getByTestId('export-notice')).toContainText('.ass');
 
-    await page.getByTestId('export-hard-mp4-btn').click();
+    await page.getByTestId('export-format-hard-mp4').click();
+    await page.getByTestId('export-submit-btn').click();
     const exportJob = page.locator('[data-testid^="export-job-"]').first();
     await expect(exportJob).toBeVisible();
     await expect(exportJob).toContainText('100%');
@@ -283,7 +286,7 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
     const modal = page.getByTestId('batch-export-modal');
     await expect(modal).toBeVisible();
     await modal.getByTestId('batch-export-style-select').selectOption('style-cinema');
-    await modal.getByTestId('batch-export-target-select').selectOption('hard_sub_mp4');
+    await modal.getByTestId('batch-export-format-hard_sub_mp4').click();
     await modal.getByTestId('batch-export-submit-btn').click();
 
     await expect(modal).toBeHidden();
