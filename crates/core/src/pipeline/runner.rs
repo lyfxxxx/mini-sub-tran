@@ -1,8 +1,9 @@
 use super::hash::compute_node_config_hash;
 use crate::asr::{AsrEngine, AsrOutput, CloudAsrClient, LocalWhisperEngine};
 use crate::cost::{
-    aggregate_task_cost, compute_actual_asr_step_cost, compute_actual_step_cost, estimate_pre_run,
-    refine_post_asr, AsrPricingMode, PricingContext,
+    aggregate_task_cost, compute_actual_asr_step_cost, compute_actual_step_cost,
+    estimate_pre_run_with_context, refine_post_asr_with_context, AsrPricingMode, EstimateContext,
+    PricingContext,
 };
 use crate::error::{sanitize_secret_text, CoreError, CoreResult};
 use crate::llm::{run_smart_split, LlmClient, SmartSplitOutcome};
@@ -300,20 +301,23 @@ impl PipelineRunner {
         let (current_wav, current_doc, last_doc_path) =
             self.load_preserved_artifacts(task_id, &task.workflow_snapshot.nodes[..inv_idx])?;
 
+        let est_ctx = task_estimate_context(&task);
         task.cost_summary = if inv_idx == 0 {
             None
         } else if let Some(ref preserved_doc) = current_doc {
-            Some(refine_post_asr(
+            Some(refine_post_asr_with_context(
                 preserved_doc,
                 &task.workflow_snapshot,
                 &completed_step_costs,
                 &pricing_ctx,
+                &est_ctx,
             ))
         } else if let Some(ref probe) = task.media_probe {
-            Some(estimate_pre_run(
+            Some(estimate_pre_run_with_context(
                 probe.duration_ms,
                 &task.workflow_snapshot,
                 &pricing_ctx,
+                &est_ctx,
             ))
         } else {
             None
@@ -772,7 +776,13 @@ impl PipelineRunner {
 
         if task.cost_summary.is_none() {
             if let Some(ref probe) = task.media_probe {
-                let pre = estimate_pre_run(probe.duration_ms, &task.workflow_snapshot, pricing_ctx);
+                let est_ctx = task_estimate_context(task);
+                let pre = estimate_pre_run_with_context(
+                    probe.duration_ms,
+                    &task.workflow_snapshot,
+                    pricing_ctx,
+                    &est_ctx,
+                );
                 task.cost_summary = Some(pre.clone());
                 self.db.update_task(task)?;
                 emit(PipelineEvent::CostUpdated {
@@ -1517,11 +1527,13 @@ impl PipelineRunner {
         let has_remaining =
             has_remaining_enabled_nodes(&task.workflow_snapshot.nodes[step_index + 1..]);
         let summary = if has_remaining {
-            refine_post_asr(
+            let est_ctx = task_estimate_context(task);
+            refine_post_asr_with_context(
                 doc,
                 &task.workflow_snapshot,
                 completed_step_costs,
                 pricing_ctx,
+                &est_ctx,
             )
         } else {
             aggregate_task_cost(
@@ -1562,6 +1574,14 @@ impl PipelineRunner {
         });
         Err(err)
     }
+}
+
+fn task_estimate_context(task: &TaskRecord) -> EstimateContext {
+    EstimateContext::new(
+        task.source_language.clone(),
+        Some(task.target_language.clone()),
+        task.global_context.clone(),
+    )
 }
 
 /// Resolves the active `ffmpeg` binary path from settings or system `PATH`.

@@ -1178,3 +1178,86 @@ fn parse_byte_range(raw: &str, total_len: usize) -> RangeParse {
 pub fn header_str<'a>(headers: &'a HeaderMap, name: &header::HeaderName) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
+
+/// One cue entry read back from a transform request payload, regardless of protocol version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestCue {
+    /// 1-based position inside the batch payload (`"c"` key).
+    pub position: usize,
+    pub source: String,
+    /// Existing target text, pass-1 draft, or `None` depending on the phase.
+    pub second: Option<String>,
+}
+
+/// Reads the ordered cues from a transform request, supporting the compact `"c"` object and the
+/// legacy `"cues"` array so fixtures stay readable while the protocol evolves.
+pub fn request_cues(req: &RecordedLlmRequest) -> Vec<RequestCue> {
+    let messages = req.body_json["messages"].as_array().unwrap();
+    let user: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+
+    if let Some(obj) = user.get("c").and_then(Value::as_object) {
+        let mut entries: Vec<(usize, &Value)> = obj
+            .iter()
+            .map(|(key, value)| (key.parse::<usize>().unwrap(), value))
+            .collect();
+        entries.sort_by_key(|(position, _)| *position);
+        return entries
+            .into_iter()
+            .map(|(position, value)| match value {
+                Value::String(text) => RequestCue {
+                    position,
+                    source: text.clone(),
+                    second: None,
+                },
+                other => {
+                    let arr = other.as_array().unwrap();
+                    RequestCue {
+                        position,
+                        source: arr[0].as_str().unwrap_or_default().to_string(),
+                        second: arr.get(1).and_then(Value::as_str).map(ToString::to_string),
+                    }
+                }
+            })
+            .collect();
+    }
+
+    user["cues"]
+        .as_array()
+        .expect("request payload must carry \"c\" or legacy \"cues\"")
+        .iter()
+        .enumerate()
+        .map(|(idx, cue)| RequestCue {
+            position: idx + 1,
+            source: cue["source"].as_str().unwrap_or_default().to_string(),
+            second: cue
+                .get("draft_text")
+                .or_else(|| cue.get("target"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        })
+        .collect()
+}
+
+/// Builds a compact full-coverage answer (`{"t":{"1":"..."}}`) from per-position texts.
+pub fn compact_translation_response<F>(cues: &[RequestCue], mut render: F) -> String
+where
+    F: FnMut(&RequestCue) -> String,
+{
+    let mut map = serde_json::Map::new();
+    for cue in cues {
+        map.insert(cue.position.to_string(), json!(render(cue)));
+    }
+    json!({ "t": map }).to_string()
+}
+
+/// Builds an incremental patch answer (`{"e":{"<position>":"..."}}`) for the selected cues.
+pub fn patch_response<I>(edits: I) -> String
+where
+    I: IntoIterator<Item = (usize, String)>,
+{
+    let mut map = serde_json::Map::new();
+    for (position, text) in edits {
+        map.insert(position.to_string(), json!(text));
+    }
+    json!({ "e": map }).to_string()
+}

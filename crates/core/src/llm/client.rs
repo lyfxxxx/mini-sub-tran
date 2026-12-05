@@ -1,5 +1,9 @@
-use super::align::parse_and_validate_alignment;
-use super::prompt::{build_dual_layer_messages, build_reflection_refine_messages, ChatMessage};
+use super::align::{parse_compact_alignment, parse_patch_alignment};
+use super::prompt::{
+    build_dual_layer_messages, build_reflection_refine_messages, build_static_system_prefix,
+    ChatMessage, PromptPhase,
+};
+use crate::cost::estimator::estimate_text_tokens;
 use crate::error::{sanitize_secret_text, CoreError, CoreResult};
 use crate::models::{
     ExecutionStrategy, LlmNodeConfig, SubtitleCue, SubtitleDocument, TokenUsage, TransformIoMode,
@@ -28,7 +32,17 @@ const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 const MAX_TRANSIENT_RETRIES: u32 = 3;
 const MAX_RETRY_AFTER_SECS: u64 = 10;
 const SINGLE_CUE_MAX_RETRIES: u32 = 2;
-const PREV_CONTEXT_TAIL_CUES: usize = 3;
+pub(crate) const PREV_CONTEXT_TAIL_CUES: usize = 3;
+/// Upper bound on the estimated text tokens of one request. `batch_size` alone cannot stop a
+/// monologue-heavy stretch from producing a request whose answer gets truncated, so every window is
+/// also closed once its cue text would exceed this budget.
+pub(crate) const MAX_BATCH_TEXT_TOKENS: usize = 1400;
+/// Minimum number of request windows before the first batch is sent alone to warm the KV prefix cache.
+pub(crate) const WARMUP_MIN_BATCHES: usize = 6;
+/// Minimum static prefix size worth warming. Aligned with the provider's 64-token KV-cache block
+/// (roughly 256 bytes of English prompt), which the default `translate` prefix already clears
+/// (~733 bytes), so a plain short node still serialises its first batch.
+pub(crate) const WARMUP_MIN_SYSTEM_PREFIX_BYTES: usize = 256;
 
 /// Execution telemetry produced by an LLM pipeline node run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,6 +349,7 @@ impl LlmClient {
                 global_context,
                 target_lang,
                 batch_size,
+                concurrency,
                 &semaphore,
                 None,
                 &cancel,
@@ -357,6 +372,7 @@ impl LlmClient {
                         global_context,
                         target_lang,
                         batch_size,
+                        concurrency,
                         &semaphore,
                         Some(&draft_map),
                         &cancel,
@@ -411,23 +427,66 @@ impl LlmClient {
         global_context: Option<&str>,
         target_lang: &str,
         batch_size: usize,
+        concurrency: usize,
         semaphore: &Arc<Semaphore>,
         draft_texts: Option<&HashMap<u32, String>>,
         cancel: &CancellationToken,
         on_pass_progress: impl Fn(f32) + Send + Sync,
     ) -> CoreResult<(HashMap<u32, String>, TokenUsage, u32, u32)> {
-        let windows: Vec<(usize, usize)> = (0..cues.len())
-            .step_by(batch_size)
-            .map(|start| (start, (start + batch_size).min(cues.len())))
-            .collect();
+        let second_column = match (draft_texts, node.io_mode) {
+            (Some(drafts), _) => WindowSecondColumn::Drafts(drafts),
+            (None, TransformIoMode::BilingualToTarget) => WindowSecondColumn::ExistingTarget,
+            _ => WindowSecondColumn::None,
+        };
+        let windows = build_batch_windows(cues, second_column, batch_size, MAX_BATCH_TEXT_TOKENS);
         let logical_count = windows.len().max(1);
         let completed = AtomicUsize::new(0);
 
-        let mut futures = FuturesUnordered::new();
-        for (start, end) in windows {
-            let batch_cues = &cues[start..end];
+        let mut combined_map = HashMap::with_capacity(cues.len());
+        let mut total_usage = TokenUsage::default();
+        let mut total_batches = 0u32;
+        let mut total_retries = 0u32;
+
+        let mut remaining = windows.as_slice();
+        if should_warm_up_prefix(
+            windows.len(),
+            concurrency,
+            node,
+            global_context,
+            target_lang,
+            draft_texts.is_some(),
+        ) {
+            // Fire the first window alone so the server has written the static system prefix into
+            // its KV cache before the remaining windows arrive concurrently. Costs one RTT on long
+            // tasks and is skipped entirely for short ones.
+            let (start, end) = windows[0];
             let prev_start = start.saturating_sub(PREV_CONTEXT_TAIL_CUES);
-            let prev_context = cues[prev_start..start].to_vec();
+            let (batch_map, usage, batches, retries) = self
+                .execute_batch_recursive(
+                    &cues[start..end],
+                    &cues[prev_start..start],
+                    node,
+                    global_context,
+                    target_lang,
+                    draft_texts,
+                    semaphore,
+                    cancel,
+                )
+                .await?;
+            combined_map.extend(batch_map);
+            accumulate_usage(&mut total_usage, &usage);
+            total_batches += batches;
+            total_retries += retries;
+            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            on_pass_progress((done as f32) / (logical_count as f32));
+            remaining = &windows[1..];
+        }
+
+        let mut futures = FuturesUnordered::new();
+        for (start, end) in remaining {
+            let batch_cues = &cues[*start..*end];
+            let prev_start = start.saturating_sub(PREV_CONTEXT_TAIL_CUES);
+            let prev_context = cues[prev_start..*start].to_vec();
             let sem = Arc::clone(semaphore);
             let cancel_ref = cancel;
             let on_prog_ref = &on_pass_progress;
@@ -453,11 +512,6 @@ impl LlmClient {
                 res
             });
         }
-
-        let mut combined_map = HashMap::with_capacity(cues.len());
-        let mut total_usage = TokenUsage::default();
-        let mut total_batches = 0u32;
-        let mut total_retries = 0u32;
 
         while let Some(res) = tokio::select! {
             biased;
@@ -521,6 +575,10 @@ impl LlmClient {
                 1
             };
 
+            // `SourceToSource` proofreading and Pass 2 refinement only need the cues the model
+            // actually changed; translation needs every cue back.
+            let patch_protocol = draft_texts.is_some() || needs_language_guard;
+
             let mut acc_usage = TokenUsage::default();
             let mut acc_retries = 0u32;
             let mut last_align_err: Option<CoreError> = None;
@@ -547,20 +605,30 @@ impl LlmClient {
                 accumulate_usage(&mut acc_usage, &call_usage);
                 acc_retries += http_retries;
 
-                match parse_and_validate_alignment(&raw_content, &expected_ids) {
-                    Ok(map) => {
+                let parsed = if patch_protocol {
+                    parse_patch_alignment(&raw_content, &expected_ids)
+                } else {
+                    parse_compact_alignment(&raw_content, &expected_ids)
+                };
+
+                match parsed {
+                    Ok(edits) => {
+                        // A patch covers a subset; the rest keep the text they already had
+                        // (Pass 1 draft for reflection, ASR source text for proofreading).
+                        let merged = merge_batch_edits(batch_cues, &edits, draft_texts);
                         if needs_language_guard {
-                            if let Some(reason) = detect_source_language_drift(batch_cues, &map) {
+                            if let Some(reason) = detect_source_language_drift(batch_cues, &merged)
+                            {
                                 if attempt + 1 >= max_attempts {
                                     // Retrying or splitting cannot fix a wholesale language swap.
                                     return Err(CoreError::LlmAlignmentFailed(reason));
                                 }
                                 acc_retries += 1;
-                                append_language_guard_hint(&mut messages, &reason);
+                                append_language_guard_hint(&mut messages, &reason, patch_protocol);
                                 continue;
                             }
                         }
-                        return Ok((map, acc_usage, 1, acc_retries));
+                        return Ok((merged, acc_usage, 1, acc_retries));
                     }
                     Err(err @ CoreError::LlmAlignmentFailed(_)) => {
                         last_align_err = Some(err);
@@ -702,12 +770,113 @@ fn detect_source_language_drift(
     None
 }
 
-fn append_language_guard_hint(messages: &mut [ChatMessage], reason: &str) {
+fn append_language_guard_hint(messages: &mut [ChatMessage], reason: &str, patch_protocol: bool) {
     if let Some(user) = messages.iter_mut().find(|m| m.role == "user") {
         user.content.push_str("\n\n[Retry feedback] ");
         user.content.push_str(reason);
-        user.content.push_str(". Return every cue in its original source language with the same ids.");
+        if patch_protocol {
+            user.content.push_str(
+                ". Keep the source language and return only the corrected cues in the \"e\" object, keyed by their 1-based cue number in \"c\".",
+            );
+        } else {
+            user.content.push_str(
+                ". Keep the source language and return every cue in the \"t\" object, keyed by its 1-based cue number in \"c\".",
+            );
+        }
     }
+}
+
+/// Which second column a request carries next to the source text.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WindowSecondColumn<'a> {
+    /// Source-only payload (proofreading, single-pass translation).
+    None,
+    /// Reflection Pass 2: `[source, pass-1 draft]`.
+    Drafts(&'a HashMap<u32, String>),
+    /// Bilingual input: `[source, existing target]`.
+    ExistingTarget,
+}
+
+/// Estimated text tokens one cue contributes to a request, second column included.
+fn cue_window_tokens(cue: &SubtitleCue, second: WindowSecondColumn<'_>) -> u64 {
+    let extra = match second {
+        WindowSecondColumn::None => None,
+        WindowSecondColumn::Drafts(drafts) => drafts.get(&cue.id).map(String::as_str),
+        WindowSecondColumn::ExistingTarget => cue.target_text.as_deref(),
+    };
+    estimate_text_tokens(&cue.source_text) + extra.map_or(0, estimate_text_tokens)
+}
+
+/// Slices `cues` into request windows bounded by both the configured cue count and an estimated
+/// text-token budget, so a burst of long monologue cues cannot produce a request whose answer gets
+/// truncated. Two-column payloads (`[source, draft]` / `[source, target]`) count both columns, since
+/// those batches otherwise carry roughly twice the text per cue. Every window holds at least one cue.
+pub(crate) fn build_batch_windows(
+    cues: &[SubtitleCue],
+    second: WindowSecondColumn<'_>,
+    max_cues: usize,
+    max_text_tokens: usize,
+) -> Vec<(usize, usize)> {
+    let max_cues = max_cues.max(1);
+    let mut windows = Vec::new();
+    let mut start = 0usize;
+    while start < cues.len() {
+        let hard_end = (start + max_cues).min(cues.len());
+        let mut end = start + 1;
+        let mut tokens = cue_window_tokens(&cues[start], second);
+        while end < hard_end {
+            let next = cue_window_tokens(&cues[end], second);
+            if tokens + next > max_text_tokens as u64 {
+                break;
+            }
+            tokens += next;
+            end += 1;
+        }
+        windows.push((start, end));
+        start = end;
+    }
+    windows
+}
+
+/// True when serialising the first request is worth one extra RTT: there must be enough batches for
+/// the prefix cache to matter, real concurrency, and a static prefix long enough to be cached.
+fn should_warm_up_prefix(
+    batch_count: usize,
+    concurrency: usize,
+    node: &LlmNodeConfig,
+    global_context: Option<&str>,
+    target_lang: &str,
+    refine_pass: bool,
+) -> bool {
+    if batch_count < WARMUP_MIN_BATCHES || concurrency <= 1 {
+        return false;
+    }
+    let phase = if refine_pass {
+        PromptPhase::ReflectionRefine
+    } else {
+        PromptPhase::Primary
+    };
+    build_static_system_prefix(node, global_context, target_lang, phase).len()
+        >= WARMUP_MIN_SYSTEM_PREFIX_BYTES
+}
+
+/// Applies a partial patch onto the text each cue already has, producing a complete id -> text map.
+fn merge_batch_edits(
+    batch_cues: &[SubtitleCue],
+    edits: &HashMap<u32, String>,
+    draft_texts: Option<&HashMap<u32, String>>,
+) -> HashMap<u32, String> {
+    batch_cues
+        .iter()
+        .map(|cue| {
+            let text = edits
+                .get(&cue.id)
+                .cloned()
+                .or_else(|| draft_texts.and_then(|drafts| drafts.get(&cue.id).cloned()))
+                .unwrap_or_else(|| cue.source_text.clone());
+            (cue.id, text)
+        })
+        .collect()
 }
 
 /// Models that reason unless explicitly told not to. DeepSeek-V3.2 and its rebranded API aliases
@@ -954,6 +1123,153 @@ fn extract_proxy_userinfo(proxy_url: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
 
+    fn cue(id: u32, text: &str) -> SubtitleCue {
+        SubtitleCue {
+            id,
+            start_ms: u64::from(id) * 1000,
+            end_ms: u64::from(id) * 1000 + 900,
+            source_text: text.to_string(),
+            target_text: None,
+            words: None,
+        }
+    }
+
+    #[test]
+    fn batch_windows_cap_cue_count_and_text_token_budget() {
+        let cues: Vec<SubtitleCue> = (1..=10).map(|i| cue(i, "short line")).collect();
+        let windows =
+            build_batch_windows(&cues, WindowSecondColumn::None, 4, MAX_BATCH_TEXT_TOKENS);
+        assert_eq!(windows, vec![(0, 4), (4, 8), (8, 10)]);
+
+        // A long monologue closes the window early even when the cue cap is not reached.
+        let long_text = "word ".repeat(1500);
+        let mixed = vec![
+            cue(1, &long_text),
+            cue(2, "tiny"),
+            cue(3, "tiny"),
+            cue(4, "tiny"),
+        ];
+        let windows =
+            build_batch_windows(&mixed, WindowSecondColumn::None, 40, MAX_BATCH_TEXT_TOKENS);
+        assert_eq!(windows.first(), Some(&(0, 1)));
+        assert_eq!(windows.last().map(|w| w.1), Some(4));
+        assert!(windows.iter().all(|(start, end)| end > start));
+
+        // A single oversized cue still gets a window of its own so progress is always possible.
+        let huge = vec![cue(1, &"word ".repeat(2000))];
+        assert_eq!(
+            build_batch_windows(&huge, WindowSecondColumn::None, 40, MAX_BATCH_TEXT_TOKENS),
+            vec![(0, 1)]
+        );
+        assert!(
+            build_batch_windows(&[], WindowSecondColumn::None, 40, MAX_BATCH_TEXT_TOKENS)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn batch_windows_count_the_second_column_of_two_column_payloads() {
+        // Each cue carries ~150 source tokens; a 260-token draft doubles the per-cue payload, so a
+        // draft-carrying pass must close its windows sooner than the source-only pass.
+        let source = "word ".repeat(150);
+        let cues: Vec<SubtitleCue> = (1..=8).map(|i| cue(i, &source)).collect();
+
+        let single_column =
+            build_batch_windows(&cues, WindowSecondColumn::None, 8, MAX_BATCH_TEXT_TOKENS);
+        let mut drafts = HashMap::new();
+        for id in 1..=8u32 {
+            drafts.insert(id, "草稿".to_string() + &"字".repeat(260));
+        }
+        let two_column = build_batch_windows(
+            &cues,
+            WindowSecondColumn::Drafts(&drafts),
+            8,
+            MAX_BATCH_TEXT_TOKENS,
+        );
+        assert!(
+            two_column.len() > single_column.len(),
+            "draft pass windows ({two_column:?}) must be narrower than source-only ({single_column:?})"
+        );
+
+        // Bilingual nodes read the existing target column the same way.
+        let mut bilingual = cues.clone();
+        for item in &mut bilingual {
+            item.target_text = Some("译".repeat(600));
+        }
+        let bilingual_windows = build_batch_windows(
+            &bilingual,
+            WindowSecondColumn::ExistingTarget,
+            8,
+            MAX_BATCH_TEXT_TOKENS,
+        );
+        assert!(
+            bilingual_windows.len() > single_column.len(),
+            "bilingual windows ({bilingual_windows:?}) must be narrower than source-only ({single_column:?})"
+        );
+        assert!(
+            bilingual_windows
+                .iter()
+                .all(|(start, end)| end - start <= 2),
+            "long two-column cues must not be packed 8 per request: {bilingual_windows:?}"
+        );
+    }
+
+    #[test]
+    fn merge_batch_edits_keeps_draft_or_source_for_untouched_cues() {
+        let cues = vec![cue(7, "Helo world"), cue(8, "Rust rocks")];
+        let mut drafts = HashMap::new();
+        drafts.insert(7u32, "草稿七".to_string());
+        drafts.insert(8u32, "草稿八".to_string());
+
+        // Zero edits means "nothing to fix": every text stays as-is instead of becoming empty.
+        let untouched = merge_batch_edits(&cues, &HashMap::new(), Some(&drafts));
+        assert_eq!(untouched.get(&7).map(String::as_str), Some("草稿七"));
+
+        let proofread = merge_batch_edits(&cues, &HashMap::new(), None);
+        assert_eq!(proofread.get(&7).map(String::as_str), Some("Helo world"));
+
+        let mut edits = HashMap::new();
+        edits.insert(8u32, "Rust 很棒".to_string());
+        let patched = merge_batch_edits(&cues, &edits, Some(&drafts));
+        assert_eq!(patched.get(&7).map(String::as_str), Some("草稿七"));
+        assert_eq!(patched.get(&8).map(String::as_str), Some("Rust 很棒"));
+    }
+
+    #[test]
+    fn warmup_only_engages_for_long_concurrent_tasks_with_a_cacheable_prefix() {
+        let node = crate::models::PipelineNode::default_translate()
+            .llm_config
+            .unwrap();
+        let global_ctx = "Glossary: ".to_string() + &"Rust=Rust. ".repeat(40);
+        assert!(should_warm_up_prefix(
+            6,
+            3,
+            &node,
+            Some(&global_ctx),
+            "zh-CN",
+            false
+        ));
+        assert!(!should_warm_up_prefix(
+            5,
+            3,
+            &node,
+            Some(&global_ctx),
+            "zh-CN",
+            false
+        ));
+        assert!(!should_warm_up_prefix(
+            6,
+            1,
+            &node,
+            Some(&global_ctx),
+            "zh-CN",
+            false
+        ));
+        // The default translate prefix is ~733 bytes, far past the 256-byte (64-token block)
+        // floor, so a 6-batch concurrent run warms up even without any glossary.
+        assert!(should_warm_up_prefix(6, 3, &node, None, "zh-CN", false));
+    }
+
     #[test]
     fn parse_chat_completion_extracts_openai_deepseek_and_omitted_cache_usage() {
         let openai_body = r#"{
@@ -1027,7 +1343,10 @@ mod tests {
         // Same-language rewrite with a couple of technical terms: not flagged.
         let mut ok = HashMap::new();
         ok.insert(1, "Welcome to today's Kubernetes cluster talk.".to_string());
-        ok.insert(2, "We collect metrics with Prometheus every second.".to_string());
+        ok.insert(
+            2,
+            "We collect metrics with Prometheus every second.".to_string(),
+        );
         assert!(detect_source_language_drift(&inputs, &ok).is_none());
 
         // Japanese source that lost all kana (translated to Chinese): flagged.

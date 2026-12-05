@@ -22,3 +22,4 @@ pub use workflow::{
     ExecutionStrategy, LlmNodeConfig, NodeKind, PipelineNode, TransformIoMode, WorkflowPreset,
     WorkflowSnapshot,
 };
+pub(crate) use workflow::{DEFAULT_BATCH_SIZE, LEGACY_DEFAULT_BATCH_SIZE};

@@ -2,9 +2,9 @@ use super::{clean_opt_str, clean_source_lang, load_task_or_err, to_payload};
 use crate::state::AppState;
 use chrono::Utc;
 use mini_sub_core::{
-    estimate_pre_run, probe_media, resolve_ffprobe_bin_opt, BatchRecord, CoreError,
-    CoreErrorPayload, MediaProbe, NodeRunRecord, PricingContext, StepDetailView, TaskCostSummary,
-    TaskHistoryItem, TaskRecord, TaskStatus, WorkflowSnapshot,
+    estimate_pre_run_with_context, probe_media, resolve_ffprobe_bin_opt, BatchRecord, CoreError,
+    CoreErrorPayload, EstimateContext, MediaProbe, NodeRunRecord, PricingContext, StepDetailView,
+    TaskCostSummary, TaskHistoryItem, TaskRecord, TaskStatus, WorkflowSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -91,7 +91,13 @@ pub async fn estimate_task_cost(
     let asr_providers = state.db.list_asr_providers().map_err(to_payload)?;
     let pricing_ctx =
         PricingContext::from_settings_and_providers(&settings, &llm_providers, &asr_providers);
-    Ok(estimate_pre_run(duration_ms, &snapshot, &pricing_ctx))
+    let est_ctx = EstimateContext::new(None, Some(settings.default_target_language.clone()), None);
+    Ok(estimate_pre_run_with_context(
+        duration_ms,
+        &snapshot,
+        &pricing_ctx,
+        &est_ctx,
+    ))
 }
 
 /// Persists one or more tasks (grouping multi-file uploads into a `BatchRecord`) and optionally starts execution.
@@ -156,10 +162,21 @@ pub(crate) fn create_tasks_impl(
         let title = clean_opt_str(req.title).unwrap_or(default_title);
         let target_language = clean_opt_str(Some(req.target_language))
             .unwrap_or_else(|| settings.default_target_language.clone());
-        let cost_summary = req
-            .media_probe
-            .as_ref()
-            .map(|probe| estimate_pre_run(probe.duration_ms, &req.workflow_snapshot, &pricing_ctx));
+        let source_language = clean_source_lang(req.source_language);
+        let global_context = clean_opt_str(req.global_context);
+        let est_ctx = EstimateContext::new(
+            source_language.clone(),
+            Some(target_language.clone()),
+            global_context.clone(),
+        );
+        let cost_summary = req.media_probe.as_ref().map(|probe| {
+            estimate_pre_run_with_context(
+                probe.duration_ms,
+                &req.workflow_snapshot,
+                &pricing_ctx,
+                &est_ctx,
+            )
+        });
 
         let task = TaskRecord {
             id: task_id.clone(),
@@ -168,9 +185,9 @@ pub(crate) fn create_tasks_impl(
             source_media_path: req.source_media_path,
             media_probe: req.media_probe,
             selected_audio_track: req.selected_audio_track,
-            source_language: clean_source_lang(req.source_language),
+            source_language,
             target_language,
-            global_context: clean_opt_str(req.global_context),
+            global_context,
             workflow_snapshot: req.workflow_snapshot,
             style_template_id: clean_opt_str(req.style_template_id),
             status: TaskStatus::Pending,
@@ -300,10 +317,16 @@ pub(crate) fn update_task_snapshot_impl(
                 &llm_providers,
                 &asr_providers,
             );
-            task.cost_summary = Some(estimate_pre_run(
+            let est_ctx = EstimateContext::new(
+                task.source_language.clone(),
+                Some(task.target_language.clone()),
+                task.global_context.clone(),
+            );
+            task.cost_summary = Some(estimate_pre_run_with_context(
                 probe.duration_ms,
                 &task.workflow_snapshot,
                 &pricing_ctx,
+                &est_ctx,
             ));
         }
     }

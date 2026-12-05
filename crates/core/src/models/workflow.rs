@@ -33,6 +33,13 @@ pub enum ExecutionStrategy {
     TwoPassReflection,
 }
 
+/// Cue count per LLM request used by the built-in transform presets. Larger batches halve the
+/// number of repeated system prefixes and `prev` context payloads while long batches are still
+/// capped by the token-budget windower.
+pub(crate) const DEFAULT_BATCH_SIZE: u32 = 40;
+/// `batch_size` that shipped with schema v1; the v1 -> v2 migration upgrades exactly this value.
+pub(crate) const LEGACY_DEFAULT_BATCH_SIZE: u32 = 20;
+
 /// Configuration for `SmartSplit` and `LlmTransform` pipeline nodes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -56,7 +63,7 @@ impl Default for LlmNodeConfig {
             prompt_template: String::new(),
             model_override_id: None,
             temperature: 0.3,
-            batch_size: 20,
+            batch_size: DEFAULT_BATCH_SIZE,
             concurrency: 3,
             max_line_chars: None,
             thinking_enabled: false,
@@ -134,10 +141,10 @@ impl PipelineNode {
             llm_config: Some(LlmNodeConfig {
                 io_mode: TransformIoMode::SourceToSource,
                 strategy: ExecutionStrategy::SinglePass,
-                prompt_template: "Fix obvious ASR homophone typos, punctuation, and capitalization errors in the source subtitles while preserving exact cue meaning. Keep the text in its original language and never translate it. Also correct real-word homophones that are clearly wrong in context (for example an everyday word standing in for the intended technical term). {{context}}".to_string(),
+                prompt_template: "Fix ASR typos, punctuation and capitalization in the source subtitles; keep the exact cue meaning and the original language, and correct real-word homophones that are clearly wrong in context. {{context}}".to_string(),
                 model_override_id: None,
                 temperature: 0.1,
-                batch_size: 20,
+                batch_size: DEFAULT_BATCH_SIZE,
                 concurrency: 3,
                 max_line_chars: None,
                 thinking_enabled: false,
@@ -159,7 +166,7 @@ impl PipelineNode {
                 prompt_template: "Translate each subtitle cue concisely and naturally into {{target_language}}. {{context}}".to_string(),
                 model_override_id: None,
                 temperature: 0.3,
-                batch_size: 20,
+                batch_size: DEFAULT_BATCH_SIZE,
                 concurrency: 3,
                 max_line_chars: None,
                 thinking_enabled: false,
@@ -181,7 +188,7 @@ impl PipelineNode {
                 prompt_template: "Translate each subtitle cue into {{target_language}} with faithful terminology, then critique and polish phrasing for natural subtitle readability. {{context}}".to_string(),
                 model_override_id: None,
                 temperature: 0.3,
-                batch_size: 20,
+                batch_size: DEFAULT_BATCH_SIZE,
                 concurrency: 3,
                 max_line_chars: None,
                 thinking_enabled: false,
