@@ -1,10 +1,12 @@
 use super::{clean_opt_str, detect_system_fonts_async, to_payload};
-use crate::events::DownloadProgressEvent;
+use crate::events::{DownloadPhase, DownloadProgressEvent};
 use crate::state::AppState;
 use mini_sub_core::{
-    detect_available_encoders, resolve_asset_url, resolve_ffmpeg_bin, resolve_ffprobe_bin_opt,
-    resolve_whisper_assets, validate_path_segment, AppDatabase, AppSettings, AssetKind, CoreError,
-    CoreErrorPayload, HardwareEncoder, MirrorConfig, ResumableDownloader, SystemFont,
+    builtin_manifest, detect_available_encoders, extract_archive_safely, probe_network_region,
+    resolve_asset_url, resolve_ffmpeg_bin, resolve_ffprobe_bin_opt, resolve_whisper_assets,
+    validate_path_segment, AppDatabase, AppSettings, AssetEntry, AssetKind, CoreError,
+    CoreErrorPayload, HardwareEncoder, MirrorConfig, NetworkRegionDto, ResumableDownloader,
+    SystemFont,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -29,17 +31,53 @@ pub struct EngineStatusDto {
     pub available_encoders: Vec<HardwareEncoder>,
 }
 
-/// Request to download and SHA-256-verify an external binary or Whisper model.
+/// Request to download, verify and (when needed) extract an external binary or Whisper model.
+///
+/// `kind` / `url` / `sha256` may be omitted: the built-in catalog then supplies them for
+/// `asset_id`, so the UI never has to hardcode release URLs or checksums.
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 pub struct DownloadAssetRequest {
     pub asset_id: String,
+    #[serde(default)]
+    pub kind: Option<AssetKind>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub github_mirror_prefix: Option<String>,
+    #[serde(default)]
+    pub hf_mirror_base: Option<String>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+/// One installable row in the "Models & Engines" download list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+pub struct DownloadableAssetDto {
+    pub id: String,
     pub kind: AssetKind,
+    pub display_name: String,
+    /// `core` for FFmpeg / whisper-cli, otherwise the `base` / `medium` / `large-v3` model tier.
+    pub tier: String,
+    pub quantization: Option<String>,
+    pub recommended: bool,
     pub url: String,
     pub sha256: String,
-    pub file_name: Option<String>,
-    pub github_mirror_prefix: Option<String>,
-    pub hf_mirror_base: Option<String>,
-    pub proxy_url: Option<String>,
+    pub size_bytes: u64,
+    pub already_installed: bool,
+    /// Bytes already present in the `<dest>.part` file, so a restarted app can offer "resume".
+    pub partial_bytes: u64,
+}
+
+/// Result of importing a user-selected local binary or `.bin` model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+pub struct ImportAssetResultDto {
+    pub engine_status: EngineStatusDto,
+    /// `true` when importing `ffmpeg` also registered the `ffprobe` found in the same folder.
+    pub auto_linked_ffprobe: bool,
 }
 
 /// Task cache disk usage summary.
@@ -56,7 +94,13 @@ pub struct CacheStatsDto {
 pub async fn get_engine_status(
     state: State<'_, AppState>,
 ) -> Result<EngineStatusDto, CoreErrorPayload> {
-    let mut settings = state.db.load_settings().map_err(to_payload)?;
+    engine_status_impl(&state).await.map_err(to_payload)
+}
+
+pub(crate) async fn engine_status_impl(
+    state: &AppState,
+) -> mini_sub_core::CoreResult<EngineStatusDto> {
+    let mut settings = state.db.load_settings()?;
     // Keep detection and execution consistent: persist anything auto-discovered so the
     // pipeline (which reads settings from the DB) sees the same binary paths as the UI.
     if heal_local_asr(&mut settings, &state.assets_dir) {
@@ -151,8 +195,7 @@ pub(crate) fn heal_local_asr(settings: &mut AppSettings, assets_dir: &Path) -> b
                 // otherwise fall back to the real name of the configured file so the UI
                 // never claims a model that is not the one being executed.
                 if let Some(switched) = mini_sub_core::find_model_by_name(assets_dir, &selected) {
-                    settings.local_asr.model_path =
-                        Some(switched.to_string_lossy().into_owned());
+                    settings.local_asr.model_path = Some(switched.to_string_lossy().into_owned());
                     if let Some(name) = mini_sub_core::infer_model_name_from_file(&switched) {
                         settings.local_asr.model_name = name;
                     }
@@ -179,7 +222,233 @@ pub(crate) fn heal_local_asr(settings: &mut AppSettings, assets_dir: &Path) -> b
     changed
 }
 
-/// Downloads an asset with mirror/proxy rewriting, HTTP Range resume, SHA-256 verification, and progress events.
+/// Resolves the catalog entry for `asset_id` from the manifest compiled into the binary.
+fn catalog_entry(asset_id: &str) -> Option<AssetEntry> {
+    let wanted = asset_id.trim();
+    builtin_manifest()
+        .assets
+        .into_iter()
+        .find(|entry| entry.id == wanted)
+}
+
+/// Maps Rust's `std::env::consts` target names onto the manifest's `platform` / `arch` columns.
+fn runtime_platform() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
+fn runtime_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+fn asset_subdir(kind: AssetKind) -> &'static str {
+    match kind {
+        AssetKind::Ffmpeg => "ffmpeg",
+        AssetKind::WhisperCli => "whisper",
+        AssetKind::WhisperModel => "models",
+    }
+}
+
+/// Preferred `whisper-cli` backend per platform, falling back to the CPU build.
+fn preferred_whisper_backends() -> &'static [&'static str] {
+    match runtime_platform() {
+        "darwin" => &["metal", "cpu"],
+        _ => &["vulkan", "cpu"],
+    }
+}
+
+/// Derives the `base` / `medium` / `large-v3` tier from a GGML asset id.
+fn model_tier(asset_id: &str) -> String {
+    let lower = asset_id.to_ascii_lowercase();
+    if lower.contains("large-v3") {
+        "large-v3".to_string()
+    } else if lower.contains("medium") {
+        "medium".to_string()
+    } else if lower.contains("base") {
+        "base".to_string()
+    } else if lower.contains("small") {
+        "small".to_string()
+    } else if lower.contains("tiny") {
+        "tiny".to_string()
+    } else {
+        "custom".to_string()
+    }
+}
+
+/// Derives the quantization suffix (`q5_0`, `q5_1`, `q8_0`, `fp16`).
+fn model_quantization(asset_id: &str) -> Option<String> {
+    let lower = asset_id.to_ascii_lowercase();
+    let idx = lower.rfind("-q")?;
+    let tail = &lower[idx + 1..];
+    let valid = tail.strip_prefix('q').is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '_')
+    });
+    valid.then(|| tail.to_string())
+}
+
+fn display_name_for(entry: &AssetEntry) -> String {
+    entry
+        .url
+        .split(['?', '#'])
+        .next()
+        .and_then(|base| base.rsplit('/').next())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&entry.id)
+        .to_string()
+}
+
+fn dest_path_for(
+    state: &AppState,
+    kind: AssetKind,
+    entry: &AssetEntry,
+) -> mini_sub_core::CoreResult<PathBuf> {
+    let file_name = resolve_safe_asset_filename(None, &entry.url, &entry.id)?;
+    Ok(state.assets_dir.join(asset_subdir(kind)).join(file_name))
+}
+
+/// Lists installable assets for the current OS/arch with install and resume state.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_downloadable_assets(
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadableAssetDto>, CoreErrorPayload> {
+    list_downloadable_assets_impl(&state).map_err(to_payload)
+}
+
+pub(crate) fn list_downloadable_assets_impl(
+    state: &AppState,
+) -> mini_sub_core::CoreResult<Vec<DownloadableAssetDto>> {
+    let manifest = builtin_manifest();
+    let platform = runtime_platform();
+    let arch = runtime_arch();
+    let settings = state.db.load_settings()?;
+    let mut out: Vec<DownloadableAssetDto> = Vec::new();
+
+    for kind in [AssetKind::Ffmpeg, AssetKind::WhisperCli] {
+        let backends: &[&str] = match kind {
+            AssetKind::WhisperCli => preferred_whisper_backends(),
+            _ => &["static"],
+        };
+        let entry = backends
+            .iter()
+            .find_map(|backend| manifest.find_asset(kind, platform, arch, backend).cloned());
+        let Some(entry) = entry else {
+            continue;
+        };
+        let dest = dest_path_for(state, kind, &entry)?;
+        out.push(DownloadableAssetDto {
+            id: entry.id.clone(),
+            kind,
+            display_name: display_name_for(&entry),
+            tier: "core".to_string(),
+            quantization: None,
+            recommended: true,
+            url: entry.url.clone(),
+            sha256: entry.sha256.clone(),
+            size_bytes: entry.size_bytes,
+            already_installed: dest.is_file() || binary_already_configured(&settings, kind, &dest),
+            partial_bytes: partial_bytes(&dest),
+        });
+    }
+
+    for entry in manifest
+        .assets
+        .iter()
+        .filter(|entry| entry.kind == AssetKind::WhisperModel)
+    {
+        let dest = dest_path_for(state, AssetKind::WhisperModel, entry)?;
+        let tier = model_tier(&entry.id);
+        out.push(DownloadableAssetDto {
+            id: entry.id.clone(),
+            kind: AssetKind::WhisperModel,
+            display_name: display_name_for(entry),
+            recommended: tier == "medium",
+            quantization: model_quantization(&entry.id).or_else(|| Some("fp16".to_string())),
+            tier,
+            url: entry.url.clone(),
+            sha256: entry.sha256.clone(),
+            size_bytes: entry.size_bytes,
+            already_installed: dest.is_file(),
+            partial_bytes: partial_bytes(&dest),
+        });
+    }
+
+    Ok(out)
+}
+
+fn binary_already_configured(settings: &AppSettings, kind: AssetKind, dest: &Path) -> bool {
+    let configured = match kind {
+        AssetKind::Ffmpeg => settings.ffmpeg_path.as_deref(),
+        AssetKind::WhisperCli => settings.local_asr.whisper_bin_path.as_deref(),
+        AssetKind::WhisperModel => settings.local_asr.model_path.as_deref(),
+    };
+    configured
+        .map(|raw| Path::new(raw.trim()).is_file())
+        .unwrap_or(false)
+        && dest.is_file()
+}
+
+/// Length of the `<dest>.part` resume file, or 0 when the download never started.
+fn partial_bytes(dest: &Path) -> u64 {
+    let mut part = dest.as_os_str().to_os_string();
+    part.push(".part");
+    std::fs::metadata(PathBuf::from(part))
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+/// Cancels an in-flight download while keeping its `.part` file for a later resume.
+#[tauri::command]
+#[specta::specta]
+pub async fn pause_asset_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<bool, CoreErrorPayload> {
+    let cancelled = state.cancel_download(asset_id.trim());
+    let (downloaded_bytes, total_bytes) = catalog_entry(&asset_id)
+        .map(|entry| {
+            let dest = dest_path_for(&state, entry.kind, &entry)
+                .unwrap_or_else(|_| state.assets_dir.join(&entry.id));
+            (partial_bytes(&dest), entry.size_bytes)
+        })
+        .unwrap_or((0, 0));
+
+    let _ = DownloadProgressEvent {
+        asset_id: asset_id.trim().to_string(),
+        downloaded_bytes,
+        total_bytes,
+        completed: false,
+        phase: DownloadPhase::Paused,
+        error: None,
+    }
+    .emit(&app);
+
+    Ok(cancelled)
+}
+
+/// Silently probes the network region once and caches the result for the whole session.
+#[tauri::command]
+#[specta::specta]
+pub async fn detect_network_region(
+    state: State<'_, AppState>,
+) -> Result<NetworkRegionDto, CoreErrorPayload> {
+    let dto = state
+        .detected_region
+        .get_or_init(probe_network_region)
+        .await
+        .clone();
+    Ok(dto)
+}
+
+/// Downloads an asset with mirror/proxy rewriting, HTTP Range resume, SHA-256 verification,
+/// safe extraction and progress phases.
 #[tauri::command]
 #[specta::specta]
 pub async fn download_asset(
@@ -196,65 +465,269 @@ pub async fn download_asset(
         proxy_url: clean_opt_str(request.proxy_url).or(default_mirrors.proxy_url),
     };
 
-    let resolved_url = resolve_asset_url(&request.url, &mirrors);
-    let subdir = match request.kind {
-        AssetKind::Ffmpeg => "ffmpeg",
-        AssetKind::WhisperCli => "whisper",
-        AssetKind::WhisperModel => "models",
+    let catalog = catalog_entry(&request.asset_id);
+    let kind = match request
+        .kind
+        .or_else(|| catalog.as_ref().map(|entry| entry.kind))
+    {
+        Some(kind) => kind,
+        None => {
+            return Err(to_payload(CoreError::Storage(format!(
+                "unknown asset id '{}': supply kind/url/sha256 explicitly",
+                request.asset_id
+            ))))
+        }
     };
-    let file_name = resolve_safe_asset_filename(
-        clean_opt_str(request.file_name),
-        &request.url,
-        &request.asset_id,
-    )
-    .map_err(to_payload)?;
-    let dest = state.assets_dir.join(subdir).join(&file_name);
+    let url = match clean_opt_str(request.url.clone())
+        .or_else(|| catalog.as_ref().map(|entry| entry.url.clone()))
+    {
+        Some(url) => url,
+        None => {
+            return Err(to_payload(CoreError::Storage(
+                "download request is missing a url".to_string(),
+            )))
+        }
+    };
+    let sha256 = match clean_opt_str(request.sha256.clone())
+        .or_else(|| catalog.as_ref().map(|entry| entry.sha256.clone()))
+    {
+        Some(sha) => sha,
+        None => {
+            return Err(to_payload(CoreError::Storage(
+                "download request is missing a sha256 checksum".to_string(),
+            )))
+        }
+    };
 
-    let asset_id = request.asset_id.clone();
-    let app_for_progress = app.clone();
-    ResumableDownloader::download_verified(
+    let resolved_url = resolve_asset_url(&url, &mirrors);
+    let subdir = asset_subdir(kind);
+    let file_name =
+        resolve_safe_asset_filename(clean_opt_str(request.file_name), &url, &request.asset_id)
+            .map_err(to_payload)?;
+    let dest = state.assets_dir.join(subdir).join(&file_name);
+    let asset_id = request.asset_id.trim().to_string();
+    let expected_total = catalog.as_ref().map(|entry| entry.size_bytes).unwrap_or(0);
+
+    let token = CancellationToken::new();
+    state.register_download(&asset_id, token.clone());
+
+    let result = run_download(
+        &app,
+        &state,
+        &asset_id,
+        kind,
         &resolved_url,
         &dest,
-        &request.sha256,
+        &sha256,
         mirrors.proxy_url.as_deref(),
-        CancellationToken::new(),
-        move |downloaded_bytes, total_bytes| {
-            let completed = total_bytes > 0 && downloaded_bytes >= total_bytes;
-            let _ = DownloadProgressEvent {
-                asset_id: asset_id.clone(),
-                downloaded_bytes,
-                total_bytes,
-                completed,
-            }
-            .emit(&app_for_progress);
-        },
+        expected_total,
+        token,
+    )
+    .await;
+
+    state.unregister_download(&asset_id);
+    result.map_err(to_payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_download(
+    app: &AppHandle,
+    state: &AppState,
+    asset_id: &str,
+    kind: AssetKind,
+    resolved_url: &str,
+    dest: &Path,
+    sha256: &str,
+    proxy_url: Option<&str>,
+    expected_total: u64,
+    token: CancellationToken,
+) -> mini_sub_core::CoreResult<String> {
+    let emit_phase = |phase: DownloadPhase,
+                      downloaded: u64,
+                      total: u64,
+                      completed: bool,
+                      error: Option<CoreErrorPayload>| {
+        let _ = DownloadProgressEvent {
+            asset_id: asset_id.to_string(),
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            completed,
+            phase,
+            error,
+        }
+        .emit(app);
+    };
+
+    emit_phase(DownloadPhase::Downloading, 0, expected_total, false, None);
+
+    let app_for_progress = app.clone();
+    let asset_id_for_progress = asset_id.to_string();
+    let progress = move |downloaded_bytes: u64, total_bytes: u64| {
+        let completed = total_bytes > 0 && downloaded_bytes >= total_bytes;
+        let _ = DownloadProgressEvent {
+            asset_id: asset_id_for_progress.clone(),
+            downloaded_bytes,
+            total_bytes,
+            completed: false,
+            phase: if completed {
+                DownloadPhase::Verifying
+            } else {
+                DownloadPhase::Downloading
+            },
+            error: None,
+        }
+        .emit(&app_for_progress);
+    };
+
+    if let Err(err) = ResumableDownloader::download_verified(
+        resolved_url,
+        dest,
+        sha256,
+        proxy_url,
+        token.clone(),
+        progress,
     )
     .await
-    .map_err(to_payload)?;
-
-    #[cfg(unix)]
-    if matches!(request.kind, AssetKind::Ffmpeg | AssetKind::WhisperCli)
-        && !is_archive_filename(&file_name)
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(&dest) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = std::fs::set_permissions(&dest, perms);
+        let (_downloaded, total) = (partial_bytes(dest), expected_total);
+        return match err {
+            CoreError::Cancelled => {
+                emit_phase(DownloadPhase::Paused, 0, total, false, None);
+                Err(CoreError::Cancelled)
+            }
+            other => {
+                let payload = other.to_payload();
+                emit_phase(
+                    DownloadPhase::Failed,
+                    _downloaded,
+                    total,
+                    false,
+                    Some(payload),
+                );
+                Err(other)
+            }
+        };
+    }
+
+    if !is_archive_filename(&file_name_of(dest)) {
+        emit_phase(
+            DownloadPhase::Verifying,
+            expected_total,
+            expected_total,
+            false,
+            None,
+        );
+        #[cfg(unix)]
+        if matches!(kind, AssetKind::Ffmpeg | AssetKind::WhisperCli) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(dest) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(dest, perms);
+            }
+        }
+        let dest_str = dest.to_string_lossy().into_owned();
+        persist_downloaded_asset_settings(
+            &state.db,
+            kind,
+            asset_id,
+            &file_name_of(dest),
+            &dest_str,
+        )?;
+        emit_phase(
+            DownloadPhase::Completed,
+            expected_total.max(std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0)),
+            expected_total,
+            true,
+            None,
+        );
+        return Ok(dest_str);
+    }
+
+    emit_phase(
+        DownloadPhase::Extracting,
+        expected_total,
+        expected_total,
+        false,
+        None,
+    );
+    let archive = dest.to_path_buf();
+    let target_dir = state.assets_dir.join(asset_subdir(kind));
+    let extracted =
+        tokio::task::spawn_blocking(move || extract_archive_safely(&archive, &target_dir, kind))
+            .await
+            .map_err(|err| {
+                CoreError::Storage(format!("extraction task failed to join: {err}"))
+            })??;
+
+    // The archive itself is only an intermediate artifact once its payload is in place.
+    let _ = std::fs::remove_file(dest);
+
+    let primary = extracted.primary_bin.to_string_lossy().into_owned();
+    persist_extracted_asset_settings(
+        &state.db,
+        kind,
+        asset_id,
+        &primary,
+        extracted
+            .companion_ffprobe
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    )?;
+
+    emit_phase(
+        DownloadPhase::Completed,
+        expected_total,
+        expected_total,
+        true,
+        None,
+    );
+    Ok(primary)
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Persists an extracted asset, wiring `ffprobe` next to `ffmpeg` and model paths when relevant.
+pub(crate) fn persist_extracted_asset_settings(
+    db: &AppDatabase,
+    kind: AssetKind,
+    asset_id: &str,
+    primary_path: &str,
+    companion_ffprobe: Option<String>,
+) -> mini_sub_core::CoreResult<()> {
+    static SETTINGS_MERGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SETTINGS_MERGE_LOCK
+        .lock()
+        .map_err(|_| CoreError::Storage("settings merge lock poisoned".to_string()))?;
+    let mut latest = db.load_settings()?;
+
+    match kind {
+        AssetKind::Ffmpeg => {
+            latest.ffmpeg_path = Some(primary_path.to_string());
+            if let Some(ffprobe) = companion_ffprobe {
+                latest.ffprobe_path = Some(ffprobe);
+            }
+        }
+        AssetKind::WhisperCli => {
+            if asset_id.to_ascii_lowercase().contains("cpu") {
+                latest.local_asr.cpu_whisper_bin_path = Some(primary_path.to_string());
+            } else {
+                latest.local_asr.whisper_bin_path = Some(primary_path.to_string());
+            }
+        }
+        AssetKind::WhisperModel => {
+            latest.local_asr.model_path = Some(primary_path.to_string());
+            latest.local_asr.model_name = asset_id.to_string();
         }
     }
 
-    let dest_str = dest.to_string_lossy().into_owned();
-    persist_downloaded_asset_settings(
-        &state.db,
-        request.kind,
-        &request.asset_id,
-        &file_name,
-        &dest_str,
-    )
-    .map_err(to_payload)?;
-
-    Ok(dest_str)
+    db.save_settings(&latest)?;
+    Ok(())
 }
 
 /// Reloads latest `AppSettings` after an async download and updates only the newly downloaded asset field.
@@ -305,22 +778,39 @@ pub(crate) fn merge_downloaded_asset_into_settings(
     }
 }
 
-/// Validates and registers a user-selected local `ffmpeg`, `ffprobe`, `whisper-cli`, or `.bin` model path.
+/// Validates and registers a user-selected local `ffmpeg`, `ffprobe`, `whisper-cli`, or `.bin` model
+/// path, auto-linking a sibling `ffprobe` when `ffmpeg` is imported.
 #[tauri::command]
 #[specta::specta]
 pub async fn import_local_asset(
     state: State<'_, AppState>,
     asset_kind: String,
     source_path: String,
-) -> Result<String, CoreErrorPayload> {
-    import_local_asset_impl(&state, &asset_kind, &source_path).map_err(to_payload)
+) -> Result<ImportAssetResultDto, CoreErrorPayload> {
+    let result = import_local_asset_impl(&state, &asset_kind, &source_path).map_err(to_payload)?;
+    let engine_status = super::assets::engine_status_impl(&state)
+        .await
+        .map_err(to_payload)?;
+    Ok(ImportAssetResultDto {
+        engine_status,
+        auto_linked_ffprobe: result.auto_linked_ffprobe,
+    })
+}
+
+/// Internal import result carrying the auto-link flag before the engine status is re-detected.
+#[derive(Debug)]
+pub(crate) struct ImportOutcome {
+    /// Registered absolute path (used by tests and diagnostics).
+    #[allow(dead_code)]
+    pub path: String,
+    pub auto_linked_ffprobe: bool,
 }
 
 pub(crate) fn import_local_asset_impl(
     state: &AppState,
     asset_kind: &str,
     source_path: &str,
-) -> mini_sub_core::CoreResult<String> {
+) -> mini_sub_core::CoreResult<ImportOutcome> {
     let trimmed = source_path.trim();
     if trimmed.is_empty() {
         return Err(CoreError::Storage(
@@ -342,8 +832,18 @@ pub(crate) fn import_local_asset_impl(
 
     let path_str = path.to_string_lossy().into_owned();
     let mut settings = state.db.load_settings()?;
+    let mut auto_linked_ffprobe = false;
     match asset_kind.trim().to_ascii_lowercase().as_str() {
-        "ffmpeg" => settings.ffmpeg_path = Some(path_str.clone()),
+        "ffmpeg" => {
+            settings.ffmpeg_path = Some(path_str.clone());
+            // Importing ffmpeg from a release folder almost always ships ffprobe next to it.
+            if ffprobe_is_missing_or_stale(&settings) {
+                if let Some(sibling) = find_sibling_ffprobe(&path) {
+                    settings.ffprobe_path = Some(sibling.to_string_lossy().into_owned());
+                    auto_linked_ffprobe = true;
+                }
+            }
+        }
         "ffprobe" => settings.ffprobe_path = Some(path_str.clone()),
         "whisper_cli" | "whisper-cli" => {
             settings.local_asr.whisper_bin_path = Some(path_str.clone())
@@ -366,7 +866,28 @@ pub(crate) fn import_local_asset_impl(
         }
     }
     state.db.save_settings(&settings)?;
-    Ok(path_str)
+    Ok(ImportOutcome {
+        path: path_str,
+        auto_linked_ffprobe,
+    })
+}
+
+fn ffprobe_is_missing_or_stale(settings: &AppSettings) -> bool {
+    settings
+        .ffprobe_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| !Path::new(raw).is_file())
+        .unwrap_or(true)
+}
+
+fn find_sibling_ffprobe(ffmpeg_path: &Path) -> Option<PathBuf> {
+    let dir = ffmpeg_path.parent()?;
+    ["ffprobe", "ffprobe.exe"]
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Discovers installed system fonts (prioritizing CJK-capable families) on a blocking thread pool.
@@ -550,7 +1071,10 @@ mod tests {
             Some(model.to_string_lossy().as_ref())
         );
         assert_eq!(settings.local_asr.model_name, "base");
-        assert!(!heal_local_asr(&mut settings, &assets), "heal must be idempotent");
+        assert!(
+            !heal_local_asr(&mut settings, &assets),
+            "heal must be idempotent"
+        );
 
         // Selecting a model that is not on disk falls back to the executable file's real name.
         settings.local_asr.model_name = "large-v3-turbo".to_string();
@@ -617,12 +1141,110 @@ mod tests {
         std::fs::write(&bin_file, b"stub").unwrap();
         let registered =
             import_local_asset_impl(&state, "ffmpeg", &bin_file.to_string_lossy()).unwrap();
-        assert_eq!(registered, bin_file.to_string_lossy());
+        assert_eq!(registered.path, bin_file.to_string_lossy());
+        assert!(
+            !registered.auto_linked_ffprobe,
+            "no sibling ffprobe present"
+        );
         let settings = state.db.load_settings().unwrap();
         assert_eq!(
             settings.ffmpeg_path.as_deref(),
             Some(bin_file.to_string_lossy().as_ref())
         );
+        assert_eq!(settings.ffprobe_path, None);
+    }
+
+    #[test]
+    fn importing_ffmpeg_auto_links_a_sibling_ffprobe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::init(
+            tmp.path().join("app_data"),
+            tmp.path().join("cache"),
+            mini_sub_core::noop_event_sink(),
+        )
+        .unwrap();
+
+        let ffmpeg = tmp.path().join("ffmpeg.exe");
+        let ffprobe = tmp.path().join("ffprobe.exe");
+        std::fs::write(&ffmpeg, b"stub").unwrap();
+        std::fs::write(&ffprobe, b"stub").unwrap();
+
+        let outcome = import_local_asset_impl(&state, "ffmpeg", &ffmpeg.to_string_lossy()).unwrap();
+        assert!(outcome.auto_linked_ffprobe);
+
+        let settings = state.db.load_settings().unwrap();
+        assert_eq!(
+            settings.ffprobe_path.as_deref(),
+            Some(ffprobe.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn importing_ffmpeg_keeps_an_existing_valid_ffprobe_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::init(
+            tmp.path().join("app_data"),
+            tmp.path().join("cache"),
+            mini_sub_core::noop_event_sink(),
+        )
+        .unwrap();
+
+        let existing = tmp.path().join("other/ffprobe.exe");
+        std::fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        std::fs::write(&existing, b"stub").unwrap();
+        let mut settings = state.db.load_settings().unwrap();
+        settings.ffprobe_path = Some(existing.to_string_lossy().into_owned());
+        state.db.save_settings(&settings).unwrap();
+
+        let ffmpeg = tmp.path().join("ffmpeg.exe");
+        std::fs::write(&ffmpeg, b"stub").unwrap();
+        let sibling = tmp.path().join("ffprobe.exe");
+        std::fs::write(&sibling, b"stub").unwrap();
+
+        let outcome = import_local_asset_impl(&state, "ffmpeg", &ffmpeg.to_string_lossy()).unwrap();
+        assert!(!outcome.auto_linked_ffprobe);
+        let reloaded = state.db.load_settings().unwrap();
+        assert_eq!(
+            reloaded.ffprobe_path.as_deref(),
+            Some(existing.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn catalog_lists_platform_assets_with_tiers_and_quantization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::init(
+            tmp.path().join("app_data"),
+            tmp.path().join("cache"),
+            mini_sub_core::noop_event_sink(),
+        )
+        .unwrap();
+
+        let catalog = list_downloadable_assets_impl(&state).unwrap();
+        assert!(!catalog.is_empty(), "built-in catalog must not be empty");
+
+        let ffmpeg = catalog
+            .iter()
+            .find(|a| a.kind == AssetKind::Ffmpeg)
+            .expect("ffmpeg row must be listed for every platform");
+        assert_eq!(ffmpeg.tier, "core");
+        assert!(!ffmpeg.already_installed);
+        assert_eq!(ffmpeg.partial_bytes, 0);
+
+        let models: Vec<_> = catalog
+            .iter()
+            .filter(|a| a.kind == AssetKind::WhisperModel)
+            .collect();
+        assert!(models.len() >= 3, "three main tiers must be offered");
+        for tier in ["base", "medium", "large-v3"] {
+            assert!(
+                models.iter().any(|m| m.tier == tier),
+                "missing tier '{tier}'"
+            );
+        }
+        let medium = models.iter().find(|m| m.tier == "medium").unwrap();
+        assert!(medium.recommended);
+        assert_eq!(medium.quantization.as_deref(), Some("q5_0"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

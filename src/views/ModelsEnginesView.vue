@@ -1,23 +1,53 @@
 <script setup lang="ts">
-import { ref } from 'vue';
-import CloudAsrTab from '@/components/models/CloudAsrTab.vue';
-import EnginesMirrorTab from '@/components/models/EnginesMirrorTab.vue';
-import LlmProvidersTab from '@/components/models/LlmProvidersTab.vue';
-import LocalWhisperTab from '@/components/models/LocalWhisperTab.vue';
+import { computed, watch } from 'vue';
+import AsrConfigModule from '@/components/config-modules/AsrConfigModule.vue';
+import BaseEnginesModule from '@/components/config-modules/BaseEnginesModule.vue';
+import LlmConfigModule from '@/components/config-modules/LlmConfigModule.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import { useI18n } from '@/composables/useI18n';
-
-type ModelsTab = 'llm' | 'cloud_asr' | 'local_asr' | 'engines';
-
-const modelTabs: Array<{ id: ModelsTab; testId: string; labelKey: string }> = [
-  { id: 'llm', testId: 'models-tab-llm', labelKey: 'models.tabs.llm' },
-  { id: 'cloud_asr', testId: 'models-tab-cloud-asr', labelKey: 'models.tabs.cloudAsr' },
-  { id: 'local_asr', testId: 'models-tab-local-asr', labelKey: 'models.tabs.localAsr' },
-  { id: 'engines', testId: 'models-tab-engines', labelKey: 'models.tabs.engines' },
-];
+import { useAppStore, type ModelsTab } from '@/stores/useAppStore';
+import { useConfigStore } from '@/stores/useConfigStore';
+import type { ReadinessStatus } from '@/utils/readiness';
 
 const { t } = useI18n();
-const activeTab = ref<ModelsTab>('llm');
+const appStore = useAppStore();
+const configStore = useConfigStore();
+
+/** Dependency order: media engines first, then ASR, then the LLM. */
+const modelTabs: Array<{ id: ModelsTab; testId: string; labelKey: string }> = [
+  { id: 'engines', testId: 'models-tab-engines', labelKey: 'models.tabs.engines' },
+  { id: 'asr', testId: 'models-tab-asr', labelKey: 'models.tabs.asr' },
+  { id: 'llm', testId: 'models-tab-llm', labelKey: 'models.tabs.llm' },
+];
+
+const activeTab = computed({
+  get: () => appStore.activeModelsTab,
+  set: (value: ModelsTab) => {
+    appStore.activeModelsTab = value;
+  },
+});
+
+watch(
+  () => appStore.activeModelsTab,
+  () => undefined,
+  { immediate: true },
+);
+
+/** Semantic dot per dimension; never a solid `var(--accent)` fill (UI-Q5). */
+const DOT_CLASSES: Record<ReadinessStatus, string> = {
+  ready: 'bg-emerald-500',
+  checking: 'bg-sky-500 animate-pulse',
+  unverified: 'bg-amber-500',
+  failed: 'bg-rose-500',
+  missing: 'bg-amber-500',
+  optional: 'bg-ink-muted',
+};
+
+const dotClassByTab = computed<Record<ModelsTab, string>>(() => ({
+  engines: DOT_CLASSES[configStore.readiness.engines.status],
+  asr: DOT_CLASSES[configStore.readiness.asr.status],
+  llm: DOT_CLASSES[configStore.readiness.llm.status],
+}));
 </script>
 
 <template>
@@ -38,7 +68,7 @@ const activeTab = ref<ModelsTab>('llm');
             role="tab"
             :data-testid="tab.testId"
             :aria-selected="activeTab === tab.id"
-            class="px-3.5 py-1.5 rounded-[9px] text-xs transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[9px] text-xs transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             :class="
               activeTab === tab.id
                 ? 'bg-surface shadow-tab text-ink font-semibold'
@@ -46,14 +76,18 @@ const activeTab = ref<ModelsTab>('llm');
             "
             @click="activeTab = tab.id"
           >
-            {{ t(tab.labelKey) }}
+            <span
+              class="w-1.5 h-1.5 rounded-full shrink-0"
+              :class="dotClassByTab[tab.id]"
+              aria-hidden="true"
+            />
+            <span>{{ t(tab.labelKey) }}</span>
           </button>
         </div>
 
-        <LlmProvidersTab v-if="activeTab === 'llm'" />
-        <CloudAsrTab v-else-if="activeTab === 'cloud_asr'" />
-        <LocalWhisperTab v-else-if="activeTab === 'local_asr'" @go-engines="activeTab = 'engines'" />
-        <EnginesMirrorTab v-else />
+        <BaseEnginesModule v-if="activeTab === 'engines'" host="workbench" />
+        <AsrConfigModule v-else-if="activeTab === 'asr'" host="workbench" />
+        <LlmConfigModule v-else host="workbench" />
       </div>
     </div>
   </div>

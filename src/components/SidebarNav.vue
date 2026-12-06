@@ -32,6 +32,32 @@ const STATUS_DOT_CLASSES: Record<TaskStatus, string> = {
 };
 
 const { t } = useI18n();
+
+/** Readiness badge tone -> dot colour. Never uses a solid accent fill (UI-Q5). */
+const readinessDotClass = computed(() => {
+  switch (configStore.readiness.badgeTone) {
+    case 'ready':
+      return 'bg-emerald-500';
+    case 'failed':
+      return 'bg-rose-500';
+    default:
+      return 'bg-amber-500';
+  }
+});
+
+const readinessBadgeLabel = computed(() => {
+  const readiness = configStore.readiness;
+  switch (readiness.badgeTone) {
+    case 'ready':
+      return t('readiness.badgeReady');
+    case 'failed':
+      return t('readiness.badgeFailed');
+    default:
+      return t('readiness.badgePending', {
+        count: readiness.pendingCount + readiness.failedCount,
+      });
+  }
+});
 const { resolvedTheme, applyTheme } = useTheme();
 const appStore = useAppStore();
 const configStore = useConfigStore();
@@ -172,6 +198,15 @@ function toggleTheme(): void {
       >
         <Cpu class="w-4 h-4 shrink-0" />
         <span class="truncate">{{ t('nav.modelsEngines') }}</span>
+        <span
+          data-testid="sidebar-models-badge"
+          class="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border border-hairline bg-surface text-xs font-medium text-ink-secondary shrink-0"
+        >
+          <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="readinessDotClass" aria-hidden="true" />
+          <span data-testid="sidebar-models-badge-label" class="whitespace-nowrap">
+            {{ readinessBadgeLabel }}
+          </span>
+        </span>
       </button>
 
       <button

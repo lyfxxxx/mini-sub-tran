@@ -7,10 +7,10 @@ use crate::llm::smart_split::{
     DEFAULT_MAX_LINE_CHARS, MIN_WORDS_PER_BATCH, SMART_SPLIT_SAFE_MAX_WORDS, WORDS_PER_BATCH_UNIT,
 };
 use crate::models::{
-    AppSettings, AsrMode, AsrProviderConfig, BatchCostSummary, CostEstimateStage, Currency,
-    CurrencyAmount, ExecutionStrategy, LlmNodeConfig, LlmProviderConfig, ModelPricing, NodeKind,
-    PipelineNode, PriceState, StepCostSummary, SubtitleDocument, TaskCostSummary, TokenUsage,
-    TransformIoMode, WorkflowSnapshot,
+    AppSettings, AsrMode, AsrNodeConfig, AsrProviderConfig, BatchCostSummary, CostEstimateStage,
+    Currency, CurrencyAmount, ExecutionStrategy, LlmNodeConfig, LlmProviderConfig, ModelPricing,
+    NodeKind, PipelineNode, PriceState, StepCostSummary, SubtitleDocument, TaskCostSummary,
+    TokenUsage, TransformIoMode, WorkflowSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -141,6 +141,10 @@ pub struct PricingContext {
     pub default_is_local_free: bool,
     pub model_pricings: HashMap<String, LlmModelPricing>,
     pub asr_pricing: AsrPricingMode,
+    /// Globally selected ASR mode, used when an `asr` node does not override it.
+    pub asr_mode: AsrMode,
+    /// Per-provider ASR pricing, so a node-level provider override bills the right endpoint.
+    pub asr_provider_pricings: HashMap<String, AsrPricingMode>,
     pub usd_to_cny_rate: Option<f64>,
 }
 
@@ -149,6 +153,8 @@ impl PricingContext {
     pub fn new(asr_pricing: AsrPricingMode) -> Self {
         Self {
             asr_pricing,
+            asr_mode: AsrMode::Local,
+            asr_provider_pricings: HashMap::new(),
             ..Self::default()
         }
     }
@@ -202,6 +208,17 @@ impl PricingContext {
 
         let mut ctx = Self {
             asr_pricing: AsrPricingMode::from_config(settings.active_asr_mode, active_cloud_asr),
+            asr_mode: settings.active_asr_mode,
+            asr_provider_pricings: asr_providers
+                .iter()
+                .filter(|p| p.enabled)
+                .map(|p| {
+                    (
+                        p.id.clone(),
+                        AsrPricingMode::from_config(AsrMode::Cloud, Some(p)),
+                    )
+                })
+                .collect(),
             usd_to_cny_rate: settings.usd_to_cny_rate,
             ..Self::default()
         };
@@ -312,7 +329,10 @@ pub fn estimate_pre_run_with_context(
     for node in snapshot.nodes.iter().filter(|n| n.enabled) {
         let step = match node.kind {
             NodeKind::ExtractAudio => local_free_step(&node.id, &node.name),
-            NodeKind::Asr => estimate_asr_step(&node.id, &node.name, duration_ms, pricing_ctx),
+            NodeKind::Asr => {
+                let pricing = asr_pricing_for_node(node.asr_config.as_ref(), pricing_ctx);
+                estimate_asr_step(&node.id, &node.name, duration_ms, &pricing)
+            }
             NodeKind::SmartSplit | NodeKind::LlmTransform => {
                 let Some(cfg) = node.llm_config.as_ref() else {
                     steps.push(unconfigured_step(&node.id, &node.name));
@@ -395,7 +415,8 @@ pub fn refine_post_asr_with_context(
         let step = match node.kind {
             NodeKind::ExtractAudio => local_free_step(&node.id, &node.name),
             NodeKind::Asr => {
-                estimate_asr_step(&node.id, &node.name, inferred_duration_ms, pricing_ctx)
+                let pricing = asr_pricing_for_node(node.asr_config.as_ref(), pricing_ctx);
+                estimate_asr_step(&node.id, &node.name, inferred_duration_ms, &pricing)
             }
             NodeKind::SmartSplit | NodeKind::LlmTransform => {
                 let Some(cfg) = node.llm_config.as_ref() else {
@@ -713,9 +734,9 @@ fn estimate_asr_step(
     step_id: &str,
     step_name: &str,
     duration_ms: u64,
-    pricing_ctx: &PricingContext,
+    asr_pricing: &AsrPricingMode,
 ) -> StepCostSummary {
-    match pricing_ctx.asr_pricing {
+    match *asr_pricing {
         AsrPricingMode::LocalFree => local_free_step(step_id, step_name),
         AsrPricingMode::CloudPerHour {
             price_per_hour,
@@ -739,6 +760,37 @@ fn estimate_asr_step(
             }
         }
         AsrPricingMode::CloudUnconfigured => unconfigured_step(step_id, step_name),
+    }
+}
+
+/// Resolves the ASR pricing that a single step will actually be billed with.
+///
+/// Local stays free regardless of global mode, a pinned cloud provider bills that provider's unit
+/// price (or `CloudUnconfigured` when it has none), and everything else follows the global choice.
+fn asr_pricing_for_node(
+    asr_config: Option<&AsrNodeConfig>,
+    pricing_ctx: &PricingContext,
+) -> AsrPricingMode {
+    let mode = asr_config
+        .filter(|cfg| !cfg.is_noop())
+        .and_then(|cfg| cfg.mode_override)
+        .unwrap_or(pricing_ctx.asr_mode);
+
+    if mode == AsrMode::Local {
+        return AsrPricingMode::LocalFree;
+    }
+
+    let provider_id = asr_config
+        .and_then(|cfg| cfg.cloud_provider_id_override.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match provider_id {
+        Some(id) => pricing_ctx
+            .asr_provider_pricings
+            .get(id)
+            .copied()
+            .unwrap_or(AsrPricingMode::CloudUnconfigured),
+        None => pricing_ctx.asr_pricing,
     }
 }
 
@@ -1678,10 +1730,134 @@ impl CurrencyAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{LlmModelConfig, SubtitleCue, WordTimestamp};
+    use crate::models::{LlmModelConfig, SubtitleCue, WordTimestamp, WorkflowPreset};
 
     fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn pre_run_bills_node_level_cloud_asr_override_even_when_global_mode_is_local() {
+        use crate::models::AsrNodeConfig;
+
+        let settings = AppSettings {
+            active_asr_mode: AsrMode::Local,
+            active_cloud_asr_id: None,
+            ..AppSettings::default()
+        };
+        let asr_providers = vec![AsrProviderConfig {
+            id: "groq".to_string(),
+            name: "Groq".to_string(),
+            base_url: "https://api.groq.com/openai/v1".to_string(),
+            model: "whisper-large-v3-turbo".to_string(),
+            api_key_secret_ref: "asr_groq".to_string(),
+            max_file_size_bytes: 25 * 1024 * 1024,
+            price_per_minute: Some(0.02),
+            currency: Currency::Usd,
+            enabled: true,
+        }];
+        let ctx = PricingContext::from_settings_and_providers(&settings, &[], &asr_providers);
+        assert_eq!(ctx.asr_pricing, AsrPricingMode::LocalFree);
+
+        // Global local mode, no override -> free step.
+        let mut snapshot = WorkflowPreset::builtin_presets()[0].to_snapshot();
+        let free = estimate_pre_run(600_000, &snapshot, &ctx);
+        let free_asr = free
+            .steps
+            .iter()
+            .find(|s| s.node_id == "asr")
+            .expect("asr step present");
+        assert_eq!(free_asr.price_state, PriceState::LocalFree);
+        assert_eq!(free_asr.actual_cost, Some(0.0));
+
+        // Same global settings, node pinned to cloud -> billed at 0.02/min for 10 minutes.
+        snapshot.nodes[1].asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Cloud),
+            cloud_provider_id_override: Some("groq".to_string()),
+            local_model_override: None,
+        });
+        let billed = estimate_pre_run(600_000, &snapshot, &ctx);
+        let billed_asr = billed
+            .steps
+            .iter()
+            .find(|s| s.node_id == "asr")
+            .expect("asr step present");
+        assert_eq!(billed_asr.currency, Some(Currency::Usd));
+        match billed_asr.price_state {
+            PriceState::EstimatedRange { min, max } => {
+                assert!(approx_eq(min, 0.2, 1e-9));
+                assert!(approx_eq(max, 0.2, 1e-9));
+            }
+            other => panic!("expected estimated range, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn node_level_asr_override_without_pricing_reports_unconfigured_not_free() {
+        use crate::models::AsrNodeConfig;
+
+        let settings = AppSettings {
+            active_asr_mode: AsrMode::Local,
+            ..AppSettings::default()
+        };
+        let asr_providers = vec![AsrProviderConfig {
+            id: "unpriced".to_string(),
+            name: "Unpriced".to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            model: "whisper-1".to_string(),
+            api_key_secret_ref: "asr_unpriced".to_string(),
+            max_file_size_bytes: 25 * 1024 * 1024,
+            price_per_minute: None,
+            currency: Currency::Usd,
+            enabled: true,
+        }];
+        let ctx = PricingContext::from_settings_and_providers(&settings, &[], &asr_providers);
+
+        let mut snapshot = WorkflowPreset::builtin_presets()[0].to_snapshot();
+        snapshot.nodes[1].asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Cloud),
+            cloud_provider_id_override: Some("unpriced".to_string()),
+            local_model_override: None,
+        });
+
+        let estimate = estimate_pre_run(60_000, &snapshot, &ctx);
+        let asr = estimate.steps.iter().find(|s| s.node_id == "asr").unwrap();
+        assert_eq!(asr.price_state, PriceState::Unconfigured);
+        assert!(estimate.has_unconfigured_pricing);
+    }
+
+    #[test]
+    fn local_override_wins_over_global_cloud_mode() {
+        use crate::models::AsrNodeConfig;
+
+        let settings = AppSettings {
+            active_asr_mode: AsrMode::Cloud,
+            active_cloud_asr_id: Some("groq".to_string()),
+            ..AppSettings::default()
+        };
+        let asr_providers = vec![AsrProviderConfig {
+            id: "groq".to_string(),
+            name: "Groq".to_string(),
+            base_url: "https://api.groq.com/openai/v1".to_string(),
+            model: "whisper-large-v3-turbo".to_string(),
+            api_key_secret_ref: "asr_groq".to_string(),
+            max_file_size_bytes: 25 * 1024 * 1024,
+            price_per_minute: Some(0.02),
+            currency: Currency::Usd,
+            enabled: true,
+        }];
+        let ctx = PricingContext::from_settings_and_providers(&settings, &[], &asr_providers);
+
+        let mut snapshot = WorkflowPreset::builtin_presets()[0].to_snapshot();
+        snapshot.nodes[1].asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Local),
+            cloud_provider_id_override: None,
+            local_model_override: Some("ggml-medium-q5_0".to_string()),
+        });
+
+        let estimate = estimate_pre_run(600_000, &snapshot, &ctx);
+        let asr = estimate.steps.iter().find(|s| s.node_id == "asr").unwrap();
+        assert_eq!(asr.price_state, PriceState::LocalFree);
     }
 
     #[test]

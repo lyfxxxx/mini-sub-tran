@@ -28,6 +28,96 @@
     "expand": "展開",
     "toggleTheme": "切換淺色 / 深色"
   },
+  "readiness": {
+    "dimensions": {
+      "engines": "基礎引擎",
+      "asr": "語音辨識",
+      "llm": "文字模型"
+    },
+    "status": {
+      "ready": "已就緒",
+      "checking": "檢測中",
+      "unverified": "待測試",
+      "failed": "測試失敗",
+      "missing": "待設定",
+      "optional": "可略過"
+    },
+    "reasons": {
+      "detecting": "正在檢測本機引擎…",
+      "enginesReady": "FFmpeg 與 ffprobe 均可使用",
+      "enginesMissing": "缺少 {items}",
+      "asrLocalReady": "本機 Whisper 已就緒（{model}）",
+      "asrLocalMissing": "缺少 {items}",
+      "asrNoProvider": "尚未選擇雲端 ASR 服務商",
+      "asrIncomplete": "缺少 {fields}",
+      "asrTesting": "正在測試雲端 ASR 連線…",
+      "asrReady": "雲端 ASR 已通過測試（{model}）",
+      "asrFailed": "雲端 ASR 測試失敗，請檢查設定後重試",
+      "asrUnverified": "已填寫設定但尚未測試連線（{model}）",
+      "llmNoProvider": "尚未選擇文字模型服務商",
+      "llmIncomplete": "缺少 {fields}",
+      "llmTesting": "正在測試文字模型連線…",
+      "llmReady": "文字模型已通過測試（{model}）",
+      "llmFailed": "文字模型測試失敗，請檢查設定後重試",
+      "llmUnverified": "已填寫設定但尚未測試連線（{model}）",
+      "llmSkipped": "已開啟僅原文字幕模式，略過文字模型"
+    },
+    "badgeReady": "已就緒",
+    "badgeFailed": "異常",
+    "badgePending": "待設定 {count}",
+    "gateTitle": "設定檢查",
+    "gateSubtitle": "完成基礎設定後即可開始創作",
+    "gateHeading": "仍有設定項目未就緒",
+    "gateBody": "請補齊以下設定，全部就緒後即可上傳媒體並建立任務。",
+    "gateAction": "去設定",
+    "recheckAll": "重新檢測全部",
+    "summaryHint": "點擊右側按鈕前往對應分頁調整。"
+  },
+  "onboarding": {
+    "title": "首次設定引導",
+    "progressLabel": "設定進度",
+    "skip": "先略過，稍後再設定",
+    "back": "上一步",
+    "next": "下一步",
+    "finish": "進入工作台開始創作",
+    "stepCounter": "第 {current} / {total} 步",
+    "steps": {
+      "preset": {
+        "title": "選擇執行模式",
+        "desc": "依需求選擇語音辨識與翻譯的組合，稍後可隨時調整。"
+      },
+      "engines": {
+        "title": "安裝基礎引擎",
+        "desc": "FFmpeg 與 ffprobe 是所有流程的共用前置相依。"
+      },
+      "asr": {
+        "title": "設定語音辨識",
+        "desc": "選擇本機離線 Whisper 或雲端 ASR API 其中一種。"
+      },
+      "llm": {
+        "title": "設定文字模型",
+        "desc": "用於斷句、校對與翻譯；也可先略過，僅做原文字幕。"
+      },
+      "summary": {
+        "title": "就緒總覽",
+        "desc": "確認三項設定狀態，隨時可回到對應分頁調整。"
+      }
+    },
+    "presets": {
+      "hybrid": {
+        "title": "全能推薦",
+        "desc": "本機 FFmpeg + 本機 Whisper + 雲端文字模型，效果與成本最均衡。"
+      },
+      "local": {
+        "title": "純本機離線",
+        "desc": "全部在本機執行，僅產生原文字幕，無需連線與 API Key。"
+      },
+      "cloud": {
+        "title": "純雲端輕量",
+        "desc": "本機 FFmpeg + 雲端語音辨識 + 雲端文字模型，免下載大型模型。"
+      }
+    }
+  },
   "status": {
     "pending": "等待中",
     "running": "處理中",
@@ -434,10 +524,9 @@
     "title": "模型與引擎",
     "subtitle": "設定 OpenAI 相容 LLM、支援時間戳的雲端 ASR、本機 whisper.cpp 與 FFmpeg",
     "tabs": {
-      "llm": "LLM 模型設定",
-      "cloudAsr": "雲端語音辨識",
-      "localAsr": "本機 Whisper",
-      "engines": "引擎與鏡像代理"
+      "engines": "基礎引擎",
+      "asr": "語音辨識",
+      "llm": "文字模型"
     },
     "addProvider": "新增供應商",
     "providerName": "供應商名稱",
@@ -540,7 +629,60 @@
     "manualPathImport": "手動路徑匯入",
     "coreComponentsTitle": "核心元件就緒清單",
     "coreComponentsHint": "以下元件缺少時，對應流程步驟將無法執行",
-    "threadsHint": "推論執行緒數，建議不超過實體核心數"
+    "threadsHint": "推論執行緒數，建議不超過實體核心數",
+    "downloadChannel": {
+      "hint": "下載通道決定資源從哪個位址取得",
+      "cnAcceleration": "國內加速",
+      "adjust": "調整鏡像 / 代理",
+      "mirrorActive": "國內鏡像加速",
+      "proxyActive": "自訂代理",
+      "directActive": "官方直連"
+    },
+    "whisperTiers": {
+      "onlineSource": "線上模型下載",
+      "importSource": "匯入本機 .bin 檔案",
+      "recommended": "推薦",
+      "active": "目前使用",
+      "setActive": "設為目前模型",
+      "importHint": "選擇本機既有的 GGML .bin 檔案，匯入後自動設為目前模型。",
+      "base": {
+        "title": "極速輕量版",
+        "desc": "適合短影片與快速試聽"
+      },
+      "medium": {
+        "title": "均衡主力版",
+        "desc": "中英日多語準確度與速度最佳平衡"
+      },
+      "large-v3": {
+        "title": "旗艦精翻版",
+        "desc": "適合高難度口音與專業精翻"
+      }
+    },
+    "proxyContext": {
+      "sharedHint": "與雲端 ASR、文字模型共用同一全域代理",
+      "asrLabel": "網路代理（共用全域）",
+      "asrHint": "用於請求雲端 ASR API，與文字模型及下載加速共用同一全域代理設定。",
+      "llmLabel": "網路代理（共用全域）",
+      "llmHint": "用於請求文字模型 API，與雲端 ASR 及下載加速共用同一全域代理設定。"
+    },
+    "llmSkip": {
+      "title": "僅原文字幕模式",
+      "hint": "開啟後將略過所有文字模型步驟，僅輸出原文字幕。"
+    },
+    "downloadPhases": {
+      "downloading": "下載中",
+      "verifying": "校驗 SHA-256",
+      "extracting": "解壓安裝中",
+      "completed": "已完成",
+      "paused": "已暫停",
+      "failed": "下載失敗"
+    },
+    "resumeDownload": "繼續下載",
+    "pauseDownload": "暫停",
+    "importTitle": "匯入 {kind}",
+    "importHint": "選擇本機既有檔案，匯入後立即生效。",
+    "importAutoLinkedFfprobe": "已匯入：{path}（同時自動關聯同目錄 ffprobe）",
+    "testConnectionWithTimestamps": "測試連線（含時間戳檢查）"
   },
   "settings": {
     "title": "應用設定",
@@ -610,6 +752,19 @@
       "proofread": "文本糾錯",
       "translate": "標準翻譯",
       "reflection_translate": "反思精翻"
+    },
+    "asrOverride": {
+      "hint": "預設跟隨全域語音辨識設定，也可為此步驟單獨指定引擎。",
+      "engine": "ASR 引擎",
+      "followGlobal": "跟隨全域預設設定",
+      "pinLocal": "指定本機 Whisper 模型",
+      "pinCloud": "指定雲端 ASR 服務商",
+      "localModel": "本機 Whisper 模型",
+      "chooseModel": "請選擇已就緒的模型",
+      "noLocalModel": "尚未下載任何本機模型，請先到語音辨識頁下載。",
+      "cloudProvider": "雲端 ASR 服務商",
+      "chooseProvider": "請選擇已啟用的服務商",
+      "noCloudProvider": "尚未啟用任何雲端 ASR 服務商。"
     }
   },
   "style": {

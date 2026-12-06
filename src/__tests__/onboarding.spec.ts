@@ -1,0 +1,176 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushPromises, mount } from '@vue/test-utils';
+import { createPinia, setActivePinia } from 'pinia';
+import { resetApiClient, setApiClient } from '@/api/client';
+import App from '@/App.vue';
+import NewTaskView from '@/views/NewTaskView.vue';
+import OnboardingWizard from '@/views/OnboardingWizard.vue';
+import { createMockApiClient, type MockScenario } from '@/mocks/tauriMock';
+import { useI18n } from '@/composables/useI18n';
+import { useAppStore } from '@/stores/useAppStore';
+import { useConfigStore } from '@/stores/useConfigStore';
+
+const webviewMockState = vi.hoisted(() => ({
+  onDragDropEvent: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/webview', () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: webviewMockState.onDragDropEvent,
+  }),
+}));
+
+function mockFor(scenario: MockScenario | undefined) {
+  const mock = createMockApiClient(scenario ? { scenario } : {});
+  setApiClient(mock);
+  return mock;
+}
+
+async function bootstrap(scenario: MockScenario | undefined) {
+  const mock = mockFor(scenario);
+  const appStore = useAppStore();
+  const configStore = useConfigStore();
+  await appStore.refreshHistory();
+  await configStore.bootstrapConfig();
+  return { mock, appStore, configStore };
+}
+
+describe('first-run onboarding & returning-user behaviour', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('opens the wizard for a brand-new user with nothing configured', async () => {
+    const { appStore, configStore } = await bootstrap('fresh');
+
+    expect(configStore.settings.onboarding_completed).toBe(false);
+    expect(configStore.readiness.allReady).toBe(false);
+    expect(appStore.showOnboardingWizard).toBe(true);
+
+    const wrapper = mount(App);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="onboarding-wizard"]').exists()).toBe(true);
+    expect(wrapper.findComponent(OnboardingWizard).exists()).toBe(true);
+  });
+
+  it('silently completes onboarding for a returning user whose environment is already ready', async () => {
+    const mock = mockFor(undefined);
+    const saveSpy = vi.spyOn(mock, 'saveSettings');
+    const appStore = useAppStore();
+    const configStore = useConfigStore();
+
+    await appStore.refreshHistory();
+    await configStore.bootstrapConfig();
+
+    expect(configStore.readiness.allReady).toBe(true);
+    expect(appStore.showOnboardingWizard).toBe(false);
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    const wrapper = mount(App);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="onboarding-wizard"]').exists()).toBe(false);
+  });
+
+  it('silently completes onboarding for an upgrade whose history exists but engines are missing', async () => {
+    const mock = mockFor('unready');
+    const appStore = useAppStore();
+    const configStore = useConfigStore();
+
+    // Simulate a database written by an older release: no onboarding flag yet.
+    const legacy = await mock.getSettings();
+    await mock.saveSettings({ ...legacy, onboarding_completed: false });
+    const saveSpy = vi.spyOn(mock, 'saveSettings');
+
+    await appStore.refreshHistory();
+    // Give the returning user a task, then run the bootstrap decision.
+    appStore.history = [
+      {
+        id: 'legacy-task',
+        title: 'legacy.mp4',
+        status: 'completed',
+        target_language: 'zh-CN',
+        source_language: 'en',
+        batch_id: null,
+        batch_name: null,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+    await configStore.bootstrapConfig();
+
+    expect(configStore.readiness.allReady).toBe(false);
+    expect(appStore.showOnboardingWizard).toBe(false);
+    expect(saveSpy).toHaveBeenCalled();
+  });
+
+  it('skipping the wizard lands on the readiness gate instead of a usable workspace', async () => {
+    const { appStore, configStore } = await bootstrap('fresh');
+    expect(appStore.showOnboardingWizard).toBe(true);
+
+    const wrapper = mount(OnboardingWizard);
+    await flushPromises();
+    await wrapper.get('[data-testid="wizard-skip-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(appStore.showOnboardingWizard).toBe(false);
+    expect(configStore.settings.onboarding_completed).toBe(true);
+    expect(appStore.activeView).toBe('models');
+
+    appStore.navigateTo('new-task');
+    const gate = mount(NewTaskView);
+    await flushPromises();
+    expect(gate.find('[data-testid="new-task-readiness-gate"]').exists()).toBe(true);
+    expect(gate.find('[data-testid="media-dropzone"]').exists()).toBe(false);
+  });
+
+  it('walks all five wizard steps and finishes into the new-task workspace', async () => {
+    const { appStore, configStore } = await bootstrap('fresh');
+    const wrapper = mount(OnboardingWizard);
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="wizard-preset-hybrid"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="wizard-preset-local"]').trigger('click');
+    await flushPromises();
+    expect(configStore.settings.llm_skip_mode).toBe(true);
+
+    await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="base-engines-card"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="asr-mode-row"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="llm-skip-strip"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="wizard-finish-btn"]').exists()).toBe(true);
+    expect(wrapper.findAll('.btn-accent')).toHaveLength(1);
+
+    await wrapper.get('[data-testid="wizard-finish-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(configStore.settings.onboarding_completed).toBe(true);
+    expect(appStore.showOnboardingWizard).toBe(false);
+    expect(appStore.activeView).toBe('new-task');
+  });
+
+  it('keeps exactly one .btn-accent in the wizard while a module is mounted', async () => {
+    await bootstrap('fresh');
+    const wrapper = mount(OnboardingWizard);
+    await flushPromises();
+
+    await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="base-engines-card"]').exists()).toBe(true);
+    expect(wrapper.findAll('.btn-accent')).toHaveLength(1);
+  });
+});

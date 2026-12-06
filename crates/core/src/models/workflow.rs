@@ -1,4 +1,5 @@
 use crate::error::{CoreError, CoreResult};
+use crate::models::AsrMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -71,6 +72,37 @@ impl Default for LlmNodeConfig {
     }
 }
 
+/// Per-node ASR override for `NodeKind::Asr`; `None` on the node follows global settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AsrNodeConfig {
+    #[serde(default)]
+    pub mode_override: Option<AsrMode>,
+    #[serde(default)]
+    pub cloud_provider_id_override: Option<String>,
+    #[serde(default)]
+    pub local_model_override: Option<String>,
+}
+
+impl AsrNodeConfig {
+    /// `true` when every override field is empty, i.e. the node behaves like `None`.
+    pub fn is_noop(&self) -> bool {
+        self.mode_override.is_none()
+            && self
+                .cloud_provider_id_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && self
+                .local_model_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+    }
+}
+
 /// A single linear step in a workflow preset or task snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -81,6 +113,9 @@ pub struct PipelineNode {
     pub kind: NodeKind,
     pub enabled: bool,
     pub llm_config: Option<LlmNodeConfig>,
+    /// Node-level ASR engine override, only valid on `NodeKind::Asr`.
+    #[serde(default)]
+    pub asr_config: Option<AsrNodeConfig>,
 }
 
 impl PipelineNode {
@@ -93,6 +128,7 @@ impl PipelineNode {
             kind: NodeKind::ExtractAudio,
             enabled: true,
             llm_config: None,
+            asr_config: None,
         }
     }
 
@@ -105,6 +141,7 @@ impl PipelineNode {
             kind: NodeKind::Asr,
             enabled: true,
             llm_config: None,
+            asr_config: None,
         }
     }
 
@@ -127,6 +164,7 @@ impl PipelineNode {
                 max_line_chars: Some(42),
                 thinking_enabled: false,
             }),
+            asr_config: None,
         }
     }
 
@@ -149,6 +187,7 @@ impl PipelineNode {
                 max_line_chars: None,
                 thinking_enabled: false,
             }),
+            asr_config: None,
         }
     }
 
@@ -171,6 +210,7 @@ impl PipelineNode {
                 max_line_chars: None,
                 thinking_enabled: false,
             }),
+            asr_config: None,
         }
     }
 
@@ -193,6 +233,7 @@ impl PipelineNode {
                 max_line_chars: None,
                 thinking_enabled: false,
             }),
+            asr_config: None,
         }
     }
 
@@ -223,6 +264,7 @@ impl PipelineNode {
                 temperature,
                 ..LlmNodeConfig::default()
             }),
+            asr_config: None,
         }
     }
 
@@ -298,6 +340,11 @@ impl WorkflowSnapshot {
                             "extract_audio must not carry llm_config".to_string(),
                         ));
                     }
+                    if node.asr_config.is_some() {
+                        return Err(CoreError::InvalidWorkflow(
+                            "extract_audio must not carry asr_config".to_string(),
+                        ));
+                    }
                 }
                 NodeKind::Asr => {
                     asr_count += 1;
@@ -313,6 +360,7 @@ impl WorkflowSnapshot {
                             "asr must not carry llm_config".to_string(),
                         ));
                     }
+                    validate_asr_node_config(&node.id, node.asr_config.as_ref())?;
                 }
                 NodeKind::SmartSplit => {
                     smart_split_count += 1;
@@ -332,6 +380,12 @@ impl WorkflowSnapshot {
                         ));
                     };
                     validate_llm_node_config(&node.id, cfg)?;
+                    if node.asr_config.is_some() {
+                        return Err(CoreError::InvalidWorkflow(format!(
+                            "smart_split node '{}' must not carry asr_config",
+                            node.id
+                        )));
+                    }
                     seen_smart_split = true;
                 }
                 NodeKind::LlmTransform => {
@@ -342,6 +396,12 @@ impl WorkflowSnapshot {
                         )));
                     };
                     validate_llm_node_config(&node.id, cfg)?;
+                    if node.asr_config.is_some() {
+                        return Err(CoreError::InvalidWorkflow(format!(
+                            "llm_transform node '{}' must not carry asr_config",
+                            node.id
+                        )));
+                    }
                     seen_llm_transform = true;
                 }
             }
@@ -349,6 +409,34 @@ impl WorkflowSnapshot {
 
         Ok(())
     }
+}
+
+fn validate_asr_node_config(node_id: &str, cfg: Option<&AsrNodeConfig>) -> CoreResult<()> {
+    let Some(cfg) = cfg else {
+        return Ok(());
+    };
+    if cfg.mode_override == Some(AsrMode::Cloud) {
+        let provider_id = cfg
+            .cloud_provider_id_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if provider_id.is_none() {
+            return Err(CoreError::InvalidWorkflow(format!(
+                "asr node '{node_id}' requires a non-empty cloud_provider_id_override when overriding to cloud ASR"
+            )));
+        }
+    }
+    if cfg.mode_override == Some(AsrMode::Local) {
+        if let Some(model) = cfg.local_model_override.as_deref() {
+            if model.trim().is_empty() {
+                return Err(CoreError::InvalidWorkflow(format!(
+                    "asr node '{node_id}' local_model_override must not be blank when set"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_llm_node_config(node_id: &str, cfg: &LlmNodeConfig) -> CoreResult<()> {
@@ -464,6 +552,117 @@ impl WorkflowPreset {
 mod tests {
     use super::*;
     use crate::error::CoreError;
+
+    #[test]
+    fn legacy_pipeline_node_json_without_asr_config_deserializes_and_defaults_to_none() {
+        let legacy_asr_node = r#"{
+            "id": "asr",
+            "name": "Speech Recognition",
+            "i18n_key": "workflow.node.asr",
+            "kind": "asr",
+            "enabled": true,
+            "llm_config": null
+        }"#;
+        let node: PipelineNode = serde_json::from_str(legacy_asr_node).unwrap();
+        assert_eq!(node.kind, NodeKind::Asr);
+        assert_eq!(node.asr_config, None);
+
+        let legacy_extract_node = r#"{
+            "id": "extract_audio",
+            "name": "Extract Audio",
+            "i18n_key": null,
+            "kind": "extract_audio",
+            "enabled": true,
+            "llm_config": null
+        }"#;
+        let node: PipelineNode = serde_json::from_str(legacy_extract_node).unwrap();
+        assert_eq!(node.asr_config, None);
+
+        let legacy_snapshot = r#"{"preset_id":null,"preset_name":null,"nodes":[]}"#;
+        let snapshot: WorkflowSnapshot = serde_json::from_str(legacy_snapshot).unwrap();
+        assert!(snapshot.nodes.is_empty());
+    }
+
+    #[test]
+    fn workflow_validation_accepts_asr_override_on_asr_node_and_rejects_it_elsewhere() {
+        let mut asr = PipelineNode::asr_default();
+        asr.asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Cloud),
+            cloud_provider_id_override: Some("groq-whisper".to_string()),
+            local_model_override: None,
+        });
+        assert!(WorkflowSnapshot::with_nodes(vec![
+            PipelineNode::extract_audio_default(),
+            asr.clone()
+        ])
+        .validate()
+        .is_ok());
+
+        let mut local_override = PipelineNode::asr_default();
+        local_override.asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Local),
+            cloud_provider_id_override: None,
+            local_model_override: Some("ggml-medium-q5_0".to_string()),
+        });
+        assert!(WorkflowSnapshot::with_nodes(vec![local_override])
+            .validate()
+            .is_ok());
+
+        // Cloud override without a provider id is a hard error, never a silent global fallback.
+        let mut cloud_without_provider = PipelineNode::asr_default();
+        cloud_without_provider.asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Cloud),
+            cloud_provider_id_override: Some("   ".to_string()),
+            local_model_override: None,
+        });
+        assert!(matches!(
+            WorkflowSnapshot::with_nodes(vec![cloud_without_provider]).validate(),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+
+        // Non-ASR nodes must never carry an ASR override.
+        let mut extract = PipelineNode::extract_audio_default();
+        extract.asr_config = Some(AsrNodeConfig::default());
+        assert!(matches!(
+            WorkflowSnapshot::with_nodes(vec![extract]).validate(),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+
+        let mut translate = PipelineNode::default_translate();
+        translate.asr_config = Some(AsrNodeConfig::default());
+        assert!(matches!(
+            WorkflowSnapshot::with_nodes(vec![translate]).validate(),
+            Err(CoreError::InvalidWorkflow(_))
+        ));
+    }
+
+    #[test]
+    fn asr_node_config_is_noop_only_when_every_override_is_empty() {
+        assert!(AsrNodeConfig::default().is_noop());
+        assert!(AsrNodeConfig {
+            mode_override: None,
+            cloud_provider_id_override: Some("  ".to_string()),
+            local_model_override: None,
+        }
+        .is_noop());
+        assert!(!AsrNodeConfig {
+            mode_override: Some(AsrMode::Local),
+            ..AsrNodeConfig::default()
+        }
+        .is_noop());
+    }
+
+    #[test]
+    fn builtin_presets_keep_asr_node_following_global_settings() {
+        for preset in WorkflowPreset::builtin_presets() {
+            let asr = preset
+                .nodes
+                .iter()
+                .find(|n| n.kind == NodeKind::Asr)
+                .expect("builtin presets always contain an ASR step");
+            assert_eq!(asr.asr_config, None);
+        }
+    }
 
     #[test]
     fn smart_split_after_llm_transform_is_rejected() {

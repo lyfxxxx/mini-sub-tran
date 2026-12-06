@@ -1,5 +1,6 @@
 use crate::models::{
-    ExecutionStrategy, LlmNodeConfig, NodeKind, PipelineNode, TransformIoMode, WorkflowSnapshot,
+    AsrNodeConfig, ExecutionStrategy, LlmNodeConfig, NodeKind, PipelineNode, TransformIoMode,
+    WorkflowSnapshot,
 };
 use crate::sha256_hex;
 
@@ -28,6 +29,9 @@ pub fn compute_node_config_hash(
             let norm_source = normalize_source_lang(source_lang);
             payload.push_str("|source_lang=");
             append_opt_len_prefixed(&mut payload, norm_source);
+            // A node-level ASR override changes the engine/model that produces the transcript, so
+            // switching it must invalidate the cached step instead of reusing stale cues.
+            append_asr_config(&mut payload, node.asr_config.as_ref());
         }
         NodeKind::SmartSplit | NodeKind::LlmTransform => {
             payload.push_str("|target_lang=");
@@ -84,6 +88,35 @@ pub fn compute_invalidated_from(
 
 fn node_intrinsic_hash(node: &PipelineNode) -> String {
     compute_node_config_hash(node, None, None, "", 0)
+}
+
+fn append_asr_config(out: &mut String, cfg: Option<&AsrNodeConfig>) {
+    out.push_str("|asr=");
+    let Some(cfg) = cfg.filter(|c| !c.is_noop()) else {
+        out.push_str("global");
+        return;
+    };
+    out.push_str(match cfg.mode_override {
+        Some(crate::models::AsrMode::Local) => "local",
+        Some(crate::models::AsrMode::Cloud) => "cloud",
+        None => "follow_global",
+    });
+    out.push_str("|asr_provider=");
+    append_opt_len_prefixed(
+        out,
+        cfg.cloud_provider_id_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    );
+    out.push_str("|asr_model=");
+    append_opt_len_prefixed(
+        out,
+        cfg.local_model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    );
 }
 
 fn append_llm_config(out: &mut String, cfg: &LlmNodeConfig) {
@@ -209,7 +242,77 @@ mod tests {
     }
 
     #[test]
-    fn compute_invalidated_from_detects_edits_toggles_deletions_and_explicit_rerun() {
+    fn asr_node_hash_changes_when_node_level_override_changes() {
+        use crate::models::{AsrMode, AsrNodeConfig};
+
+        let base = PipelineNode::asr_default();
+        let base_hash = compute_node_config_hash(&base, None, Some("en"), "zh-CN", 0);
+
+        // A no-op override must hash identically to "follow global settings".
+        let mut noop = base.clone();
+        noop.asr_config = Some(AsrNodeConfig::default());
+        assert_eq!(
+            base_hash,
+            compute_node_config_hash(&noop, None, Some("en"), "zh-CN", 0),
+            "no-op asr_config must not invalidate the cached step"
+        );
+
+        let mut cloud = base.clone();
+        cloud.asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Cloud),
+            cloud_provider_id_override: Some("groq-whisper".to_string()),
+            local_model_override: None,
+        });
+        let cloud_hash = compute_node_config_hash(&cloud, None, Some("en"), "zh-CN", 0);
+        assert_ne!(base_hash, cloud_hash);
+
+        // Switching the pinned cloud provider invalidates again.
+        let mut other_provider = cloud.clone();
+        other_provider.asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Cloud),
+            cloud_provider_id_override: Some("azure-whisper".to_string()),
+            local_model_override: None,
+        });
+        assert_ne!(
+            cloud_hash,
+            compute_node_config_hash(&other_provider, None, Some("en"), "zh-CN", 0)
+        );
+
+        // Local model overrides are part of the cache key too.
+        let mut medium = base.clone();
+        medium.asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Local),
+            cloud_provider_id_override: None,
+            local_model_override: Some("ggml-medium-q5_0".to_string()),
+        });
+        let medium_hash = compute_node_config_hash(&medium, None, Some("en"), "zh-CN", 0);
+        assert_ne!(base_hash, medium_hash);
+        let mut large = medium.clone();
+        large.asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Local),
+            cloud_provider_id_override: None,
+            local_model_override: Some("ggml-large-v3-q5_0".to_string()),
+        });
+        assert_ne!(
+            medium_hash,
+            compute_node_config_hash(&large, None, Some("en"), "zh-CN", 0)
+        );
+
+        // Overrides are ASR-only: they never leak into other node kinds' hashes.
+        let extract = PipelineNode::extract_audio_default();
+        let translate = PipelineNode::default_translate();
+        assert_eq!(
+            compute_node_config_hash(&extract, None, None, "", 0),
+            compute_node_config_hash(&extract, None, None, "", 0)
+        );
+        assert_eq!(
+            compute_node_config_hash(&translate, None, Some("en"), "zh-CN", 0),
+            compute_node_config_hash(&translate, None, Some("en"), "zh-CN", 0)
+        );
+    }
+
+    #[test]
+    fn compute_invalidated_from_detects_asr_override_edits() {
         let base = WorkflowPreset::builtin_presets()[1].to_snapshot();
         assert_eq!(compute_invalidated_from(&base, &base, None), None);
         assert_eq!(compute_invalidated_from(&base, &base, Some(3)), Some(3));
@@ -244,5 +347,29 @@ mod tests {
         let mut reordered = base.clone();
         reordered.nodes.swap(3, 4);
         assert_eq!(compute_invalidated_from(&base, &reordered, None), Some(3));
+    }
+
+    #[test]
+    fn compute_invalidated_from_flags_edited_asr_override_at_asr_step() {
+        use crate::models::{AsrMode, AsrNodeConfig};
+
+        let mut base = WorkflowPreset::builtin_presets()[1].to_snapshot();
+        assert_eq!(compute_invalidated_from(&base, &base, None), None);
+
+        base.nodes[1].asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Cloud),
+            cloud_provider_id_override: Some("groq-whisper".to_string()),
+            local_model_override: None,
+        });
+        let pinned = base.clone();
+        assert_eq!(compute_invalidated_from(&base, &base, None), None);
+
+        let mut switched = pinned.clone();
+        switched.nodes[1].asr_config = Some(AsrNodeConfig {
+            mode_override: Some(AsrMode::Cloud),
+            cloud_provider_id_override: Some("azure-whisper".to_string()),
+            local_model_override: None,
+        });
+        assert_eq!(compute_invalidated_from(&pinned, &switched, None), Some(1));
     }
 }

@@ -1,5 +1,5 @@
 use super::hash::compute_node_config_hash;
-use crate::asr::{AsrEngine, AsrOutput, CloudAsrClient, LocalWhisperEngine};
+use crate::asr::{resolve_asr_for_node, AsrEngine, AsrOutput, CloudAsrClient, LocalWhisperEngine};
 use crate::cost::{
     aggregate_task_cost, compute_actual_asr_step_cost, compute_actual_step_cost,
     estimate_pre_run_with_context, refine_post_asr_with_context, AsrPricingMode, EstimateContext,
@@ -918,7 +918,10 @@ impl PipelineRunner {
         cancel: &CancellationToken,
         emit: &EventSink,
     ) -> CoreResult<(SubtitleDocument, PathBuf, StepCostSummary)> {
-        let sem = match settings.active_asr_mode {
+        // Node-level `asr_config` (local model / cloud provider override) wins over globals so a
+        // template can pin one step to a specific engine without rewriting user settings.
+        let selection = resolve_asr_for_node(settings, asr_providers, node.asr_config.as_ref())?;
+        let sem = match selection.mode {
             AsrMode::Local => &self.local_whisper_sem,
             AsrMode::Cloud => &self.cloud_task_sem,
         };
@@ -933,10 +936,11 @@ impl PipelineRunner {
             step_index,
         });
 
-        let (asr_res, model_used) = match settings.active_asr_mode {
+        let (asr_res, model_used) = match selection.mode {
             AsrMode::Local => {
-                let model_name = Some(settings.local_asr.model_name.clone());
-                let engine = match LocalWhisperEngine::from_config(&settings.local_asr) {
+                let local_cfg = selection.local;
+                let model_name = Some(local_cfg.model_name.clone());
+                let engine = match LocalWhisperEngine::from_config(&local_cfg) {
                     Ok(e) => e,
                     Err(err) => {
                         return self.record_node_failure(
@@ -967,7 +971,12 @@ impl PipelineRunner {
                 (out, model_name)
             }
             AsrMode::Cloud => {
-                let client_res = self.build_cloud_asr_client(settings, asr_providers);
+                let client_res = match selection.cloud_provider.as_ref() {
+                    Some(provider) => self.build_cloud_asr_client(settings, provider),
+                    None => Err(CoreError::InvalidWorkflow(
+                        "no cloud ASR provider resolved for this step".to_string(),
+                    )),
+                };
                 match client_res {
                     Ok((client, model_name)) => {
                         let cb = make_asr_progress_cb(&task.id, &node.id, emit);
@@ -1366,21 +1375,8 @@ impl PipelineRunner {
     fn build_cloud_asr_client(
         &self,
         settings: &AppSettings,
-        asr_providers: &[AsrProviderConfig],
+        provider: &AsrProviderConfig,
     ) -> CoreResult<(CloudAsrClient, String)> {
-        let provider = match settings.active_cloud_asr_id.as_deref() {
-            Some(id) => asr_providers
-                .iter()
-                .find(|p| p.id == id && p.enabled)
-                .ok_or_else(|| {
-                    CoreError::InvalidWorkflow(format!(
-                        "active cloud ASR provider '{id}' not found or disabled"
-                    ))
-                })?,
-            None => asr_providers.iter().find(|p| p.enabled).ok_or_else(|| {
-                CoreError::InvalidWorkflow("no enabled cloud ASR provider configured".to_string())
-            })?,
-        };
         let api_key = self.resolve_optional_api_key(&provider.api_key_secret_ref)?;
         let ffmpeg_bin = resolve_ffmpeg_bin(settings)?;
         let mut client = CloudAsrClient::new(
@@ -2053,7 +2049,7 @@ mod tests {
         };
 
         for empty_ref in ["", "   \t "] {
-            let asr_providers = vec![AsrProviderConfig {
+            let asr_provider = AsrProviderConfig {
                 id: "local-whisper-http".into(),
                 name: "Local Whisper Server".into(),
                 base_url: "http://127.0.0.1:8080/v1".into(),
@@ -2063,9 +2059,9 @@ mod tests {
                 price_per_minute: None,
                 currency: Currency::Usd,
                 enabled: true,
-            }];
+            };
             let (_asr_client, model_name) = runner
-                .build_cloud_asr_client(&settings, &asr_providers)
+                .build_cloud_asr_client(&settings, &asr_provider)
                 .expect("keyless cloud ASR client should build without secret lookup error");
             assert_eq!(model_name, "whisper-1");
 

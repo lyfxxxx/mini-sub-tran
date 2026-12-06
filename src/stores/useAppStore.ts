@@ -18,6 +18,9 @@ export interface AppNotice {
   tone: AppNoticeTone;
 }
 
+/** Configuration tabs, ordered by dependency: engines -> ASR -> LLM. */
+export type ModelsTab = 'engines' | 'asr' | 'llm';
+
 export type WorkspaceView =
   | 'new-task'
   | 'batch'
@@ -28,6 +31,8 @@ export type WorkspaceView =
 
 export const useAppStore = defineStore('app', () => {
   const activeView = ref<WorkspaceView>('new-task');
+  const activeModelsTab = ref<ModelsTab>('engines');
+  const showOnboardingWizard = ref(false);
   const selectedBatchId = ref<string | null>(null);
   const selectedTaskId = ref<string | null>(null);
   const history = ref<TaskHistoryItem[]>([]);
@@ -97,6 +102,20 @@ export const useAppStore = defineStore('app', () => {
   function openBatch(batchId: string): void {
     selectedBatchId.value = batchId;
     activeView.value = 'batch';
+  }
+
+  /** Opens "Models & Engines" directly on the requested configuration tab. */
+  function openModelsTab(tab: ModelsTab): void {
+    activeModelsTab.value = tab;
+    activeView.value = 'models';
+  }
+
+  function openOnboardingWizard(): void {
+    showOnboardingWizard.value = true;
+  }
+
+  function closeOnboardingWizard(): void {
+    showOnboardingWizard.value = false;
   }
 
   async function refreshHistory(): Promise<void> {
@@ -206,6 +225,11 @@ export const useAppStore = defineStore('app', () => {
 
   return {
     activeView,
+    activeModelsTab,
+    showOnboardingWizard,
+    openModelsTab,
+    openOnboardingWizard,
+    closeOnboardingWizard,
     selectedBatchId,
     selectedTaskId,
     history,

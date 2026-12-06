@@ -115,6 +115,17 @@ fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Built-in asset catalog compiled into the binary, so first-run downloads work without shipping
+/// a sidecar manifest next to the executable.
+pub fn builtin_manifest() -> AssetManifest {
+    serde_json::from_str(include_str!("../../../../assets/manifest.example.json")).unwrap_or_else(
+        |_| AssetManifest {
+            version: "0".to_string(),
+            assets: Vec::new(),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,9 +1,13 @@
 use mini_sub_core::{
     AppDatabase, CoreResult, EventSink, FileSecretStore, JobScheduler, SecretStore, TaskCacheStore,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
+
+use mini_sub_core::NetworkRegionDto;
 
 /// Shared Tauri managed application state wrapping `mini-sub-core` storage, secrets, and scheduler.
 #[derive(Clone)]
@@ -16,6 +20,10 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretStore>,
     pub scheduler: JobScheduler,
     tray_sleep_active: Arc<AtomicBool>,
+    /// Cancellation handles for in-flight asset downloads, keyed by `asset_id`.
+    pub active_downloads: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// One-shot, cached network-region probe result; never blocks cold start twice.
+    pub detected_region: Arc<tokio::sync::OnceCell<NetworkRegionDto>>,
 }
 
 impl AppState {
@@ -53,7 +61,47 @@ impl AppState {
             secrets,
             scheduler,
             tray_sleep_active: Arc::new(AtomicBool::new(false)),
+            active_downloads: Arc::new(Mutex::new(HashMap::new())),
+            detected_region: Arc::new(tokio::sync::OnceCell::new()),
         })
+    }
+
+    /// Registers a cancellation token for `asset_id`, replacing any stale handle.
+    pub fn register_download(&self, asset_id: &str, token: CancellationToken) {
+        if let Ok(mut guard) = self.active_downloads.lock() {
+            guard.insert(asset_id.to_string(), token);
+        }
+    }
+
+    /// Cancels an in-flight download, keeping the `.part` file so a later run resumes it.
+    ///
+    /// Returns `true` when a download was actually active.
+    pub fn cancel_download(&self, asset_id: &str) -> bool {
+        let Ok(mut guard) = self.active_downloads.lock() else {
+            return false;
+        };
+        match guard.remove(asset_id) {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes a finished (completed / failed) download handle.
+    pub fn unregister_download(&self, asset_id: &str) {
+        if let Ok(mut guard) = self.active_downloads.lock() {
+            guard.remove(asset_id);
+        }
+    }
+
+    /// Returns `true` while `asset_id` has a live download handle.
+    pub fn is_download_active(&self, asset_id: &str) -> bool {
+        self.active_downloads
+            .lock()
+            .map(|guard| guard.contains_key(asset_id))
+            .unwrap_or(false)
     }
 
     /// Returns `true` when closing the main window should destroy the WebView and sleep in tray.

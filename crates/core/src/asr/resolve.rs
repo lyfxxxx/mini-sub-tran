@@ -1,4 +1,5 @@
-use crate::models::LocalAsrConfig;
+use crate::error::{CoreError, CoreResult};
+use crate::models::{AppSettings, AsrMode, AsrNodeConfig, AsrProviderConfig, LocalAsrConfig};
 use std::path::{Path, PathBuf};
 
 /// Paths discovered for local `whisper-cli` execution and its GGML model.
@@ -67,6 +68,172 @@ fn resolve_whisper_assets_with(
     }
 }
 
+/// Effective ASR routing for a single pipeline step after node-level overrides are applied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectiveAsrSelection {
+    /// Mode actually used by this step (`node.asr_config` overrides `settings.active_asr_mode`).
+    pub mode: AsrMode,
+    /// Local whisper config with `local_model_override` already baked into `model_path`/`model_name`.
+    pub local: LocalAsrConfig,
+    /// Cloud provider resolved for this step; always `None` when `mode == Local`.
+    pub cloud_provider: Option<AsrProviderConfig>,
+}
+
+/// Resolves the ASR engine for one step, honoring `PipelineNode::asr_config` overrides.
+///
+/// A `None` (or no-op) `asr_config` reproduces the legacy global resolution exactly. A cloud
+/// override naming an unknown or disabled provider is a hard error instead of a silent fallback,
+/// so a mis-typed template cannot bill the wrong endpoint.
+pub fn resolve_asr_for_node(
+    settings: &AppSettings,
+    asr_providers: &[AsrProviderConfig],
+    asr_config: Option<&AsrNodeConfig>,
+) -> CoreResult<EffectiveAsrSelection> {
+    let trimmed_override = asr_config.filter(|cfg| !cfg.is_noop());
+    let mode = trimmed_override
+        .and_then(|cfg| cfg.mode_override)
+        .unwrap_or(settings.active_asr_mode);
+
+    let mut local = settings.local_asr.clone();
+    if let Some(raw) =
+        override_value(trimmed_override.and_then(|c| c.local_model_override.as_deref()))
+    {
+        let (path, name) = resolve_local_model_override(&local, raw)?;
+        local.model_path = Some(path);
+        if let Some(name) = name {
+            local.model_name = name;
+        }
+    }
+
+    match mode {
+        AsrMode::Local => Ok(EffectiveAsrSelection {
+            mode,
+            local,
+            cloud_provider: None,
+        }),
+        AsrMode::Cloud => {
+            let requested = override_value(
+                trimmed_override.and_then(|c| c.cloud_provider_id_override.as_deref()),
+            );
+            let provider = match requested {
+                Some(id) => asr_providers
+                    .iter()
+                    .find(|p| p.id == id && p.enabled)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CoreError::InvalidWorkflow(format!(
+                            "asr node override provider '{id}' not found or disabled"
+                        ))
+                    })?,
+                None => resolve_active_cloud_provider(settings, asr_providers)?,
+            };
+            Ok(EffectiveAsrSelection {
+                mode,
+                local,
+                cloud_provider: Some(provider),
+            })
+        }
+    }
+}
+
+/// Resolves the globally active cloud provider (explicit id first, then the only enabled one).
+pub fn resolve_active_cloud_provider(
+    settings: &AppSettings,
+    asr_providers: &[AsrProviderConfig],
+) -> CoreResult<AsrProviderConfig> {
+    match settings
+        .active_cloud_asr_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => asr_providers
+            .iter()
+            .find(|p| p.id == id && p.enabled)
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::InvalidWorkflow(format!(
+                    "active cloud ASR provider '{id}' not found or disabled"
+                ))
+            }),
+        None => asr_providers
+            .iter()
+            .find(|p| p.enabled)
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::InvalidWorkflow("no enabled cloud ASR provider configured".to_string())
+            }),
+    }
+}
+
+fn override_value(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Resolves a node-level model override to an on-disk GGML file.
+///
+/// Accepts an explicit existing path or a model name (`small`, `ggml-medium-q5_0`, …) found next to
+/// the globally configured model. Unlike the lenient discovery used for dropdown syncing, this
+/// never falls back to "the only file on disk", so an override cannot silently pick another model.
+fn resolve_local_model_override(
+    current: &LocalAsrConfig,
+    raw: &str,
+) -> CoreResult<(String, Option<String>)> {
+    let direct = PathBuf::from(raw);
+    if direct.is_file() {
+        let name = infer_model_name_from_file(&direct);
+        return Ok((direct.to_string_lossy().into_owned(), name));
+    }
+
+    if let Some(dir) = current
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        if let Some(found) = search_model_by_name(&dir, raw) {
+            let name = infer_model_name_from_file(&found);
+            return Ok((found.to_string_lossy().into_owned(), name));
+        }
+    }
+
+    Err(CoreError::InvalidWorkflow(format!(
+        "local ASR model override '{raw}' is not available on disk"
+    )))
+}
+
+/// Strict `ggml-*.bin` lookup by normalized model key inside `dir`.
+fn search_model_by_name(dir: &Path, model_name: &str) -> Option<PathBuf> {
+    let wanted = normalize_model_key(model_name);
+    if wanted.is_empty() {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("bin"))
+                .unwrap_or(false)
+        })
+        .filter(|p| file_key_matches(p, &wanted))
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+fn file_key_matches(path: &Path, wanted: &str) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    normalize_model_key(stem) == wanted
+}
+
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -80,9 +247,7 @@ fn home_dir() -> Option<PathBuf> {
 /// Assets-dir hits always precede home-dir hits: an explicit managed install must
 /// not be shadowed by a stray `~/whisper.cpp` build that happens to be GPU-enabled.
 fn discover_whisper_binaries(assets_dir: &Path, home: Option<&Path>) -> Vec<PathBuf> {
-    let managed = dedup_keep_order(discover_binaries_with_subdirs(
-        &assets_dir.join("whisper"),
-    ));
+    let managed = dedup_keep_order(discover_binaries_with_subdirs(&assets_dir.join("whisper")));
     let mut managed = sort_by_backend_keeping_name_priority(managed);
 
     let mut home_hits = Vec::new();
@@ -477,12 +642,15 @@ mod tests {
             .join("whisper.cpp")
             .join("bin")
             .join("whisper-cli-vulkan.exe");
-        let cpu = home.join("whisper.cpp").join("bin").join("cpu").join("whisper-cli.exe");
+        let cpu = home
+            .join("whisper.cpp")
+            .join("bin")
+            .join("cpu")
+            .join("whisper-cli.exe");
         touch(&vulkan);
         touch(&cpu);
 
-        let resolved =
-            resolve_whisper_assets_with(&cfg("small"), &home.join("assets"), Some(home));
+        let resolved = resolve_whisper_assets_with(&cfg("small"), &home.join("assets"), Some(home));
         assert_eq!(resolved.accel_bin, Some(vulkan));
         assert_eq!(resolved.cpu_bin, Some(cpu));
     }
@@ -495,16 +663,160 @@ mod tests {
         touch(&dir.join(bin_name("main")));
         touch(&dir.join(bin_name("whisper-cli")));
 
-        let resolved =
-            resolve_whisper_assets_with(&cfg("small"), &home.join("assets"), Some(home));
+        let resolved = resolve_whisper_assets_with(&cfg("small"), &home.join("assets"), Some(home));
         assert_eq!(resolved.accel_bin, Some(dir.join(bin_name("whisper-cli"))));
     }
 
     #[test]
     fn normalize_model_key_strips_prefix_and_quantization() {
         assert_eq!(normalize_model_key("ggml-small-q5_1"), "small");
-        assert_eq!(normalize_model_key("ggml-large-v3-turbo-q8_0"), "large-v3-turbo");
+        assert_eq!(
+            normalize_model_key("ggml-large-v3-turbo-q8_0"),
+            "large-v3-turbo"
+        );
         assert_eq!(normalize_model_key("small"), "small");
         assert_eq!(normalize_model_key("  GGML-Base  "), "base");
+    }
+
+    fn asr_provider(id: &str, enabled: bool) -> AsrProviderConfig {
+        AsrProviderConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            model: "whisper-1".to_string(),
+            api_key_secret_ref: format!("asr_{id}"),
+            max_file_size_bytes: 10 * 1024 * 1024,
+            price_per_minute: Some(0.001),
+            currency: crate::models::Currency::Usd,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn resolve_asr_for_node_follows_global_settings_when_no_override() {
+        let settings = AppSettings {
+            active_asr_mode: AsrMode::Cloud,
+            active_cloud_asr_id: Some("groq".to_string()),
+            ..AppSettings::default()
+        };
+        let providers = vec![asr_provider("groq", true), asr_provider("other", true)];
+
+        let resolved = resolve_asr_for_node(&settings, &providers, None).unwrap();
+        assert_eq!(resolved.mode, AsrMode::Cloud);
+        assert_eq!(resolved.cloud_provider.unwrap().id, "groq");
+        assert_eq!(resolved.local, settings.local_asr);
+
+        // A no-op override object must behave exactly like `None`.
+        let noop = AsrNodeConfig::default();
+        let resolved = resolve_asr_for_node(&settings, &providers, Some(&noop)).unwrap();
+        assert_eq!(resolved.mode, AsrMode::Cloud);
+        assert_eq!(resolved.cloud_provider.unwrap().id, "groq");
+    }
+
+    #[test]
+    fn resolve_asr_for_node_applies_mode_and_provider_overrides() {
+        let settings = AppSettings::default();
+        let providers = vec![asr_provider("groq", true), asr_provider("other", true)];
+
+        let override_cloud = AsrNodeConfig {
+            mode_override: Some(AsrMode::Cloud),
+            cloud_provider_id_override: Some("other".to_string()),
+            local_model_override: None,
+        };
+        let resolved = resolve_asr_for_node(&settings, &providers, Some(&override_cloud)).unwrap();
+        assert_eq!(resolved.mode, AsrMode::Cloud);
+        assert_eq!(resolved.cloud_provider.unwrap().id, "other");
+    }
+
+    #[test]
+    fn resolve_asr_for_node_rejects_unknown_disabled_provider_instead_of_falling_back() {
+        let settings = AppSettings::default();
+        let providers = vec![asr_provider("groq", true), asr_provider("off", false)];
+
+        for id in ["missing", "off"] {
+            let cfg = AsrNodeConfig {
+                mode_override: Some(AsrMode::Cloud),
+                cloud_provider_id_override: Some(id.to_string()),
+                local_model_override: None,
+            };
+            let err = resolve_asr_for_node(&settings, &providers, Some(&cfg)).unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidWorkflow(ref msg) if msg.contains(id)),
+                "expected hard error naming '{id}', got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_asr_for_node_overrides_local_model_by_name_and_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = tmp.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let base = models.join("ggml-base-q5_1.bin");
+        let medium = models.join("ggml-medium-q5_0.bin");
+        std::fs::write(&base, b"stub").unwrap();
+        std::fs::write(&medium, b"stub").unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.local_asr.model_path = Some(base.to_string_lossy().into_owned());
+        settings.local_asr.model_name = "base".to_string();
+
+        // By friendly name.
+        let by_name = AsrNodeConfig {
+            mode_override: None,
+            cloud_provider_id_override: None,
+            local_model_override: Some("ggml-medium-q5_0".to_string()),
+        };
+        let resolved = resolve_asr_for_node(&settings, &[], Some(&by_name)).unwrap();
+        assert_eq!(resolved.mode, AsrMode::Local);
+        assert_eq!(resolved.local.model_name, "medium");
+        assert_eq!(
+            resolved.local.model_path.as_deref(),
+            Some(medium.to_string_lossy().as_ref())
+        );
+
+        // By explicit absolute path, even outside the configured model directory.
+        let outside = tmp.path().join("elsewhere.bin");
+        std::fs::write(&outside, b"stub").unwrap();
+        let by_path = AsrNodeConfig {
+            mode_override: None,
+            cloud_provider_id_override: None,
+            local_model_override: Some(outside.to_string_lossy().into_owned()),
+        };
+        let resolved = resolve_asr_for_node(&settings, &[], Some(&by_path)).unwrap();
+        assert_eq!(
+            resolved.local.model_path.as_deref(),
+            Some(outside.to_string_lossy().as_ref())
+        );
+
+        // Unknown name must not silently reuse the currently configured model.
+        let missing = AsrNodeConfig {
+            mode_override: None,
+            cloud_provider_id_override: None,
+            local_model_override: Some("ggml-large-v3-q5_0".to_string()),
+        };
+        let err = resolve_asr_for_node(&settings, &[], Some(&missing)).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidWorkflow(_)));
+    }
+
+    #[test]
+    fn resolve_active_cloud_provider_prefers_configured_then_single_enabled() {
+        let settings = AppSettings::default();
+        let providers = vec![asr_provider("only", true), asr_provider("off", false)];
+        assert_eq!(
+            resolve_active_cloud_provider(&settings, &providers)
+                .unwrap()
+                .id,
+            "only"
+        );
+
+        let err = resolve_active_cloud_provider(&settings, &[]).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidWorkflow(_)));
+
+        let disabled = AppSettings {
+            active_cloud_asr_id: Some("off".to_string()),
+            ..AppSettings::default()
+        };
+        assert!(resolve_active_cloud_provider(&disabled, &providers).is_err());
     }
 }

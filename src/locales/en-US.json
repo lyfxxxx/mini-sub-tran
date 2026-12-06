@@ -28,6 +28,96 @@
     "expand": "Expand",
     "toggleTheme": "Toggle light / dark"
   },
+  "readiness": {
+    "dimensions": {
+      "engines": "Media engines",
+      "asr": "Speech recognition",
+      "llm": "Text model"
+    },
+    "status": {
+      "ready": "Ready",
+      "checking": "Checking",
+      "unverified": "Untested",
+      "failed": "Failed",
+      "missing": "Needs setup",
+      "optional": "Optional"
+    },
+    "reasons": {
+      "detecting": "Detecting local engines…",
+      "enginesReady": "FFmpeg and ffprobe are available",
+      "enginesMissing": "Missing {items}",
+      "asrLocalReady": "Local Whisper ready ({model})",
+      "asrLocalMissing": "Missing {items}",
+      "asrNoProvider": "No cloud ASR provider selected",
+      "asrIncomplete": "Missing {fields}",
+      "asrTesting": "Testing cloud ASR connectivity…",
+      "asrReady": "Cloud ASR verified ({model})",
+      "asrFailed": "Cloud ASR test failed; check the configuration and retry",
+      "asrUnverified": "Configured but not yet verified ({model})",
+      "llmNoProvider": "No text model provider selected",
+      "llmIncomplete": "Missing {fields}",
+      "llmTesting": "Testing text model connectivity…",
+      "llmReady": "Text model verified ({model})",
+      "llmFailed": "Text model test failed; check the configuration and retry",
+      "llmUnverified": "Configured but not yet verified ({model})",
+      "llmSkipped": "Source-only subtitles enabled; text model skipped"
+    },
+    "badgeReady": "Ready",
+    "badgeFailed": "Error",
+    "badgePending": "{count} pending",
+    "gateTitle": "Configuration check",
+    "gateSubtitle": "Finish the setup to start creating",
+    "gateHeading": "Some configuration is still missing",
+    "gateBody": "Complete the items below; once everything is ready you can upload media and create tasks.",
+    "gateAction": "Configure",
+    "recheckAll": "Re-check all",
+    "summaryHint": "Use the button on the right to open the matching tab."
+  },
+  "onboarding": {
+    "title": "First-run setup",
+    "progressLabel": "Setup progress",
+    "skip": "Skip for now",
+    "back": "Back",
+    "next": "Next",
+    "finish": "Enter workspace",
+    "stepCounter": "Step {current} of {total}",
+    "steps": {
+      "preset": {
+        "title": "Choose a run mode",
+        "desc": "Pick how recognition and translation should run; you can change this later."
+      },
+      "engines": {
+        "title": "Install media engines",
+        "desc": "FFmpeg and ffprobe are required by every pipeline."
+      },
+      "asr": {
+        "title": "Configure speech recognition",
+        "desc": "Enable either local offline Whisper or a cloud ASR API."
+      },
+      "llm": {
+        "title": "Configure the text model",
+        "desc": "Used for splitting, proofreading and translation; you can skip it for source-only subtitles."
+      },
+      "summary": {
+        "title": "Readiness overview",
+        "desc": "Review the three dimensions and adjust them at any time."
+      }
+    },
+    "presets": {
+      "hybrid": {
+        "title": "Recommended all-round",
+        "desc": "Local FFmpeg + local Whisper + cloud text model: the best balance of quality and cost."
+      },
+      "local": {
+        "title": "Fully local",
+        "desc": "Everything runs on this machine and only source subtitles are produced; no network or API key needed."
+      },
+      "cloud": {
+        "title": "Lightweight cloud",
+        "desc": "Local FFmpeg + cloud ASR + cloud text model; no large model downloads."
+      }
+    }
+  },
   "status": {
     "pending": "Pending",
     "running": "Running",
@@ -434,10 +524,9 @@
     "title": "Models & Engines",
     "subtitle": "Configure OpenAI-compatible LLMs, timestamped Cloud ASR, local whisper.cpp, and FFmpeg",
     "tabs": {
-      "llm": "LLM Providers",
-      "cloudAsr": "Cloud ASR",
-      "localAsr": "Local Whisper",
-      "engines": "Engines & Mirrors"
+      "engines": "Media engines",
+      "asr": "Speech recognition",
+      "llm": "Text model"
     },
     "addProvider": "Add Provider",
     "providerName": "Provider Name",
@@ -540,7 +629,60 @@
     "manualPathImport": "Manual path import",
     "coreComponentsTitle": "Core components checklist",
     "coreComponentsHint": "Missing components block the matching pipeline steps",
-    "threadsHint": "Inference threads; keep it at or below the physical core count"
+    "threadsHint": "Inference threads; keep it at or below the physical core count",
+    "downloadChannel": {
+      "hint": "The download channel decides where assets come from",
+      "cnAcceleration": "CN acceleration",
+      "adjust": "Mirrors / proxy",
+      "mirrorActive": "CN mirror acceleration",
+      "proxyActive": "Custom proxy",
+      "directActive": "Direct official"
+    },
+    "whisperTiers": {
+      "onlineSource": "Download models",
+      "importSource": "Import local .bin",
+      "recommended": "Recommended",
+      "active": "In use",
+      "setActive": "Set as active model",
+      "importHint": "Pick a GGML .bin file already on this machine; it becomes the active model on import.",
+      "base": {
+        "title": "Fast & light",
+        "desc": "Best for short clips and quick previews"
+      },
+      "medium": {
+        "title": "Balanced workhorse",
+        "desc": "Best accuracy/speed balance for Chinese, English and Japanese"
+      },
+      "large-v3": {
+        "title": "Flagship precision",
+        "desc": "For difficult accents and professional translation"
+      }
+    },
+    "proxyContext": {
+      "sharedHint": "Shares one global proxy with cloud ASR and the text model",
+      "asrLabel": "Network proxy (shared)",
+      "asrHint": "Used for cloud ASR requests; shared with the text model and asset downloads.",
+      "llmLabel": "Network proxy (shared)",
+      "llmHint": "Used for text model requests; shared with cloud ASR and asset downloads."
+    },
+    "llmSkip": {
+      "title": "Source-only subtitles",
+      "hint": "Skips every text model step and outputs source subtitles only."
+    },
+    "downloadPhases": {
+      "downloading": "Downloading",
+      "verifying": "Verifying SHA-256",
+      "extracting": "Extracting",
+      "completed": "Completed",
+      "paused": "Paused",
+      "failed": "Failed"
+    },
+    "resumeDownload": "Resume download",
+    "pauseDownload": "Pause",
+    "importTitle": "Import {kind}",
+    "importHint": "Pick an existing file on this machine; it applies immediately.",
+    "importAutoLinkedFfprobe": "Imported: {path} (sibling ffprobe linked automatically)",
+    "testConnectionWithTimestamps": "Test connectivity (with timestamps)"
   },
   "settings": {
     "title": "Settings",
@@ -610,6 +752,19 @@
       "proofread": "Source Proofread",
       "translate": "Translate",
       "reflection_translate": "Reflection Translate"
+    },
+    "asrOverride": {
+      "hint": "Follows the global speech recognition settings by default; you can pin a different engine for this step.",
+      "engine": "ASR engine",
+      "followGlobal": "Follow global settings",
+      "pinLocal": "Pin a local Whisper model",
+      "pinCloud": "Pin a cloud ASR provider",
+      "localModel": "Local Whisper model",
+      "chooseModel": "Choose a ready model",
+      "noLocalModel": "No local model downloaded yet; download one on the speech recognition tab.",
+      "cloudProvider": "Cloud ASR provider",
+      "chooseProvider": "Choose an enabled provider",
+      "noCloudProvider": "No cloud ASR provider enabled yet."
     }
   },
   "style": {
