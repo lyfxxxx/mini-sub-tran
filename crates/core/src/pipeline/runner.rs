@@ -114,6 +114,9 @@ pub struct PipelineRunner {
     local_whisper_sem: Arc<Semaphore>,
     cloud_task_sem: Arc<Semaphore>,
     cloud_asr_chunk_limit_bytes: Option<u64>,
+    /// Managed `<app_data>/assets` directory; lets node-level model overrides resolve even when
+    /// settings carry no `local_asr.model_path` (e.g. the app currently uses cloud ASR).
+    assets_dir: Option<PathBuf>,
 }
 
 impl PipelineRunner {
@@ -130,7 +133,14 @@ impl PipelineRunner {
             local_whisper_sem: Arc::new(Semaphore::new(1)),
             cloud_task_sem: Arc::new(Semaphore::new(3)),
             cloud_asr_chunk_limit_bytes: None,
+            assets_dir: None,
         }
+    }
+
+    /// Points the runner at the managed assets folder so ASR overrides can resolve model files.
+    pub fn with_assets_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.assets_dir = Some(dir.into());
+        self
     }
 
     /// Overrides the shared local-Whisper and cloud-concurrency semaphores (used by `JobScheduler`).
@@ -920,7 +930,12 @@ impl PipelineRunner {
     ) -> CoreResult<(SubtitleDocument, PathBuf, StepCostSummary)> {
         // Node-level `asr_config` (local model / cloud provider override) wins over globals so a
         // template can pin one step to a specific engine without rewriting user settings.
-        let selection = resolve_asr_for_node(settings, asr_providers, node.asr_config.as_ref())?;
+        let selection = resolve_asr_for_node(
+            settings,
+            asr_providers,
+            node.asr_config.as_ref(),
+            self.assets_dir.as_deref(),
+        )?;
         let sem = match selection.mode {
             AsrMode::Local => &self.local_whisper_sem,
             AsrMode::Cloud => &self.cloud_task_sem,

@@ -105,7 +105,7 @@ test.describe('Readiness gate & first-run onboarding', () => {
     await expect(page.getByTestId('base-engines-card')).toBeVisible();
   });
 
-  test('cloud ASR returns to unverified after edits and turns ready once verified', async ({
+  test('cloud ASR stays unverified for an unsaved draft and turns ready after save', async ({
     page,
   }) => {
     await page.goto('/?mockState=cloud-unverified');
@@ -114,24 +114,51 @@ test.describe('Readiness gate & first-run onboarding', () => {
 
     await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_UNTESTED_RE);
 
-    // Editing the shared proxy invalidates the previous verification, and editing the endpoint
-    // keeps it unverified until the provider is saved and re-tested.
+    // Editing endpoint and shared proxy invalidates the previous verification.
     await page.getByTestId('asr-mode-cloud').click();
     await page.getByTestId('asr-provider-proxy').fill('http://127.0.0.1:7890');
     await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_UNTESTED_RE);
     await page.getByTestId('asr-provider-base-url').fill('https://api.groq.com/openai/v2');
     await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_UNTESTED_RE);
 
+    // Testing an unsaved draft must NOT mark the stored provider ready.
     await page.getByTestId('test-asr-btn').click();
     await expect(page.getByTestId('asr-test-success')).toBeVisible();
-    await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_READY_RE);
-    // The shared proxy changed, so the text model is invalidated too: still one pending item.
+    await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_UNTESTED_RE);
+
+    // The saved provider is still the old endpoint, and the new proxy alone invalidates the LLM.
     await expect(page.getByTestId('sidebar-models-badge-label')).toHaveText(BADGE_PENDING_RE);
 
+    // Saving the very same draft promotes the draft probe: no second round-trip needed.
+    await page.getByTestId('save-asr-btn').click();
+    await expect(page.getByTestId('asr-save-notice')).toBeVisible();
+    await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_READY_RE);
+
+    // Re-detect the LLM against the adopted proxy to reach a fully ready workspace.
     await page.getByTestId('models-tab-llm').click();
     await page.getByTestId('test-llm-btn').click();
     await expect(page.getByTestId('llm-test-success')).toBeVisible();
     await expect(page.getByTestId('sidebar-models-badge-label')).toHaveText(BADGE_READY_RE);
+  });
+
+  test('a draft probe is discarded when the form is edited again before saving', async ({
+    page,
+  }) => {
+    await page.goto('/?mockState=cloud-unverified');
+    await page.getByTestId('nav-models').click();
+    await page.getByTestId('models-tab-asr').click();
+    await page.getByTestId('asr-mode-cloud').click();
+
+    const urlField = page.getByTestId('asr-provider-base-url');
+    await urlField.fill('https://api.groq.com/openai/v2');
+    await page.getByTestId('test-asr-btn').click();
+    await expect(page.getByTestId('asr-test-success')).toBeVisible();
+
+    // Editing after the probe invalidates the remembered draft result.
+    await urlField.fill('https://api.groq.com/openai/v3');
+    await page.getByTestId('save-asr-btn').click();
+    await expect(page.getByTestId('asr-save-notice')).toBeVisible();
+    await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_UNTESTED_RE);
   });
 
   test('failed cloud probe surfaces the failed state and a retry can recover', async ({ page }) => {

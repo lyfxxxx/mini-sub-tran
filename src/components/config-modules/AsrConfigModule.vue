@@ -62,6 +62,18 @@ const asrDraft = reactive({
 const selectedAsrId = ref('');
 /** Incremented on every draft switch/edit so a late probe result can never paint a stale error. */
 let probeSeq = 0;
+/** A probe of an unsaved draft, remembered so saving the same draft can promote it to verified. */
+const draftProbe = ref<{ snapshot: string; granularity: 'word' | 'segment' | null } | null>(null);
+
+/** Identity of the form state a probe covered; any later edit invalidates it. */
+function draftSnapshot(): string {
+  return [
+    asrDraft.base_url.trim(),
+    asrDraft.model.trim(),
+    proxyDraft.value.trim(),
+    asrDraft.api_key.trim(),
+  ].join('|');
+}
 const proxyDraft = ref(configStore.settings.proxy_url ?? '');
 
 const mode = computed(() => configStore.settings.active_asr_mode);
@@ -100,7 +112,6 @@ const tierAssets = computed<DownloadableAssetDto[]>(() => {
   ].filter((asset): asset is DownloadableAssetDto => Boolean(asset));
 });
 
-const activeModelKey = computed(() => configStore.engineStatus?.whisper_model_name ?? '');
 
 function downloadStateOf(assetId: string | undefined) {
   if (!assetId) {
@@ -117,8 +128,27 @@ function percentOf(asset: DownloadableAssetDto): number {
   return Math.min(100, Math.round((state.downloadedBytes / state.totalBytes) * 100));
 }
 
+/** A specific `.bin` asset is installed only when the backend says that very file is present. */
 function isInstalled(asset: DownloadableAssetDto): boolean {
-  return asset.already_installed || activeModelKey.value === asset.tier;
+  return asset.already_installed;
+}
+
+/** Case-insensitive file stem of a path (`/a/b/ggml-large-v3-q5_0.bin` -> `ggml-large-v3-q5_0`). */
+function pathStem(path: string | null | undefined): string {
+  const base = (path ?? '').trim().split(/[/\\]/).pop() ?? '';
+  return base.replace(/\.bin$/i, '').toLowerCase();
+}
+
+/**
+ * The active model is decided by the exact file on disk, so `large-v3` `q5_0` and `fp16` never
+ * claim each other's slot.
+ */
+function isActive(asset: DownloadableAssetDto): boolean {
+  const active = pathStem(configStore.engineStatus?.whisper_model_path);
+  if (!active) {
+    return false;
+  }
+  return active === asset.id.toLowerCase() || active === pathStem(asset.display_name);
 }
 
 function loadAsrDraft(provider: AsrProviderDto): void {
@@ -204,6 +234,7 @@ watch(
   ],
   () => {
     probeSeq++;
+    draftProbe.value = null;
     lastTestFailed.value = false;
     lastTestError.value = null;
     lastTestSuccess.value = null;
@@ -247,14 +278,17 @@ async function pauseDownload(assetId: string): Promise<void> {
 /** Marks an already-downloaded GGML file as the active model. */
 async function activateModel(asset: DownloadableAssetDto): Promise<void> {
   try {
+    // Ask the backend to re-resolve by the exact asset id; it writes the precise `model_path`
+    // through `heal_local_asr`/`find_model_by_name`. Never recycle the previously active path.
     await configStore.patchSettings({
       local_asr: {
         ...configStore.settings.local_asr,
-        model_name: asset.tier,
-        model_path: configStore.engineStatus?.whisper_model_path ?? `models/${asset.id}.bin`,
+        model_name: asset.id,
+        model_path: null,
       },
     });
     await configStore.refreshEngineStatus();
+    await configStore.loadSettings();
   } catch (err) {
     appStore.setError(err);
   }
@@ -287,7 +321,7 @@ async function testAsrConnection(): Promise<void> {
   lastTestError.value = null;
   lastTestSuccess.value = null;
   try {
-    const result = await configStore.testAndPersistProvider({
+    const outcome = await configStore.testAndPersistProvider({
       kind: 'asr',
       provider_id: asrDraft.id.trim() ? asrDraft.id.trim() : null,
       base_url: asrDraft.base_url.trim(),
@@ -299,7 +333,14 @@ async function testAsrConnection(): Promise<void> {
     if (seq !== probeSeq) {
       return;
     }
-    lastTestSuccess.value = `${t('models.testSuccess')} (${result.timestamp_granularity ?? 'segment'})`;
+    // A draft probe cannot mark the saved provider ready: remember it and promote it on save.
+    draftProbe.value = outcome.persisted
+      ? null
+      : {
+          snapshot: draftSnapshot(),
+          granularity: outcome.result.timestamp_granularity ?? null,
+        };
+    lastTestSuccess.value = `${t('models.testSuccess')} (${outcome.result.timestamp_granularity ?? 'segment'})`;
   } catch (err) {
     if (seq !== probeSeq) {
       return;
@@ -344,6 +385,13 @@ async function saveAsrProvider(): Promise<void> {
         proxy_url: proxyDraft.value.trim() ? proxyDraft.value.trim() : null,
       });
     }
+    // Promote a draft probe that covered exactly this saved payload: the backend now exposes the
+    // persisted key fingerprint, so no second round-trip is needed.
+    const probe = draftProbe.value;
+    if (probe && probe.snapshot === draftSnapshot()) {
+      await configStore.confirmProviderVerified('asr', savedId, probe.granularity);
+    }
+    draftProbe.value = null;
     const persisted = configStore.asrProviders.find((p) => p.id === savedId);
     if (persisted) {
       loadAsrDraft(persisted);
@@ -368,9 +416,8 @@ async function setActiveProvider(id: string): Promise<void> {
     .catch((err) => appStore.setError(err));
 }
 
-const saveButtonClass = computed(() =>
-  props.host === 'workbench' ? 'btn-accent' : '',
-);
+/** `true` when this module owns the single primary action of the current screen. */
+const saveButtonClass = computed(() => props.host === 'workbench');
 
 const whisperReady = computed(() => Boolean(configStore.engineStatus?.whisper_bin_available));
 const whisperPath = computed(() => configStore.engineStatus?.whisper_bin_path ?? '');
@@ -560,7 +607,7 @@ const whisperPath = computed(() => configStore.engineStatus?.whisper_bin_path ??
                   ? 'bg-surface shadow-tab text-ink font-semibold'
                   : 'text-ink-secondary hover:text-ink'
               "
-              @click="openModelImport"
+              @click="modelSource = 'import'"
             >
               {{ t('models.whisperTiers.importSource') }}
             </button>
@@ -591,7 +638,7 @@ const whisperPath = computed(() => configStore.engineStatus?.whisper_bin_path ??
                   {{ t('models.whisperTiers.recommended') }}
                 </span>
                 <span
-                  v-if="isInstalled(asset)"
+                  v-if="isActive(asset)"
                   class="px-1.5 py-0.5 rounded-full bg-surface-muted text-ink-secondary text-xs border border-hairline shrink-0"
                 >
                   {{ t('models.whisperTiers.active') }}
@@ -640,8 +687,16 @@ const whisperPath = computed(() => configStore.engineStatus?.whisper_bin_path ??
             </div>
 
             <div class="flex items-center gap-2 shrink-0">
+              <!-- Active row: nothing to do. Installed but inactive: offer the switch. -->
+              <span
+                v-if="isActive(asset)"
+                :data-testid="`active-whisper-tier-${asset.tier}`"
+                class="text-xs font-medium text-emerald-700 dark:text-emerald-300"
+              >
+                {{ t('models.whisperTiers.active') }}
+              </span>
               <button
-                v-if="isInstalled(asset)"
+                v-else-if="isInstalled(asset)"
                 type="button"
                 :data-testid="`activate-whisper-tier-${asset.tier}`"
                 class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
@@ -649,36 +704,45 @@ const whisperPath = computed(() => configStore.engineStatus?.whisper_bin_path ??
               >
                 {{ t('models.whisperTiers.setActive') }}
               </button>
-              <template v-else>
-                <button
-                  v-if="downloadStateOf(asset.id)?.phase === 'downloading'"
-                  type="button"
-                  class="px-2.5 py-1.5 rounded-[8px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  @click="pauseDownload(asset.id)"
-                >
-                  {{ t('models.pauseDownload') }}
-                </button>
-                <button
-                  v-else
-                  type="button"
-                  :data-testid="`download-whisper-tier-${asset.tier}`"
-                  class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  @click="startWhisperDownload(asset)"
-                >
-                  {{
-                    downloadStateOf(asset.id)?.phase === 'paused'
-                      ? t('models.resumeDownload')
-                      : t('models.downloadWhisperModel')
-                  }}
-                </button>
-              </template>
+              <button
+                v-else-if="downloadStateOf(asset.id)?.phase === 'downloading'"
+                type="button"
+                class="px-2.5 py-1.5 rounded-[8px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="pauseDownload(asset.id)"
+              >
+                {{ t('models.pauseDownload') }}
+              </button>
+              <button
+                v-else
+                type="button"
+                :data-testid="`download-whisper-tier-${asset.tier}`"
+                class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="startWhisperDownload(asset)"
+              >
+                {{
+                  downloadStateOf(asset.id)?.phase === 'paused'
+                    ? t('models.resumeDownload')
+                    : t('models.downloadWhisperModel')
+                }}
+              </button>
             </div>
           </li>
         </ul>
 
-        <p v-else class="text-xs text-ink-secondary leading-relaxed">
-          {{ t('models.whisperTiers.importHint') }}
-        </p>
+        <div v-else class="space-y-2">
+          <p class="text-xs text-ink-secondary leading-relaxed">
+            {{ t('models.whisperTiers.importHint') }}
+          </p>
+          <button
+            type="button"
+            data-testid="pick-whisper-model-btn"
+            class="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            @click="openModelImport"
+          >
+            <FolderInput class="w-3.5 h-3.5" />
+            <span>{{ t('models.whisperTiers.chooseLocalFile') }}</span>
+          </button>
+        </div>
       </section>
     </template>
 
@@ -882,8 +946,7 @@ const whisperPath = computed(() => configStore.engineStatus?.whisper_bin_path ??
             type="button"
             data-testid="save-asr-btn"
             :disabled="!canSaveAsr()"
-            :class="saveButtonClass"
-            class="inline-flex items-center gap-1.5 px-4 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            :class="saveButtonClass ? 'btn-accent inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]' : 'inline-flex items-center gap-1.5 px-4 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]'"
             @click="saveAsrProvider"
           >
             <Save class="w-3.5 h-3.5" />

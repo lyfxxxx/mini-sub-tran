@@ -26,6 +26,19 @@ const lastTestFailed = ref(false);
 const lastTestError = ref<string | null>(null);
 const lastTestSuccess = ref<string | null>(null);
 const proxyDraft = ref(configStore.settings.proxy_url ?? '');
+/** A probe of an unsaved draft, remembered so saving the same draft can promote it to verified. */
+const draftProbe = ref<{ snapshot: string; granularity: 'word' | 'segment' | null } | null>(null);
+
+/** Identity of the form state a probe covered; any later edit invalidates it. */
+function draftSnapshot(): string {
+  return [
+    llmDraft.base_url.trim(),
+    llmDraft.default_model_id.trim(),
+    proxyDraft.value.trim(),
+    llmDraft.api_key.trim(),
+    llmDraft.models.map((m) => `${m.id.trim()}:${m.supports_thinking ? 1 : 0}`).join(','),
+  ].join('|');
+}
 
 interface ModelDraft {
   id: string;
@@ -180,6 +193,7 @@ watch(
 watch(
   [() => llmDraft.base_url, () => llmDraft.api_key, () => llmDraft.default_model_id, proxyDraft],
   () => {
+    draftProbe.value = null;
     lastTestFailed.value = false;
     lastTestError.value = null;
     lastTestSuccess.value = null;
@@ -220,7 +234,7 @@ async function testLlmConnection(): Promise<void> {
   lastTestSuccess.value = null;
   const model = llmDraft.default_model_id.trim() || llmDraft.models[0]?.id?.trim() || '';
   try {
-    await configStore.testAndPersistProvider({
+    const outcome = await configStore.testAndPersistProvider({
       kind: 'llm',
       provider_id: llmDraft.id.trim() ? llmDraft.id.trim() : null,
       base_url: llmDraft.base_url.trim(),
@@ -229,6 +243,12 @@ async function testLlmConnection(): Promise<void> {
       supports_thinking: llmDraft.models[0]?.supports_thinking ?? false,
       proxy_url: proxyDraft.value.trim(),
     });
+    draftProbe.value = outcome.persisted
+      ? null
+      : {
+          snapshot: draftSnapshot(),
+          granularity: outcome.result.timestamp_granularity ?? null,
+        };
     lastTestSuccess.value = t('models.testSuccess');
   } catch (err) {
     lastTestFailed.value = true;
@@ -277,6 +297,11 @@ async function saveLlmProvider(): Promise<void> {
         proxy_url: proxyDraft.value.trim() ? proxyDraft.value.trim() : null,
       });
     }
+    const probe = draftProbe.value;
+    if (probe && probe.snapshot === draftSnapshot()) {
+      await configStore.confirmProviderVerified('llm', savedId, probe.granularity);
+    }
+    draftProbe.value = null;
     const persisted = configStore.llmProviders.find((p) => p.id === savedId);
     if (persisted) {
       loadLlmDraft(persisted);
@@ -307,9 +332,8 @@ async function useAsDefault(id: string): Promise<void> {
     .catch((err) => appStore.setError(err));
 }
 
-const saveButtonClass = computed(() =>
-  props.host === 'workbench' && !skipMode.value ? 'btn-accent' : '',
-);
+/** `true` when this module owns the single primary action (skip mode leaves only the toggle). */
+const saveButtonClass = computed(() => props.host === 'workbench' && !skipMode.value);
 </script>
 
 <template>
@@ -624,8 +648,7 @@ const saveButtonClass = computed(() =>
           type="button"
           data-testid="save-llm-btn"
           :disabled="!canSave"
-          :class="saveButtonClass"
-          class="inline-flex items-center gap-1.5 px-4 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          :class="saveButtonClass ? 'btn-accent inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]' : 'inline-flex items-center gap-1.5 px-4 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]'"
           @click="saveLlmProvider"
         >
           <Save class="w-3.5 h-3.5" />

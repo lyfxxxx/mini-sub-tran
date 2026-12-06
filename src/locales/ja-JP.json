@@ -656,7 +656,8 @@
       "large-v3": {
         "title": "最高精度",
         "desc": "難しいアクセントや専門的な翻訳向け"
-      }
+      },
+      "chooseLocalFile": "ローカルの .bin ファイルを選択"
     },
     "proxyContext": {
       "sharedHint": "クラウド ASR・テキストモデルと同一のグローバルプロキシを共有します",

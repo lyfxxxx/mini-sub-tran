@@ -119,9 +119,9 @@ describe('first-run onboarding & returning-user behaviour', () => {
 
     expect(appStore.showOnboardingWizard).toBe(false);
     expect(configStore.settings.onboarding_completed).toBe(true);
-    expect(appStore.activeView).toBe('models');
+    // Skipping lands on the task page, where the readiness gate takes over the guidance.
+    expect(appStore.activeView).toBe('new-task');
 
-    appStore.navigateTo('new-task');
     const gate = mount(NewTaskView);
     await flushPromises();
     expect(gate.find('[data-testid="new-task-readiness-gate"]').exists()).toBe(true);
@@ -161,6 +161,47 @@ describe('first-run onboarding & returning-user behaviour', () => {
     expect(configStore.settings.onboarding_completed).toBe(true);
     expect(appStore.showOnboardingWizard).toBe(false);
     expect(appStore.activeView).toBe('new-task');
+  });
+
+  it('summary rows show the real readiness reason and jump back to the owning step', async () => {
+    const { appStore } = await bootstrap('fresh');
+    const wrapper = mount(OnboardingWizard);
+    await flushPromises();
+
+    // Walk to the summary step.
+    for (let i = 0; i < 4; i += 1) {
+      await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
+      await flushPromises();
+    }
+    expect(wrapper.find('[data-testid="wizard-finish-btn"]').exists()).toBe(true);
+
+    const reason = wrapper.get('[data-testid="wizard-summary-engines-reason"]').text();
+    expect(reason).not.toBe(useI18n().t('readiness.summaryHint'));
+    expect(reason.length).toBeGreaterThan(0);
+
+    // "Configure" on the ASR row returns to the ASR step instead of leaving the wizard.
+    await wrapper.get('[data-testid="wizard-summary-goto-asr"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="asr-mode-row"]').exists()).toBe(true);
+    expect(appStore.showOnboardingWizard).toBe(true);
+    expect(appStore.activeView).toBe('new-task');
+    wrapper.unmount();
+  });
+
+  it('unmounts the workspace while the wizard is open so focus cannot escape', async () => {
+    await bootstrap('fresh');
+    const wrapper = mount(App);
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="onboarding-wizard"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="nav-new-task"]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="wizard-skip-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="onboarding-wizard"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="nav-new-task"]').exists()).toBe(true);
+    wrapper.unmount();
   });
 
   it('keeps exactly one .btn-accent in the wizard while a module is mounted', async () => {

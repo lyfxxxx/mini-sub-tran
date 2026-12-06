@@ -83,13 +83,20 @@ pub fn extract_archive_safely(
         ))
     })?;
 
-    #[cfg(unix)]
-    mark_executable(&primary_bin)?;
-
     let companion_ffprobe = match expected_kind {
         AssetKind::Ffmpeg => ExtractedAssetPaths::detect_companion_ffprobe(&primary_bin),
         _ => None,
     };
+
+    // Both halves of the FFmpeg toolchain must be executable: an extracted but non-executable
+    // `ffprobe` fails later with a confusing EACCES during media probing.
+    #[cfg(unix)]
+    {
+        mark_executable(&primary_bin)?;
+        if let Some(ffprobe) = companion_ffprobe.as_ref() {
+            mark_executable(ffprobe)?;
+        }
+    }
 
     Ok(ExtractedAssetPaths {
         primary_bin,
@@ -524,6 +531,33 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_unix_ffprobe_companion_is_executable_too() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("ffmpeg.tar.gz");
+        write_tar_gz(
+            &archive,
+            &[
+                ("bin/ffmpeg", b"#!/bin/sh\n"),
+                ("bin/ffprobe", b"#!/bin/sh\n"),
+            ],
+        );
+
+        let dest = tmp.path().join("assets/ffmpeg");
+        let result = extract_archive_safely(&archive, &dest, AssetKind::Ffmpeg).unwrap();
+
+        let ffprobe = result
+            .companion_ffprobe
+            .expect("ffprobe must be auto-linked next to ffmpeg");
+        for path in [&result.primary_bin, &ffprobe] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{} must be executable", path.display());
+        }
     }
 
     #[test]

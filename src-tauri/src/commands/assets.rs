@@ -352,7 +352,7 @@ pub(crate) fn list_downloadable_assets_impl(
             url: entry.url.clone(),
             sha256: entry.sha256.clone(),
             size_bytes: entry.size_bytes,
-            already_installed: dest.is_file() || binary_already_configured(&settings, kind, &dest),
+            already_installed: binary_already_installed(state, &settings, kind),
             partial_bytes: partial_bytes(&dest),
         });
     }
@@ -382,16 +382,29 @@ pub(crate) fn list_downloadable_assets_impl(
     Ok(out)
 }
 
-fn binary_already_configured(settings: &AppSettings, kind: AssetKind, dest: &Path) -> bool {
-    let configured = match kind {
-        AssetKind::Ffmpeg => settings.ffmpeg_path.as_deref(),
-        AssetKind::WhisperCli => settings.local_asr.whisper_bin_path.as_deref(),
-        AssetKind::WhisperModel => settings.local_asr.model_path.as_deref(),
-    };
-    configured
-        .map(|raw| Path::new(raw.trim()).is_file())
-        .unwrap_or(false)
-        && dest.is_file()
+/// Whether an extracted media engine is already usable.
+///
+/// The archive that produced it is deleted right after extraction, so `dest.is_file()` can never
+/// be the signal — it would report "not installed" forever after a successful download. Instead we
+/// ask the same resolver the pipeline uses, which covers managed assets, explicit paths and `PATH`.
+fn binary_already_installed(state: &AppState, settings: &AppSettings, kind: AssetKind) -> bool {
+    match kind {
+        // FFmpeg without ffprobe cannot probe media, so both halves are required.
+        AssetKind::Ffmpeg => {
+            resolve_ffmpeg_bin(settings).is_ok() && resolve_ffprobe_bin_opt(settings).is_some()
+        }
+        AssetKind::WhisperCli => resolve_whisper_assets(&settings.local_asr, &state.assets_dir)
+            .accel_bin
+            .is_some(),
+        AssetKind::WhisperModel => settings
+            .local_asr
+            .model_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| Path::new(raw).is_file())
+            .unwrap_or(false),
+    }
 }
 
 /// Length of the `<dest>.part` resume file, or 0 when the download never started.
@@ -589,17 +602,18 @@ async fn run_download(
     )
     .await
     {
-        let (_downloaded, total) = (partial_bytes(dest), expected_total);
+        let (downloaded, total) = (partial_bytes(dest), expected_total);
         return match err {
             CoreError::Cancelled => {
-                emit_phase(DownloadPhase::Paused, 0, total, false, None);
+                // Report the bytes already on disk so the UI can offer "resume" with real progress.
+                emit_phase(DownloadPhase::Paused, downloaded, total, false, None);
                 Err(CoreError::Cancelled)
             }
             other => {
                 let payload = other.to_payload();
                 emit_phase(
                     DownloadPhase::Failed,
-                    _downloaded,
+                    downloaded,
                     total,
                     false,
                     Some(payload),
@@ -1228,7 +1242,8 @@ mod tests {
             .find(|a| a.kind == AssetKind::Ffmpeg)
             .expect("ffmpeg row must be listed for every platform");
         assert_eq!(ffmpeg.tier, "core");
-        assert!(!ffmpeg.already_installed);
+        // Whether FFmpeg counts as installed is resolver-driven (explicit path, managed assets or
+        // `PATH`), so a developer machine with a system ffmpeg legitimately reports `true` here.
         assert_eq!(ffmpeg.partial_bytes, 0);
 
         let models: Vec<_> = catalog
@@ -1245,6 +1260,83 @@ mod tests {
         let medium = models.iter().find(|m| m.tier == "medium").unwrap();
         assert!(medium.recommended);
         assert_eq!(medium.quantization.as_deref(), Some("q5_0"));
+    }
+
+    #[test]
+    fn installed_engines_stay_installed_after_the_archive_is_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::init(
+            tmp.path().join("app_data"),
+            tmp.path().join("cache"),
+            mini_sub_core::noop_event_sink(),
+        )
+        .unwrap();
+
+        // Extraction deletes the `.zip`, so only the binaries remain on disk.
+        let ffmpeg_dir = state.assets_dir.join("ffmpeg");
+        let whisper_dir = state.assets_dir.join("whisper");
+        std::fs::create_dir_all(&ffmpeg_dir).unwrap();
+        std::fs::create_dir_all(&whisper_dir).unwrap();
+        let bin = |dir: &Path, base: &str| {
+            let name = if cfg!(windows) {
+                format!("{base}.exe")
+            } else {
+                base.to_string()
+            };
+            dir.join(name)
+        };
+        let ffmpeg = bin(&ffmpeg_dir, "ffmpeg");
+        let ffprobe = bin(&ffmpeg_dir, "ffprobe");
+        let whisper = bin(&whisper_dir, "whisper-cli");
+        for path in [&ffmpeg, &ffprobe, &whisper] {
+            std::fs::write(path, b"stub").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&ffmpeg, &ffprobe, &whisper] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let mut settings = state.db.load_settings().unwrap();
+        settings.ffmpeg_path = Some(ffmpeg.to_string_lossy().into_owned());
+        settings.ffprobe_path = Some(ffprobe.to_string_lossy().into_owned());
+        settings.local_asr.whisper_bin_path = Some(whisper.to_string_lossy().into_owned());
+        state.db.save_settings(&settings).unwrap();
+
+        let catalog = list_downloadable_assets_impl(&state).unwrap();
+        let ffmpeg_row = catalog
+            .iter()
+            .find(|a| a.kind == AssetKind::Ffmpeg)
+            .expect("ffmpeg row");
+        assert!(
+            ffmpeg_row.already_installed,
+            "extracted ffmpeg + ffprobe must count as installed even without the archive"
+        );
+        let whisper_row = catalog
+            .iter()
+            .find(|a| a.kind == AssetKind::WhisperCli)
+            .expect("whisper-cli row");
+        assert!(
+            whisper_row.already_installed,
+            "extracted whisper-cli must count as installed even without the archive"
+        );
+
+        // FFmpeg without a usable ffprobe must not be reported as installed (probing would fail).
+        settings.ffprobe_path = Some(
+            tmp.path()
+                .join("missing-ffprobe.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        state.db.save_settings(&settings).unwrap();
+        let catalog = list_downloadable_assets_impl(&state).unwrap();
+        let ffmpeg_row = catalog
+            .iter()
+            .find(|a| a.kind == AssetKind::Ffmpeg)
+            .expect("ffmpeg row");
+        assert!(!ffmpeg_row.already_installed);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

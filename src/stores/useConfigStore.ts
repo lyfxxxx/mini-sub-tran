@@ -26,12 +26,21 @@ import { useAppStore } from '@/stores/useAppStore';
 import {
   computeProviderFingerprint,
   evaluateReadiness,
+  normalizeBaseUrl,
+  normalizeProxyUrl,
   providerFingerprintKey,
   type ReadinessSnapshot,
 } from '@/utils/readiness';
 import { cloneData } from '@/utils/workflow';
 
 /** Per-asset download progress mirrored from `download-progress-event`. */
+/** Result of a connectivity probe: the raw result plus whether it describes the saved provider. */
+export interface ProviderProbeOutcome {
+  result: ProviderTestResult;
+  /** `false` means the probe covered an unsaved draft and nothing was persisted. */
+  persisted: boolean;
+}
+
 export interface DownloadState {
   assetId: string;
   phase: DownloadPhase;
@@ -278,10 +287,62 @@ export const useConfigStore = defineStore('config', () => {
     return result;
   }
 
-  /** Runs a connectivity probe with the draft proxy and persists the new fingerprint on success. */
-  async function testAndPersistProvider(
-    request: TestProviderRequest,
-  ): Promise<ProviderTestResult> {
+  /** The saved model id that identifies a provider's active model for fingerprinting. */
+  function savedModelFor(kind: 'asr' | 'llm', providerId: string): string {
+    if (kind === 'asr') {
+      return asrProviders.value.find((p) => p.id === providerId)?.model ?? '';
+    }
+    const provider = llmProviders.value.find((p) => p.id === providerId);
+    if (!provider) {
+      return '';
+    }
+    return (
+      settings.value.default_llm_model_id ??
+      provider.default_model_id ??
+      (provider.models.length === 1 ? provider.models[0].id : '')
+    );
+  }
+
+  /**
+   * True when the probe request describes exactly the persisted configuration (same endpoint,
+   * model, stored key and already-saved proxy). Only then may the result be recorded as the
+   * verification of the saved provider.
+   */
+  function probeMatchesSaved(request: TestProviderRequest, kind: 'asr' | 'llm'): boolean {
+    const providerId = request.provider_id?.trim() ?? '';
+    if (!providerId) {
+      return false;
+    }
+    const saved =
+      kind === 'asr'
+        ? asrProviders.value.find((p) => p.id === providerId)
+        : llmProviders.value.find((p) => p.id === providerId);
+    if (!saved) {
+      return false;
+    }
+    if (request.api_key?.trim()) {
+      // A freshly typed key only becomes comparable once the backend stores its fingerprint.
+      return false;
+    }
+    const draftProxy = normalizeProxyUrl(
+      request.proxy_url === undefined ? settings.value.proxy_url : request.proxy_url,
+    );
+    return (
+      normalizeBaseUrl(request.base_url) === normalizeBaseUrl(saved.base_url) &&
+      request.model.trim() === savedModelFor(kind, providerId).trim() &&
+      draftProxy === normalizeProxyUrl(settings.value.proxy_url)
+    );
+  }
+
+  /**
+   * Runs a connectivity probe.
+   *
+   * The verification fingerprint is written **only** when the probe describes the persisted
+   * provider; an unsaved draft must never mark the stored config as verified. Callers get
+   * `persisted: false` in that case and are expected to remember the draft result locally, then
+   * call [`confirmProviderVerified`] right after they save the very same draft.
+   */
+  async function testAndPersistProvider(request: TestProviderRequest): Promise<ProviderProbeOutcome> {
     const kind = request.kind;
     const providerId = request.provider_id?.trim() ?? '';
     const storageKey = providerId ? providerFingerprintKey(kind, providerId) : '';
@@ -295,52 +356,30 @@ export const useConfigStore = defineStore('config', () => {
 
     try {
       const result = await apiClient.testProviderConnection(request);
-      if (storageKey) {
-        // The draft proxy that produced this result is adopted immediately: otherwise the saved
-        // fingerprint would never match `settings.proxy_url` and the state would stay unverified.
-        const draftProxy = request.proxy_url?.trim() ?? '';
-        const proxyUrl = request.proxy_url === undefined
-          ? settings.value.proxy_url
-          : draftProxy
-            ? draftProxy
-            : null;
-        // The persisted provider is authoritative: a probe of an unsaved URL/model draft must not
-        // mark the stored config ready. Only the shared proxy is adopted from the request.
-        const savedAsr = asrProviders.value.find((p) => p.id === providerId);
-        const savedLlm = llmProviders.value.find((p) => p.id === providerId);
-        const persistedBaseUrl = (kind === 'asr' ? savedAsr?.base_url : savedLlm?.base_url) ?? '';
-        const persistedModel =
-          (kind === 'asr'
-            ? savedAsr?.model
-            : savedLlm
-              ? (settings.value.default_llm_model_id ?? savedLlm.default_model_id ?? '')
-              : '') ?? '';
+      const persisted = Boolean(storageKey) && probeMatchesSaved(request, kind);
+      if (persisted) {
         const fingerprint = computeProviderFingerprint({
           kind,
           providerId,
-          baseUrl: persistedBaseUrl || request.base_url,
-          model: persistedModel || request.model,
-          // A key typed in the form is hashed by the backend on save; until then the draft marker
-          // keeps the fingerprint distinct so the result cannot be reused after editing.
-          apiKeyFingerprint: request.api_key?.trim() ? null : savedKeyFingerprint(kind, providerId),
-          draftApiKey: request.api_key ?? '',
-          proxyUrl,
+          baseUrl: savedBaseUrl(kind, providerId) || request.base_url,
+          model: savedModelFor(kind, providerId) || request.model,
+          apiKeyFingerprint: savedKeyFingerprint(kind, providerId),
+          draftApiKey: '',
+          proxyUrl: settings.value.proxy_url,
         });
-        const record: VerifiedProviderRecord = {
-          fingerprint,
-          verified_at: new Date().toISOString(),
-          timestamp_granularity: result.timestamp_granularity ?? null,
-        };
         await saveSettings({
           ...settings.value,
-          proxy_url: proxyUrl,
           verified_provider_fingerprints: {
             ...settings.value.verified_provider_fingerprints,
-            [storageKey]: record,
+            [storageKey]: {
+              fingerprint,
+              verified_at: new Date().toISOString(),
+              timestamp_granularity: result.timestamp_granularity ?? null,
+            },
           },
         });
       }
-      return result;
+      return { result, persisted };
     } catch (err) {
       if (storageKey) {
         providerTestErrors.value = {
@@ -356,6 +395,57 @@ export const useConfigStore = defineStore('config', () => {
         testingProviderIds.value = next;
       }
     }
+  }
+
+  /**
+   * Records a successful probe of a draft **after** that draft was saved.
+   *
+   * Uses the freshly persisted `api_key_fingerprint` returned by the backend, so the user never has
+   * to re-test just because the key was new. Components must call this only when the draft is
+   * unchanged since the probe.
+   */
+  async function confirmProviderVerified(
+    kind: 'asr' | 'llm',
+    providerId: string,
+    timestampGranularity: ProviderTestResult['timestamp_granularity'] = null,
+  ): Promise<void> {
+    const id = providerId.trim();
+    if (!id) {
+      return;
+    }
+    const baseUrl = savedBaseUrl(kind, id);
+    if (!baseUrl) {
+      return;
+    }
+    const storageKey = providerFingerprintKey(kind, id);
+    const fingerprint = computeProviderFingerprint({
+      kind,
+      providerId: id,
+      baseUrl,
+      model: savedModelFor(kind, id),
+      apiKeyFingerprint: savedKeyFingerprint(kind, id),
+      draftApiKey: '',
+      proxyUrl: settings.value.proxy_url,
+    });
+    await saveSettings({
+      ...settings.value,
+      verified_provider_fingerprints: {
+        ...settings.value.verified_provider_fingerprints,
+        [storageKey]: {
+          fingerprint,
+          verified_at: new Date().toISOString(),
+          timestamp_granularity: timestampGranularity,
+        },
+      },
+    });
+  }
+
+  function savedBaseUrl(kind: 'asr' | 'llm', providerId: string): string {
+    const saved =
+      kind === 'asr'
+        ? asrProviders.value.find((p) => p.id === providerId)
+        : llmProviders.value.find((p) => p.id === providerId);
+    return saved?.base_url ?? '';
   }
 
   function savedKeyFingerprint(kind: 'asr' | 'llm', providerId: string): string | null {
@@ -554,6 +644,7 @@ export const useConfigStore = defineStore('config', () => {
     saveProvider,
     testProviderConnection,
     testAndPersistProvider,
+    confirmProviderVerified,
     verifyAllConfiguredCloud,
     refreshEngineStatus,
     loadDownloadCatalog,

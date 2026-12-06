@@ -144,6 +144,12 @@ impl JobScheduler {
         &self.runner
     }
 
+    /// Forwards the managed assets folder to the internal runner (see `PipelineRunner::with_assets_dir`).
+    pub fn with_assets_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.runner = self.runner.with_assets_dir(dir);
+        self
+    }
+
     pub fn local_whisper_permits(&self) -> usize {
         self.local_whisper_sem.available_permits()
     }

@@ -479,6 +479,13 @@ function nodeSubtitle(node: PipelineNode): string {
     return t(`presets.strategies.${node.llm_config.strategy}`);
   }
   if (node.kind === 'asr') {
+    // A node-level override changes what this step actually runs, so it must be visible here.
+    const overrideMode = node.asr_config?.mode_override;
+    if (overrideMode) {
+      return overrideMode === 'local'
+        ? t('newTask.asrLocalFree')
+        : t('newTask.asrCloudPaid');
+    }
     return isLocalAsr.value ? t('newTask.asrLocalFree') : t('newTask.asrCloudPaid');
   }
   if (node.kind === 'extract_audio') {

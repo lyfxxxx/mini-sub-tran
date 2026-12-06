@@ -84,10 +84,15 @@ pub struct EffectiveAsrSelection {
 /// A `None` (or no-op) `asr_config` reproduces the legacy global resolution exactly. A cloud
 /// override naming an unknown or disabled provider is a hard error instead of a silent fallback,
 /// so a mis-typed template cannot bill the wrong endpoint.
+///
+/// `assets_dir` is the managed `<app_data>/assets` folder. It is only consulted when a local model
+/// override has to be mapped to a file and the globally configured `model_path` is unset (for
+/// example while the app runs in cloud ASR mode), so a template can still pin a downloaded model.
 pub fn resolve_asr_for_node(
     settings: &AppSettings,
     asr_providers: &[AsrProviderConfig],
     asr_config: Option<&AsrNodeConfig>,
+    assets_dir: Option<&Path>,
 ) -> CoreResult<EffectiveAsrSelection> {
     let trimmed_override = asr_config.filter(|cfg| !cfg.is_noop());
     let mode = trimmed_override
@@ -98,7 +103,7 @@ pub fn resolve_asr_for_node(
     if let Some(raw) =
         override_value(trimmed_override.and_then(|c| c.local_model_override.as_deref()))
     {
-        let (path, name) = resolve_local_model_override(&local, raw)?;
+        let (path, name) = resolve_local_model_override(&local, raw, assets_dir)?;
         local.model_path = Some(path);
         if let Some(name) = name {
             local.model_name = name;
@@ -172,12 +177,16 @@ fn override_value(raw: Option<&str>) -> Option<&str> {
 
 /// Resolves a node-level model override to an on-disk GGML file.
 ///
-/// Accepts an explicit existing path or a model name (`small`, `ggml-medium-q5_0`, …) found next to
-/// the globally configured model. Unlike the lenient discovery used for dropdown syncing, this
-/// never falls back to "the only file on disk", so an override cannot silently pick another model.
+/// Accepts an explicit existing path, an exact file stem (`ggml-large-v3` never matches
+/// `ggml-large-v3-q5_0`), or a friendly model name (`medium`, `ggml-medium-q5_0`) found next to the
+/// globally configured model or under the managed `{assets_dir}/models` directory.
+///
+/// Unlike the lenient discovery used for dropdown syncing, this never falls back to "the only file
+/// on disk", so an override cannot silently pick another model.
 fn resolve_local_model_override(
     current: &LocalAsrConfig,
     raw: &str,
+    assets_dir: Option<&Path>,
 ) -> CoreResult<(String, Option<String>)> {
     let direct = PathBuf::from(raw);
     if direct.is_file() {
@@ -185,14 +194,25 @@ fn resolve_local_model_override(
         return Ok((direct.to_string_lossy().into_owned(), name));
     }
 
-    if let Some(dir) = current
+    let configured_dir = current
         .model_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-    {
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    // Search the configured model folder first, then the managed assets folder: a template must
+    // still resolve when the app currently runs in cloud mode and has no `model_path` at all.
+    let mut dirs: Vec<PathBuf> = configured_dir.into_iter().collect();
+    if let Some(assets) = assets_dir {
+        let models = assets.join("models");
+        if !dirs.iter().any(|dir| dir == &models) {
+            dirs.push(models);
+        }
+    }
+
+    for dir in dirs {
         if let Some(found) = search_model_by_name(&dir, raw) {
             let name = infer_model_name_from_file(&found);
             return Ok((found.to_string_lossy().into_owned(), name));
@@ -204,10 +224,14 @@ fn resolve_local_model_override(
     )))
 }
 
-/// Strict `ggml-*.bin` lookup by normalized model key inside `dir`.
+/// Strict `ggml-*.bin` lookup inside `dir`.
+///
+/// Exact file-stem matches win so `ggml-large-v3` cannot be resolved to `ggml-large-v3-q5_0`
+/// (both share the normalized key `large-v3`). Only when no stem matches do we fall back to
+/// normalized-name matching, and an ambiguous normalized hit prefers the unquantized file.
 fn search_model_by_name(dir: &Path, model_name: &str) -> Option<PathBuf> {
-    let wanted = normalize_model_key(model_name);
-    if wanted.is_empty() {
+    let raw = model_name.trim();
+    if raw.is_empty() {
         return None;
     }
     let entries = std::fs::read_dir(dir).ok()?;
@@ -221,10 +245,69 @@ fn search_model_by_name(dir: &Path, model_name: &str) -> Option<PathBuf> {
                 .map(|e| e.eq_ignore_ascii_case("bin"))
                 .unwrap_or(false)
         })
-        .filter(|p| file_key_matches(p, &wanted))
         .collect();
     candidates.sort();
-    candidates.into_iter().next()
+
+    let wanted_stem = normalize_file_stem(raw);
+    if let Some(hit) = candidates
+        .iter()
+        .find(|p| file_stem_matches(p, &wanted_stem))
+    {
+        return Some(hit.clone());
+    }
+
+    let wanted = normalize_model_key(raw);
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut normalized_hits: Vec<&PathBuf> = candidates
+        .iter()
+        .filter(|p| file_key_matches(p, &wanted))
+        .collect();
+    if normalized_hits.is_empty() {
+        return None;
+    }
+    if normalized_hits.len() > 1 {
+        // e.g. `large-v3` matches both `-q5_0` and the full-precision file: prefer the latter.
+        if let Some(unquantized) = normalized_hits
+            .iter()
+            .find(|p| model_quantization_suffix(p).is_none())
+        {
+            return Some((*unquantized).clone());
+        }
+    }
+    normalized_hits.sort();
+    normalized_hits.first().map(|p| (*p).clone())
+}
+
+/// Lower-cased stem with a trailing `.bin` removed.
+fn normalize_file_stem(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    lower
+        .strip_suffix(".bin")
+        .unwrap_or(lower.as_str())
+        .trim()
+        .to_string()
+}
+
+fn file_stem_matches(path: &Path, wanted_stem: &str) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|stem| stem.eq_ignore_ascii_case(wanted_stem))
+        .unwrap_or(false)
+}
+
+/// Returns the `-q5_0` / `-q8_0` style suffix when the file is quantized.
+fn model_quantization_suffix(path: &Path) -> Option<String> {
+    let stem = path.file_stem().and_then(|s| s.to_str())?;
+    let lower = stem.to_ascii_lowercase();
+    let idx = lower.rfind("-q")?;
+    let tail = &lower[idx + 1..];
+    tail.strip_prefix('q')
+        .is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '_')
+        })
+        .then(|| tail.to_string())
 }
 
 fn file_key_matches(path: &Path, wanted: &str) -> bool {
@@ -463,14 +546,34 @@ fn discover_model_in_dir(dir: &Path, model_name: &str) -> Option<PathBuf> {
         .collect();
     candidates.sort();
 
-    let wanted = normalize_model_key(model_name);
-    if !wanted.is_empty() {
+    // An exact file stem always wins: `ggml-large-v3` must never select `ggml-large-v3-q5_0`.
+    let exact_stem = normalize_file_stem(model_name);
+    if !exact_stem.is_empty() {
         if let Some(hit) = candidates
             .iter()
-            .find(|p| file_key_contains(p, &wanted))
+            .find(|p| file_stem_matches(p, &exact_stem))
             .cloned()
         {
             return Some(hit);
+        }
+    }
+
+    let wanted = normalize_model_key(model_name);
+    if !wanted.is_empty() {
+        let hits: Vec<&PathBuf> = candidates
+            .iter()
+            .filter(|p| file_key_contains(p, &wanted))
+            .collect();
+        if let Some(hit) = hits.first() {
+            // Ambiguous normalized hits (dual large-v3 quantizations) prefer full precision.
+            if hits.len() > 1 {
+                if let Some(unquantized) =
+                    hits.iter().find(|p| model_quantization_suffix(p).is_none())
+                {
+                    return Some((*unquantized).clone());
+                }
+            }
+            return Some((*hit).clone());
         }
     }
 
@@ -701,14 +804,14 @@ mod tests {
         };
         let providers = vec![asr_provider("groq", true), asr_provider("other", true)];
 
-        let resolved = resolve_asr_for_node(&settings, &providers, None).unwrap();
+        let resolved = resolve_asr_for_node(&settings, &providers, None, None).unwrap();
         assert_eq!(resolved.mode, AsrMode::Cloud);
         assert_eq!(resolved.cloud_provider.unwrap().id, "groq");
         assert_eq!(resolved.local, settings.local_asr);
 
         // A no-op override object must behave exactly like `None`.
         let noop = AsrNodeConfig::default();
-        let resolved = resolve_asr_for_node(&settings, &providers, Some(&noop)).unwrap();
+        let resolved = resolve_asr_for_node(&settings, &providers, Some(&noop), None).unwrap();
         assert_eq!(resolved.mode, AsrMode::Cloud);
         assert_eq!(resolved.cloud_provider.unwrap().id, "groq");
     }
@@ -723,7 +826,8 @@ mod tests {
             cloud_provider_id_override: Some("other".to_string()),
             local_model_override: None,
         };
-        let resolved = resolve_asr_for_node(&settings, &providers, Some(&override_cloud)).unwrap();
+        let resolved =
+            resolve_asr_for_node(&settings, &providers, Some(&override_cloud), None).unwrap();
         assert_eq!(resolved.mode, AsrMode::Cloud);
         assert_eq!(resolved.cloud_provider.unwrap().id, "other");
     }
@@ -739,7 +843,7 @@ mod tests {
                 cloud_provider_id_override: Some(id.to_string()),
                 local_model_override: None,
             };
-            let err = resolve_asr_for_node(&settings, &providers, Some(&cfg)).unwrap_err();
+            let err = resolve_asr_for_node(&settings, &providers, Some(&cfg), None).unwrap_err();
             assert!(
                 matches!(err, CoreError::InvalidWorkflow(ref msg) if msg.contains(id)),
                 "expected hard error naming '{id}', got {err:?}"
@@ -767,7 +871,7 @@ mod tests {
             cloud_provider_id_override: None,
             local_model_override: Some("ggml-medium-q5_0".to_string()),
         };
-        let resolved = resolve_asr_for_node(&settings, &[], Some(&by_name)).unwrap();
+        let resolved = resolve_asr_for_node(&settings, &[], Some(&by_name), None).unwrap();
         assert_eq!(resolved.mode, AsrMode::Local);
         assert_eq!(resolved.local.model_name, "medium");
         assert_eq!(
@@ -783,7 +887,7 @@ mod tests {
             cloud_provider_id_override: None,
             local_model_override: Some(outside.to_string_lossy().into_owned()),
         };
-        let resolved = resolve_asr_for_node(&settings, &[], Some(&by_path)).unwrap();
+        let resolved = resolve_asr_for_node(&settings, &[], Some(&by_path), None).unwrap();
         assert_eq!(
             resolved.local.model_path.as_deref(),
             Some(outside.to_string_lossy().as_ref())
@@ -795,8 +899,119 @@ mod tests {
             cloud_provider_id_override: None,
             local_model_override: Some("ggml-large-v3-q5_0".to_string()),
         };
-        let err = resolve_asr_for_node(&settings, &[], Some(&missing)).unwrap_err();
+        let err = resolve_asr_for_node(&settings, &[], Some(&missing), None).unwrap_err();
         assert!(matches!(err, CoreError::InvalidWorkflow(_)));
+    }
+
+    #[test]
+    fn resolve_asr_for_node_falls_back_to_assets_models_when_global_model_path_is_unset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets = tmp.path().join("assets");
+        let models = assets.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let medium = models.join("ggml-medium-q5_0.bin");
+        std::fs::write(&medium, b"stub").unwrap();
+
+        // Cloud mode globally: no `model_path` anywhere in settings.
+        let settings = AppSettings {
+            active_asr_mode: AsrMode::Cloud,
+            active_cloud_asr_id: Some("groq".to_string()),
+            ..AppSettings::default()
+        };
+        assert_eq!(settings.local_asr.model_path, None);
+
+        let pin_local = AsrNodeConfig {
+            mode_override: Some(AsrMode::Local),
+            cloud_provider_id_override: None,
+            local_model_override: Some("ggml-medium-q5_0".to_string()),
+        };
+        let resolved =
+            resolve_asr_for_node(&settings, &[], Some(&pin_local), Some(assets.as_path())).unwrap();
+        assert_eq!(resolved.mode, AsrMode::Local);
+        assert_eq!(resolved.local.model_name, "medium");
+        assert_eq!(
+            resolved.local.model_path.as_deref(),
+            Some(medium.to_string_lossy().as_ref())
+        );
+
+        // Without the assets dir the same override is unresolvable instead of silently reusing
+        // the cloud provider.
+        let err = resolve_asr_for_node(&settings, &[], Some(&pin_local), None).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidWorkflow(_)));
+    }
+
+    #[test]
+    fn resolve_local_model_override_distinguishes_dual_large_v3_quantizations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = tmp.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let quantized = models.join("ggml-large-v3-q5_0.bin");
+        let full = models.join("ggml-large-v3.bin");
+        std::fs::write(&quantized, b"stub").unwrap();
+        std::fs::write(&full, b"stub").unwrap();
+
+        let settings = AppSettings::default();
+        let pin = |name: &str| AsrNodeConfig {
+            mode_override: Some(AsrMode::Local),
+            cloud_provider_id_override: None,
+            local_model_override: Some(name.to_string()),
+        };
+
+        // Exact stems must map to their own file, never to the sibling quantization.
+        let exact_full = resolve_asr_for_node(
+            &settings,
+            &[],
+            Some(&pin("ggml-large-v3")),
+            Some(tmp.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            exact_full.local.model_path.as_deref(),
+            Some(full.to_string_lossy().as_ref())
+        );
+
+        let exact_quant = resolve_asr_for_node(
+            &settings,
+            &[],
+            Some(&pin("ggml-large-v3-q5_0")),
+            Some(tmp.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            exact_quant.local.model_path.as_deref(),
+            Some(quantized.to_string_lossy().as_ref())
+        );
+
+        // The friendly tier name is ambiguous; the unquantized file wins deterministically.
+        let by_tier =
+            resolve_asr_for_node(&settings, &[], Some(&pin("large-v3")), Some(tmp.path())).unwrap();
+        assert_eq!(
+            by_tier.local.model_path.as_deref(),
+            Some(full.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn find_model_by_name_prefers_the_exact_file_stem_over_shared_tier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets = tmp.path().join("assets");
+        let models = assets.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let quantized = models.join("ggml-large-v3-q5_0.bin");
+        let full = models.join("ggml-large-v3.bin");
+        std::fs::write(&quantized, b"stub").unwrap();
+        std::fs::write(&full, b"stub").unwrap();
+
+        assert_eq!(
+            find_model_by_name(&assets, "ggml-large-v3-q5_0"),
+            Some(quantized.clone())
+        );
+        assert_eq!(find_model_by_name(&assets, "ggml-large-v3"), Some(full));
+        // Friendly tier names still resolve, deterministically preferring full precision.
+        assert_eq!(
+            find_model_by_name(&assets, "large-v3"),
+            Some(models.join("ggml-large-v3.bin"))
+        );
     }
 
     #[test]

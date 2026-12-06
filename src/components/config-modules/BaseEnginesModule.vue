@@ -178,8 +178,11 @@ async function refreshAll(): Promise<void> {
             v-if="!ffmpegDownload || ffmpegDownload.phase === 'failed'"
             type="button"
             data-testid="download-ffmpeg-btn"
-            class="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            :class="host === 'workbench' ? 'btn-accent' : ''"
+            :class="
+              host === 'workbench'
+                ? 'btn-accent inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]'
+                : 'inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]'
+            "
             @click="startOrResume(ffmpegAsset)"
           >
             <Download class="w-3.5 h-3.5" />
@@ -190,7 +193,7 @@ async function refreshAll(): Promise<void> {
                   : t('models.downloadFfmpeg')
               }}
             </span>
-            <span class="text-ink-muted tabular-nums">
+            <span class="tabular-nums opacity-85">
               ({{ formatBytes(ffmpegAsset.size_bytes) }})
             </span>
           </button>

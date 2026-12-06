@@ -285,6 +285,65 @@ describe('readiness state machine (5+1)', () => {
     expect(incomplete.asr.params?.fields).toContain('apiKey');
   });
 
+  it('accepts a locally hosted LLM without an API key', () => {
+    const dto = providers({
+      llm_providers: [
+        {
+          id: 'ollama',
+          name: 'Ollama (Local)',
+          base_url: 'http://127.0.0.1:11434/v1',
+          has_api_key: false,
+          api_key_fingerprint: null,
+          default_model_id: 'qwen2.5:14b',
+          enabled: true,
+          models: [
+            {
+              id: 'qwen2.5:14b',
+              display_name: 'Qwen 2.5 14B',
+              supports_thinking: false,
+              is_local_free: true,
+              pricing: null,
+            },
+          ],
+        },
+      ],
+    });
+    const base = settings({
+      default_llm_provider_id: 'ollama',
+      default_llm_model_id: 'qwen2.5:14b',
+    });
+
+    const unverified = evaluateReadiness(input({ settings: base, providers: dto }));
+    expect(unverified.llm.status).toBe('unverified');
+    expect(unverified.llm.reason).not.toBe('llmIncomplete');
+
+    const verified = evaluateReadiness(
+      input({
+        settings: {
+          ...base,
+          verified_provider_fingerprints: {
+            [providerFingerprintKey('llm', 'ollama')]: {
+              fingerprint: computeProviderFingerprint({
+                kind: 'llm',
+                providerId: 'ollama',
+                baseUrl: 'http://127.0.0.1:11434/v1',
+                model: 'qwen2.5:14b',
+                apiKeyFingerprint: null,
+                draftApiKey: '',
+                proxyUrl: null,
+              }),
+              verified_at: '2026-12-06T00:00:00Z',
+              timestamp_granularity: null,
+            } satisfies VerifiedProviderRecord,
+          },
+        },
+        providers: dto,
+      }),
+    );
+    expect(verified.llm.status).toBe('ready');
+    expect(verified.allReady).toBe(true);
+  });
+
   it('downgrades the LLM dimension to optional when source-only subtitles are enabled', () => {
     const dto = providers();
     const base = verifiedLlmSettings(settings(), dto);

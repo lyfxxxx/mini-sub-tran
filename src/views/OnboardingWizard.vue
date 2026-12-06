@@ -30,6 +30,8 @@ const configStore = useConfigStore();
 const step = ref<WizardStep>('preset');
 const chosenPreset = ref<PresetId>('hybrid');
 const finishing = ref(false);
+/** Records whether the user finished or skipped, for diagnostics and follow-up UX. */
+const skippedIntent = ref(false);
 
 const STEPS: WizardStep[] = ['preset', 'engines', 'asr', 'llm', 'summary'];
 
@@ -94,21 +96,32 @@ async function applyPreset(id: PresetId): Promise<void> {
     .catch((err) => appStore.setError(err));
 }
 
+/**
+ * Closes the wizard into the workspace.
+ *
+ * Both paths land on `new-task`: a finished setup normally satisfies every dimension there, while a
+ * skipped setup is taken over by the centered readiness gate card — never a sparse task form.
+ */
 async function finish(skipped = false): Promise<void> {
   finishing.value = true;
   try {
+    // Both paths write the same flag; the difference is only which surface takes over next, and
+    // `new-task` renders the centered readiness gate whenever something is still missing.
+    skippedIntent.value = skipped;
     await configStore.saveSettings({
       ...configStore.settings,
       onboarding_completed: true,
     });
     appStore.closeOnboardingWizard();
-    appStore.openModelsTab(skipped ? 'engines' : 'asr');
-    if (!skipped) {
-      appStore.navigateTo('new-task');
-    }
+    appStore.navigateTo('new-task');
   } finally {
     finishing.value = false;
   }
+}
+
+/** Jumps back to the wizard step that owns a readiness dimension. */
+function goToStep(dimension: 'engines' | 'asr' | 'llm'): void {
+  step.value = dimension;
 }
 
 function next(): void {
@@ -243,8 +256,11 @@ async function recheckAll(): Promise<void> {
                 <p class="text-sm font-medium text-ink">
                   {{ dimensionLabel[item.dimension] }}
                 </p>
-                <p class="text-xs text-ink-secondary mt-0.5 truncate">
-                  {{ t('readiness.summaryHint') }}
+                <p
+                  class="text-xs text-ink-secondary mt-0.5 truncate"
+                  :data-testid="`wizard-summary-${item.dimension}-reason`"
+                >
+                  {{ t(`readiness.reasons.${item.reason}`, item.params ?? {}) }}
                 </p>
               </div>
               <div class="flex items-center gap-2 shrink-0">
@@ -259,8 +275,9 @@ async function recheckAll(): Promise<void> {
                 </span>
                 <button
                   type="button"
+                  :data-testid="`wizard-summary-goto-${item.dimension}`"
                   class="px-2.5 py-1.5 rounded-[8px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  @click="appStore.openModelsTab(item.targetTab)"
+                  @click="goToStep(item.dimension)"
                 >
                   {{ t('readiness.gateAction') }}
                 </button>

@@ -48,13 +48,17 @@ onMounted(async () => {
 
 onUnmounted(() => {
   appStore.disposeEventListeners();
+  configStore.disposeDownloadListener();
 });
 </script>
 
 <template>
   <div class="h-screen w-screen flex overflow-hidden bg-app text-ink">
+    <!-- The wizard owns the whole window: the workspace is unmounted so keyboard focus can never
+         tab into controls hidden behind the overlay. -->
     <OnboardingWizard v-if="appStore.showOnboardingWizard" />
 
+    <template v-else>
     <SidebarNav />
 
     <main class="flex-1 min-w-0 flex flex-col overflow-hidden">
@@ -110,5 +114,6 @@ onUnmounted(() => {
         <TaskDetailView v-else-if="appStore.activeView === 'task-detail'" />
       </div>
     </main>
+    </template>
   </div>
 </template>

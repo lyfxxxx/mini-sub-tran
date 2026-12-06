@@ -175,6 +175,18 @@ function resolveLlmModel(settings: AppSettings, provider: LlmProviderDto): strin
   return provider.models.length === 1 ? provider.models[0].id : '';
 }
 
+/**
+ * A locally hosted model (Ollama, LM Studio, llama.cpp, …) needs no API key: the endpoint is on the
+ * user's own machine, so the key check must not block it behind `missing / apiKey`.
+ */
+export function isLocallyFreeModel(provider: LlmProviderDto, modelId: string): boolean {
+  const wanted = modelId.trim();
+  if (!wanted) {
+    return false;
+  }
+  return provider.models.some((model) => model.id === wanted && model.is_local_free);
+}
+
 interface CloudReadinessParams {
   dimension: 'asr' | 'llm';
   kind: 'asr' | 'llm';
@@ -338,7 +350,9 @@ export function evaluateReadiness(input: ReadinessInput): ReadinessSnapshot {
       kind: 'llm',
       provider,
       model: provider ? resolveLlmModel(settings, provider) : '',
-      hasKey: Boolean(provider?.has_api_key),
+      hasKey:
+        Boolean(provider?.has_api_key) ||
+        (provider ? isLocallyFreeModel(provider, resolveLlmModel(settings, provider)) : false),
       settings,
       testingIds,
       failedErrors,

@@ -656,7 +656,8 @@
       "large-v3": {
         "title": "旗艦精翻版",
         "desc": "適合高難度口音與專業精翻"
-      }
+      },
+      "chooseLocalFile": "選擇本機 .bin 檔案"
     },
     "proxyContext": {
       "sharedHint": "與雲端 ASR、文字模型共用同一全域代理",

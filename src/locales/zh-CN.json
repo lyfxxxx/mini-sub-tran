@@ -656,7 +656,8 @@
       "large-v3": {
         "title": "旗舰精翻档",
         "desc": "适合高难度口音与专业精翻"
-      }
+      },
+      "chooseLocalFile": "选择本地 .bin 文件"
     },
     "proxyContext": {
       "sharedHint": "与云端 ASR、文本模型共享同一全局代理",

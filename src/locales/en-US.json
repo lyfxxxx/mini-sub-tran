@@ -656,7 +656,8 @@
       "large-v3": {
         "title": "Flagship precision",
         "desc": "For difficult accents and professional translation"
-      }
+      },
+      "chooseLocalFile": "Choose a local .bin file"
     },
     "proxyContext": {
       "sharedHint": "Shares one global proxy with cloud ASR and the text model",

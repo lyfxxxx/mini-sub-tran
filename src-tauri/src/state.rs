@@ -50,7 +50,8 @@ impl AppState {
             Arc::clone(&secrets),
             settings.cloud_concurrency,
             emit,
-        );
+        )
+        .with_assets_dir(assets_dir.clone());
 
         Ok(Self {
             app_data_dir,
