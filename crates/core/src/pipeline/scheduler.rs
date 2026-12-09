@@ -684,8 +684,9 @@ mod tests {
         }
 
         let ass = fs::read_to_string(&out).unwrap();
+        let expected_style_prefix = format!("Style: Primary,{},64,", style.primary.font_name);
         assert!(
-            ass.contains("Style: Primary,Microsoft YaHei,64,"),
+            ass.contains(&expected_style_prefix),
             "exported ASS ignored the requested style: {ass}"
         );
         // #FACC15 -> ASS &HBBGGRR

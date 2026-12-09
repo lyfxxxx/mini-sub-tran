@@ -89,7 +89,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install ffmpeg
+          INSTALL_DIR="$RUNNER_TEMP/ffmpeg-ci"
+          mkdir -p "$INSTALL_DIR/dl"
+          if curl -fsSL --retry 3 --retry-delay 5 -o "$INSTALL_DIR/dl/ffmpeg.zip" \
+               "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" && \
+             curl -fsSL --retry 3 --retry-delay 5 -o "$INSTALL_DIR/dl/ffprobe.zip" \
+               "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip"; then
+            unzip -q -o "$INSTALL_DIR/dl/ffmpeg.zip" -d "$INSTALL_DIR/dl/ffmpeg"
+            unzip -q -o "$INSTALL_DIR/dl/ffprobe.zip" -d "$INSTALL_DIR/dl/ffprobe"
+            cp "$(find "$INSTALL_DIR/dl/ffmpeg" -type f -name 'ffmpeg' | head -n 1)" "$INSTALL_DIR/ffmpeg"
+            cp "$(find "$INSTALL_DIR/dl/ffprobe" -type f -name 'ffprobe' | head -n 1)" "$INSTALL_DIR/ffprobe"
+            xattr -cr "$INSTALL_DIR" || true
+            chmod 0755 "$INSTALL_DIR/ffmpeg" "$INSTALL_DIR/ffprobe"
+            export PATH="$INSTALL_DIR:$PATH"
+            printf '%s\n' "$INSTALL_DIR" >> "$GITHUB_PATH"
+          else
+            brew install ffmpeg-full
+            FFMPEG_BIN_DIR="$(brew --prefix ffmpeg-full)/bin"
+            export PATH="$FFMPEG_BIN_DIR:$PATH"
+            printf '%s\n' "$FFMPEG_BIN_DIR" >> "$GITHUB_PATH"
+          fi
           command -v ffmpeg
           command -v ffprobe
           ffmpeg -version

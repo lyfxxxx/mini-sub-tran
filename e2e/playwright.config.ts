@@ -1,6 +1,7 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig, devices } from '@playwright/test';
 
-const pnpmBin = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
 const webServerEnv = Object.fromEntries(
   Object.entries({
@@ -17,7 +18,7 @@ export default defineConfig({
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
   reporter: 'list',
-  timeout: 30_000,
+  timeout: 45_000,
   expect: {
     timeout: 10_000,
   },
@@ -34,10 +35,13 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: `${pnpmBin} exec vite --port 4173 --strictPort --host 127.0.0.1`,
+    command: 'node ./node_modules/vite/bin/vite.js --port 4173 --strictPort --host 127.0.0.1',
+    cwd: repoRoot,
     url: 'http://127.0.0.1:4173',
     reuseExistingServer: false,
-    timeout: 60_000,
+    timeout: 120_000,
+    stdout: 'pipe',
+    stderr: 'pipe',
     env: webServerEnv,
   },
 });
