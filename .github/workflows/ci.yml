@@ -128,15 +128,30 @@ jobs:
           $extractDir = Join-Path $installRoot "extract"
           New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
 
-          $primaryUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl.zip"
-          $fallbackUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          $urls = @(
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          )
 
-          try {
-            Invoke-WebRequest -Uri $primaryUrl -OutFile $zipPath -UseBasicParsing
+          $downloaded = $false
+          foreach ($url in $urls) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+                $downloaded = $true
+                break
+              }
+              catch {
+                Write-Warning "Windows FFmpeg download failed ($url, attempt $attempt/3): $($_.Exception.Message)"
+                if ($attempt -lt 3) {
+                  Start-Sleep -Seconds 5
+                }
+              }
+            }
+            if ($downloaded) { break }
           }
-          catch {
-            Write-Warning "Primary BtbN Windows FFmpeg download failed ($($_.Exception.Message)); falling back to gyan.dev"
-            Invoke-WebRequest -Uri $fallbackUrl -OutFile $zipPath -UseBasicParsing
+          if (-not $downloaded) {
+            throw "Failed to download Windows FFmpeg from all candidate URLs"
           }
 
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
