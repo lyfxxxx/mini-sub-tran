@@ -212,11 +212,21 @@ function checkThemeCss(resolvedRoot, violations) {
   }
 }
 
+function normalizeRootDir(rootDir) {
+  const raw = String(rootDir ?? process.cwd());
+  const direct = path.resolve(raw);
+  if (fs.existsSync(direct) || !raw.includes('\\')) {
+    return direct;
+  }
+  const slashCandidate = path.resolve(raw.replace(/\\/g, '/'));
+  return fs.existsSync(slashCandidate) ? slashCandidate : direct;
+}
+
 /**
  * Runs G3-UI static source checks (`UI-Q1` through `UI-Q6`) under `rootDir`.
  */
 export function runUiStandardsCheck(rootDir = process.cwd()) {
-  const resolvedRoot = path.resolve(rootDir);
+  const resolvedRoot = normalizeRootDir(rootDir);
   const violations = [];
 
   checkThemeCss(resolvedRoot, violations);
