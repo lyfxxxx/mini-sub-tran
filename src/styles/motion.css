@@ -62,7 +62,13 @@
    ========================================================================= */
 
 .interactive-press {
-  transition: transform var(--dur-normal) var(--ease-spring-snappy);
+  transition:
+    transform var(--dur-normal) var(--ease-spring-snappy),
+    background-color var(--dur-fast) var(--ease-out-expo),
+    border-color var(--dur-fast) var(--ease-out-expo),
+    color var(--dur-fast) var(--ease-out-expo),
+    box-shadow var(--dur-fast) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-out-expo);
 }
 
 .interactive-press:active:not(:disabled) {
@@ -72,7 +78,13 @@
 }
 
 .interactive-press-sm {
-  transition: transform var(--dur-normal) var(--ease-spring-snappy);
+  transition:
+    transform var(--dur-normal) var(--ease-spring-snappy),
+    background-color var(--dur-fast) var(--ease-out-expo),
+    border-color var(--dur-fast) var(--ease-out-expo),
+    color var(--dur-fast) var(--ease-out-expo),
+    box-shadow var(--dur-fast) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-out-expo);
 }
 
 .interactive-press-sm:active:not(:disabled) {
@@ -388,8 +400,8 @@ body.is-resizing .progress-track-scale {
 .wizard-forward-leave-active,
 .wizard-back-leave-active {
   transition:
-    transform 140ms var(--ease-out-expo),
-    opacity 140ms var(--ease-out-expo);
+    transform 100ms var(--ease-out-expo),
+    opacity 100ms var(--ease-out-expo);
 }
 
 .wizard-forward-enter-from {

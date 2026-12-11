@@ -2974,3 +2974,94 @@ describe('Readiness review fixes: asset state, model switching and primary-butto
     wrapper.unmount();
   });
 });
+
+describe('Motion system Task 3: shell, sidebar, and new-task micro-interactions', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('sidebar keeps config above history after a batch collapse and pulses only running dots', async () => {
+    const appStore = useAppStore();
+    appStore.history = [
+      {
+        id: 'run-1',
+        title: 'running.mp4',
+        status: 'running',
+        target_language: 'zh-CN',
+        source_language: 'en',
+        batch_id: 'batch-a',
+        batch_name: 'Batch A',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'done-1',
+        title: 'done.mp4',
+        status: 'completed',
+        target_language: 'zh-CN',
+        source_language: 'en',
+        batch_id: 'batch-a',
+        batch_name: 'Batch A',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const wrapper = mount(SidebarNav);
+
+    // Running status must use the restrained ambient pulse, not Tailwind's animate-pulse.
+    const runningDot = wrapper.get('[data-testid="history-task-run-1"] span.rounded-full');
+    expect(runningDot.classes()).toContain('animate-status-pulse');
+    expect(runningDot.classes()).not.toContain('animate-pulse');
+    const doneDot = wrapper.get('[data-testid="history-task-done-1"] span.rounded-full');
+    expect(doneDot.classes()).not.toContain('animate-status-pulse');
+
+    // The accordion exposes its state instead of ripping the subtree out.
+    const accordion = wrapper.get('.accordion-content');
+    expect(accordion.attributes('data-open')).toBe('true');
+    await wrapper.get('[data-testid="toggle-batch-batch-a"]').trigger('click');
+    expect(wrapper.get('.accordion-content').attributes('data-open')).toBe('false');
+    expect(wrapper.get('.accordion-content').attributes('data-open')).not.toBe(undefined);
+
+    // Collapsing history must never reorder the pinned configuration section.
+    const configSection = wrapper.get('[data-testid="nav-config-section"]').element;
+    const historySection = wrapper.get('[data-testid="nav-history-section"]').element;
+    expect(configSection.compareDocumentPosition(historySection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    wrapper.unmount();
+  });
+
+  it('sticky cost total is a single parseable text node rendered through NumericTick', async () => {
+    const mock = createMockApiClient();
+    setApiClient(mock);
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(NewTaskView);
+    await flushPromises();
+
+    const fileInput = wrapper.get('[data-testid="media-file-input"]');
+    const sampleFile = new File(['mock-video-bytes'], 'demo_lecture.mp4', { type: 'video/mp4' });
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [sampleFile],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
+    await flushPromises();
+
+    const total = wrapper.get('[data-testid="cost-total-range"]');
+    const el = total.element as HTMLElement;
+    expect(el.childNodes).toHaveLength(1);
+    expect(el.childNodes[0].nodeType).toBe(Node.TEXT_NODE);
+    expect(el.classList.contains('tabular-nums')).toBe(true);
+
+    const parsed = parseDisplayedCostRange(el.textContent ?? '');
+    expect(parsed.max).toBeGreaterThan(0);
+    expect(parsed.min).toBeGreaterThan(0);
+    wrapper.unmount();
+  });
+});

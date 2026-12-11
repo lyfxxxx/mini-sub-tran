@@ -215,3 +215,41 @@ describe('first-run onboarding & returning-user behaviour', () => {
     expect(wrapper.findAll('.btn-accent')).toHaveLength(1);
   });
 });
+
+describe('wizard motion: clipped step slides and immediate unmount', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('clips step slides horizontally and removes the wizard synchronously after finishing', async () => {
+    const { appStore } = await bootstrap('fresh');
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const wizard = wrapper.find('[data-testid="onboarding-wizard"]');
+    expect(wizard.exists()).toBe(true);
+    // The transition wrapper must clip X so directional slides never overflow 1024×680.
+    expect(wrapper.find('[data-testid="onboarding-wizard"] .overflow-x-hidden').exists()).toBe(
+      true,
+    );
+
+    for (let i = 0; i < 4; i += 1) {
+      await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
+      await flushPromises();
+    }
+    expect(wrapper.find('[data-testid="wizard-finish-btn"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="wizard-finish-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(appStore.showOnboardingWizard).toBe(false);
+    expect(wrapper.findAll('[data-testid="onboarding-wizard"]')).toHaveLength(0);
+    expect(wrapper.find('[data-testid="nav-new-task"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+});

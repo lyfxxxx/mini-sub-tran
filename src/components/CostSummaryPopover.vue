@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { ChevronDown, ChevronUp, Coins } from 'lucide-vue-next';
+import AccordionPanel from '@/components/AccordionPanel.vue';
+import NumericTick from '@/components/NumericTick.vue';
 import type { PipelineNode, StepCostSummary, TaskCostSummary } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
 import {
@@ -47,6 +49,58 @@ const allStepsLocalFree = computed(() => {
     return false;
   }
   return props.summary.steps.every((s) => s.price_state.kind === 'local_free');
+});
+
+/** Flattened total so `NumericTick` keeps a single text node (gate 2 parses it). */
+const costTotalRangeText = computed(() => {
+  const summary = props.summary;
+  if (!summary) {
+    return t('cost.noData');
+  }
+  if (summary.totals_by_currency.length > 0) {
+    return summary.totals_by_currency
+      .map((amt) => {
+        if (summary.stage === 'final' || amt.actual_spent > 0) {
+          const actual = formatCurrency(amt.actual_spent, amt.currency);
+          if (amt.estimated_max > 0) {
+            return `${actual} + ${t('cost.estimatedRange', {
+              min: formatCurrency(amt.estimated_min, amt.currency),
+              max: formatCurrency(amt.estimated_max, amt.currency),
+            })}`;
+          }
+          return actual;
+        }
+        return t('cost.estimatedRange', {
+          min: formatCurrency(amt.estimated_min, amt.currency),
+          max: formatCurrency(amt.estimated_max, amt.currency),
+        });
+      })
+      .join(' + ');
+  }
+  if (summary.has_unconfigured_pricing) {
+    return t('cost.unconfigured');
+  }
+  return t('cost.localFree');
+});
+
+const costTotalTokensText = computed(() => {
+  const summary = props.summary;
+  if (!summary) {
+    return '';
+  }
+  if (actualTotalTokens.value > 0) {
+    const reasoning = summary.total_usage.reasoning_tokens
+      ? ` · ${t('cost.reasoningTokens', { count: formatTokenCount(summary.total_usage.reasoning_tokens) })}`
+      : '';
+    return `${formatTokenCount(actualTotalTokens.value)} tokens${reasoning}`;
+  }
+  if (estimatedTokens.value.max > 0) {
+    return t('cost.tokenRange', {
+      min: formatTokenCount(estimatedTokens.value.min),
+      max: formatTokenCount(estimatedTokens.value.max),
+    });
+  }
+  return '';
 });
 
 function stepDisplayName(step: StepCostSummary): string {
@@ -122,63 +176,18 @@ function formatStepTokens(step: StepCostSummary): string | null {
         </div>
 
         <div v-if="summary" class="flex flex-wrap items-baseline gap-3 pt-1">
-          <div data-testid="cost-total-range" class="text-lg font-semibold tabular-nums text-ink">
-            <template v-if="summary.totals_by_currency.length > 0">
-              <span
-                v-for="(amt, idx) in summary.totals_by_currency"
-                :key="amt.currency"
-                class="inline-flex items-baseline gap-2"
-              >
-                <span v-if="idx > 0" class="text-ink-muted text-sm">+</span>
-                <template v-if="summary.stage === 'final' || amt.actual_spent > 0">
-                  {{ formatCurrency(amt.actual_spent, amt.currency) }}
-                  <span
-                    v-if="amt.estimated_max > 0"
-                    class="text-xs font-normal text-ink-secondary"
-                  >
-                    + {{ t('cost.estimatedRange', { min: formatCurrency(amt.estimated_min, amt.currency), max: formatCurrency(amt.estimated_max, amt.currency) }) }}
-                  </span>
-                </template>
-                <template v-else>
-                  {{
-                    t('cost.estimatedRange', {
-                      min: formatCurrency(amt.estimated_min, amt.currency),
-                      max: formatCurrency(amt.estimated_max, amt.currency),
-                    })
-                  }}
-                </template>
-              </span>
-            </template>
-            <template v-else-if="summary.has_unconfigured_pricing">
-              {{ t('cost.unconfigured') }}
-            </template>
-            <template v-else>
-              {{ t('cost.localFree') }}
-            </template>
-          </div>
+          <NumericTick
+            data-testid="cost-total-range"
+            :value="costTotalRangeText"
+            class="text-lg font-semibold tabular-nums text-ink"
+          />
 
-          <span
-            v-if="actualTotalTokens > 0"
+          <NumericTick
+            v-if="costTotalTokensText"
             data-testid="cost-total-tokens"
+            :value="costTotalTokensText"
             class="text-xs text-ink-secondary tabular-nums"
-          >
-            {{ formatTokenCount(actualTotalTokens) }} tokens
-            <template v-if="summary.total_usage.reasoning_tokens">
-              · {{ t('cost.reasoningTokens', { count: formatTokenCount(summary.total_usage.reasoning_tokens) }) }}
-            </template>
-          </span>
-          <span
-            v-else-if="estimatedTokens.max > 0"
-            data-testid="cost-total-tokens"
-            class="text-xs text-ink-secondary tabular-nums"
-          >
-            {{
-              t('cost.tokenRange', {
-                min: formatTokenCount(estimatedTokens.min),
-                max: formatTokenCount(estimatedTokens.max),
-              })
-            }}
-          </span>
+          />
 
           <span
             v-if="summary.overall_cache_hit_rate !== null"
@@ -215,10 +224,8 @@ function formatStepTokens(step: StepCostSummary): string | null {
       </button>
     </div>
 
-    <div
-      v-if="summary && expanded && summary.steps.length > 0"
-      class="pt-2 border-t border-hairline space-y-1.5"
-    >
+    <AccordionPanel v-if="summary && summary.steps.length > 0" :open="expanded">
+      <div class="pt-2 border-t border-hairline space-y-1.5">
       <div
         v-for="step in summary.steps"
         :key="step.node_id"
@@ -253,6 +260,7 @@ function formatStepTokens(step: StepCostSummary): string | null {
           </span>
         </div>
       </div>
-    </div>
+      </div>
+    </AccordionPanel>
   </div>
 </template>

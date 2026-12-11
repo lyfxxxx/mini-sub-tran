@@ -83,14 +83,16 @@ function onCustomInput(event: Event): void {
       <option :value="CUSTOM_SENTINEL">{{ t('newTask.customLanguage') }}</option>
     </select>
 
-    <input
-      v-if="isCustomSelected"
-      :data-testid="customInputTestId"
-      type="text"
-      :value="customValue"
-      :placeholder="t('languages.customPlaceholder')"
-      class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-      @input="onCustomInput"
-    />
+    <Transition name="list-item">
+      <input
+        v-if="isCustomSelected"
+        :data-testid="customInputTestId"
+        type="text"
+        :value="customValue"
+        :placeholder="t('languages.customPlaceholder')"
+        class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+        @input="onCustomInput"
+      />
+    </Transition>
   </div>
 </template>

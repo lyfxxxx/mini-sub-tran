@@ -26,6 +26,7 @@ import type {
   TaskCostSummary,
   WorkflowSnapshot,
 } from '@/bindings';
+import NumericTick from '@/components/NumericTick.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import { SUPPORTED_MAJOR_LANGUAGES, useI18n } from '@/composables/useI18n';
@@ -76,7 +77,7 @@ function readinessDotClass(status: ReadinessStatus): string {
     case 'ready':
       return 'bg-emerald-500';
     case 'checking':
-      return 'bg-sky-500 animate-pulse';
+      return 'bg-sky-500 animate-status-pulse';
     case 'failed':
       return 'bg-rose-500';
     case 'optional':
@@ -470,6 +471,55 @@ const estimatedTokenRange = computed(() =>
   costSummary.value ? sumEstimatedTokens(costSummary.value) : null,
 );
 
+/**
+ * Single-string rendering of the sticky-bar total so `NumericTick` can keep the
+ * one-text-node contract while `gate 2` still parses the amount with a regex.
+ */
+const costTotalRangeText = computed(() => {
+  const summary = costSummary.value;
+  if (!summary) {
+    return t('cost.noData');
+  }
+  if (summary.totals_by_currency.length > 0) {
+    return summary.totals_by_currency
+      .map((amt) => {
+        if (summary.stage === 'final' || amt.actual_spent > 0) {
+          const actual = formatCurrency(amt.actual_spent, amt.currency);
+          if (amt.estimated_max > 0) {
+            return `${actual} + ${t('cost.estimatedRange', {
+              min: formatCurrency(amt.estimated_min, amt.currency),
+              max: formatCurrency(amt.estimated_max, amt.currency),
+            })}`;
+          }
+          return actual;
+        }
+        return t('cost.estimatedRange', {
+          min: formatCurrency(amt.estimated_min, amt.currency),
+          max: formatCurrency(amt.estimated_max, amt.currency),
+        });
+      })
+      .join(' + ');
+  }
+  if (summary.has_unconfigured_pricing) {
+    return t('cost.unconfigured');
+  }
+  return t('cost.localFree');
+});
+
+const costTotalTokensText = computed(() => {
+  if (actualTotalTokens.value > 0) {
+    return `${formatTokenCount(actualTotalTokens.value)} tokens`;
+  }
+  const range = estimatedTokenRange.value;
+  if (range) {
+    return t('cost.tokenRange', {
+      min: formatTokenCount(range.min),
+      max: formatTokenCount(range.max),
+    });
+  }
+  return '';
+});
+
 function isConfigurableNode(node: PipelineNode): boolean {
   return node.kind === 'smart_split' || node.kind === 'llm_transform';
 }
@@ -749,8 +799,8 @@ async function startTasks(): Promise<void> {
         <!-- Card 1: media files (persistent outer dropzone) -->
         <section
           data-testid="media-dropzone"
-          class="rounded-card transition-colors"
-          :class="dragOver ? 'border-accent ring-2 ring-accent' : ''"
+          class="rounded-card transition-[transform,border-color] duration-fast ease-spring-snappy"
+          :class="dragOver ? 'border-accent ring-2 ring-accent scale-[0.992]' : ''"
           @dragenter.prevent="dragOver = true"
           @dragover.prevent="dragOver = true"
           @dragleave.prevent="dragOver = false"
@@ -1076,32 +1126,12 @@ async function startTasks(): Promise<void> {
       <div class="stage-inner h-full flex items-center justify-between gap-4">
         <div data-testid="new-task-cost-summary" class="min-w-0">
           <div class="flex items-center gap-2.5 min-w-0">
-            <span
+            <NumericTick
               v-if="costSummary"
               data-testid="cost-total-range"
-              class="text-[17px] font-semibold tabular-nums text-ink truncate"
-            >
-              <template v-if="costSummary.totals_by_currency.length > 0">
-                <span v-for="(amt, idx) in costSummary.totals_by_currency" :key="amt.currency">
-                  <span v-if="idx > 0" class="text-ink-muted text-sm"> + </span>
-                  <template v-if="costSummary.stage === 'final' || amt.actual_spent > 0">
-                    {{ formatCurrency(amt.actual_spent, amt.currency) }}
-                    <span v-if="amt.estimated_max > 0" class="text-xs font-normal text-ink-secondary">
-                      + {{ t('cost.estimatedRange', { min: formatCurrency(amt.estimated_min, amt.currency), max: formatCurrency(amt.estimated_max, amt.currency) }) }}
-                    </span>
-                  </template>
-                  <template v-else>
-                    {{ t('cost.estimatedRange', { min: formatCurrency(amt.estimated_min, amt.currency), max: formatCurrency(amt.estimated_max, amt.currency) }) }}
-                  </template>
-                </span>
-              </template>
-              <template v-else-if="costSummary.has_unconfigured_pricing">
-                {{ t('cost.unconfigured') }}
-              </template>
-              <template v-else>
-                {{ t('cost.localFree') }}
-              </template>
-            </span>
+              :value="costTotalRangeText"
+              class="text-[17px] font-semibold tabular-nums text-ink truncate block"
+            />
             <span v-else class="text-sm text-ink-muted truncate">{{ t('cost.noData') }}</span>
 
             <span
@@ -1118,20 +1148,10 @@ async function startTasks(): Promise<void> {
 
           <div
             v-if="costSummary && (actualTotalTokens > 0 || (estimatedTokenRange?.max ?? 0) > 0)"
-            class="text-xs text-ink-muted tabular-nums mt-0.5 truncate"
+            class="text-xs text-ink-muted tabular-nums mt-0.5 truncate block"
             data-testid="cost-total-tokens"
           >
-            <template v-if="actualTotalTokens > 0">
-              {{ formatTokenCount(actualTotalTokens) }} tokens
-            </template>
-            <template v-else-if="estimatedTokenRange">
-              {{
-                t('cost.tokenRange', {
-                  min: formatTokenCount(estimatedTokenRange.min),
-                  max: formatTokenCount(estimatedTokenRange.max),
-                })
-              }}
-            </template>
+            <NumericTick :value="costTotalTokensText" />
           </div>
         </div>
 
