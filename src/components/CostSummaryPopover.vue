@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { ChevronDown, ChevronUp, Coins } from 'lucide-vue-next';
+import { ChevronRight, Coins } from 'lucide-vue-next';
 import AccordionPanel from '@/components/AccordionPanel.vue';
 import NumericTick from '@/components/NumericTick.vue';
 import type { PipelineNode, StepCostSummary, TaskCostSummary } from '@/bindings';
@@ -213,14 +213,15 @@ function formatStepTokens(step: StepCostSummary): string | null {
         v-if="summary && summary.steps.length > 0"
         type="button"
         data-testid="cost-breakdown-toggle"
+        :data-open="expanded ? 'true' : 'false'"
+        :aria-expanded="expanded"
         class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[10px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-surface-muted hover:text-ink shrink-0"
         @click="expanded = !expanded"
       >
         <span>
           {{ expanded ? t('newTask.estimatedCostCollapse') : t('newTask.estimatedCostExpand') }}
         </span>
-        <ChevronUp v-if="expanded" class="w-3.5 h-3.5" />
-        <ChevronDown v-else class="w-3.5 h-3.5" />
+        <ChevronRight class="w-3.5 h-3.5 chevron-rotate" />
       </button>
     </div>
 

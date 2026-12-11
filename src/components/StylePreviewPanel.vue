@@ -214,10 +214,7 @@ onActivated(() => {
 onBeforeUnmount(() => {
   stageResizeObserver?.disconnect();
   stageResizeObserver = null;
-  if (previousFrameTimer !== null) {
-    clearTimeout(previousFrameTimer);
-    previousFrameTimer = null;
-  }
+  teardownPreviousFrame();
 });
 
 /** Real source resolution with width-only / height-only fallbacks and a safe default. */
@@ -472,22 +469,46 @@ const displayedFrameUrl = computed(
 const holdCompareLive = ref(false);
 const preciseFrameActive = computed(() => Boolean(precisePreviewUrl.value));
 
-/** Kept for exactly one fade so the outgoing frame never exposes the dark canvas. */
+/**
+ * Outgoing frame keeps painting on top for exactly one fade so the opaque swap never
+ * exposes the dark canvas. `previousFrameFading` only flips after a paint, otherwise the
+ * browser would collapse `opacity-100 -> opacity-0` into a single style and skip the fade.
+ */
 const previousFrameUrl = ref<string | null>(null);
+const previousFrameFading = ref(false);
+/** Fade length doubles as the teardown delay: precise libass frames settle slower. */
+const previousFrameFadeMs = computed(() => (preciseFrameActive.value ? 200 : 160));
 let previousFrameTimer: ReturnType<typeof setTimeout> | null = null;
+let previousFrameRaf: number | null = null;
+
+function teardownPreviousFrame(): void {
+  if (previousFrameTimer !== null) {
+    clearTimeout(previousFrameTimer);
+    previousFrameTimer = null;
+  }
+  if (previousFrameRaf !== null) {
+    cancelAnimationFrame(previousFrameRaf);
+    previousFrameRaf = null;
+  }
+}
 
 watch(displayedFrameUrl, (next, prev) => {
   if (!next || !prev || next === prev) {
     return;
   }
+  teardownPreviousFrame();
   previousFrameUrl.value = prev;
-  if (previousFrameTimer !== null) {
-    clearTimeout(previousFrameTimer);
-  }
+  previousFrameFading.value = false;
+  const fade = previousFrameFadeMs.value;
+  previousFrameRaf = requestAnimationFrame(() => {
+    previousFrameRaf = null;
+    previousFrameFading.value = true;
+  });
   previousFrameTimer = setTimeout(() => {
     previousFrameTimer = null;
     previousFrameUrl.value = null;
-  }, 160);
+    previousFrameFading.value = false;
+  }, fade);
 });
 
 const showLiveOverlay = computed(
@@ -1063,14 +1084,15 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                 class="relative overflow-hidden rounded-lg bg-[#0f172a] border border-black/20 shadow-md shrink-0 select-none"
                 :style="canvasStyle"
               >
-                <!-- Previous frame fades out under the new one: an opaque swap would flash black. -->
+                <!-- Outgoing frame sits ABOVE the incoming one and fades out: an opaque swap flashes black. -->
                 <img
                   v-if="previousFrameUrl"
                   :src="previousFrameUrl"
                   alt=""
                   aria-hidden="true"
-                  class="absolute inset-0 w-full h-full object-cover opacity-0 transition-opacity ease-out-expo pointer-events-none"
-                  :class="preciseFrameActive ? 'duration-[180ms]' : 'duration-[140ms]'">
+                  class="absolute inset-0 z-[1] h-full w-full object-cover pointer-events-none transition-opacity ease-out-expo"
+                  :class="previousFrameFading ? 'opacity-0' : 'opacity-100'"
+                  :style="{ transitionDuration: `${previousFrameFadeMs}ms` }"
                 />
                 <img
                   v-if="displayedFrameUrl"
@@ -1083,7 +1105,7 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                 <div
                   v-if="showLiveOverlay"
                   data-testid="preview-subtitle-overlay"
-                  class="absolute inset-0 flex flex-col pointer-events-none"
+                  class="absolute inset-0 z-[2] flex flex-col pointer-events-none"
                   :class="overlayAlignClass"
                   :style="overlayContainerStyle"
                 >

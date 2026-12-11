@@ -282,9 +282,11 @@ test.describe('UX runtime gates', () => {
     // A dock reset toast is the cheapest way to reach the dock without destructive actions.
     const dockResizer = page.locator('.dock-resizer');
     await expect(dockResizer).toBeVisible();
+    // `aside:first` would hit SidebarNav, so the dock is targeted by its own hook.
+    const dockAside = page.getByTestId('resizable-right-dock');
+    await expect(dockAside).toBeVisible();
     // 1:1 drag: the inline width is never transitioned, so a pointermove lands immediately.
-    const aside = page.locator('aside').first();
-    const asideProps = await aside.evaluate((el) => {
+    const asideProps = await dockAside.evaluate((el) => {
       const style = getComputedStyle(el);
       return { property: style.transitionProperty, duration: style.transitionDuration };
     });
@@ -292,13 +294,15 @@ test.describe('UX runtime gates', () => {
     expect(parseDurationList(asideProps.duration)).toBe(0);
 
     await dockResizer.dispatchEvent('pointerdown', { pointerId: 1, isPrimary: true, button: 0 });
-    const whileResizing = await aside.evaluate((el) => ({
+    await expect(dockAside).toHaveClass(/dock-no-motion/);
+    const whileResizing = await dockAside.evaluate((el) => ({
       duration: getComputedStyle(el).transitionDuration,
       animation: getComputedStyle(el).animationDuration,
     }));
     expect(parseDurationList(whileResizing.duration)).toBe(0);
     expect(parseDurationList(whileResizing.animation)).toBe(0);
     await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 })));
+    await expect(dockAside).not.toHaveClass(/dock-no-motion/);
 
     // proofread-overwrite-modal needs a manual proofread edit, otherwise the rerun is silent.
     await page.getByTestId('tab-proofread').click();

@@ -392,7 +392,7 @@ async function clearAllCache(): Promise<void> {
                   :data-testid="`accent-preset-${preset.id}`"
                   :aria-label="t(preset.nameKey)"
                   :title="t(preset.nameKey)"
-                  class="w-7 h-7 rounded-full flex items-center justify-center border-2 transition-transform duration-smooth ease-spring-pop hover:scale-105 shrink-0 interactive-press-sm"
+                  class="w-7 h-7 rounded-full flex items-center justify-center border-2 hover:scale-105 shrink-0 interactive-press-sm"
                   :style="{
                     backgroundColor: preset.hex,
                     borderColor:

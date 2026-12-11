@@ -128,14 +128,28 @@
    3. Step completion check mark (SVG stroke draw)
    ========================================================================= */
 
+/*
+ * The check mark is inserted with `v-if`, so a transition would never run on first paint.
+ * A keyframed stroke draw fires on insert, and `both` holds the hidden state during the
+ * 60ms stagger and the final state afterwards (reduced motion clamps it to 0.01ms).
+ */
 .check-path {
   stroke-dasharray: 24;
   stroke-dashoffset: 24;
-  transition: stroke-dashoffset var(--dur-normal) var(--ease-out-expo) 60ms;
 }
 
 [data-checked='true'] .check-path {
   stroke-dashoffset: 0;
+  animation: check-draw var(--dur-normal) var(--ease-out-expo) 60ms both;
+}
+
+@keyframes check-draw {
+  0% {
+    stroke-dashoffset: 24;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
 }
 
 /* =========================================================================
@@ -262,6 +276,23 @@
   background-color: var(--bg-surface);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-tab);
+  transition:
+    transform var(--dur-fast) var(--ease-spring-snappy),
+    border-color var(--dur-fast) var(--ease-out-expo);
+}
+
+.range-native:hover::-moz-range-thumb {
+  border-color: var(--accent);
+}
+
+.range-native:active::-moz-range-thumb {
+  transform: scale(1.12);
+  border-color: var(--accent);
+}
+
+.range-native:focus-visible::-moz-range-thumb {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* =========================================================================
@@ -288,9 +319,10 @@
    ========================================================================= */
 
 /* 8.1 modal — mask 150ms opacity, panel 200ms spring (<= 220ms M-Q5 budget) */
+/* Mask and panel share one 200ms budget (< M-Q5 220ms) so the panel is never cut short. */
 .modal-enter-active,
 .modal-leave-active {
-  transition: opacity var(--dur-fast) var(--ease-out-expo);
+  transition: opacity 200ms var(--ease-out-expo);
 }
 
 .modal-enter-from,
@@ -454,12 +486,15 @@ body.is-resizing .progress-track-scale {
   animation: check-pop 260ms var(--ease-spring-pop);
 }
 
+/* Onboarding wizard step circles: plays once when the step flips to completed. */
+[data-completed='true'].step-complete-pop {
+  animation: check-pop 260ms var(--ease-spring-pop);
+}
+
+/* Two stages only: the spring curve itself supplies the single overshoot. */
 @keyframes check-pop {
   0% {
     transform: scale(0.82);
-  }
-  60% {
-    transform: scale(1.04);
   }
   100% {
     transform: scale(1);

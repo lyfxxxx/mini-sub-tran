@@ -179,13 +179,14 @@ async function recheckAll(): Promise<void> {
             class="flex items-center gap-1.5"
           >
             <span
-              class="w-5 h-5 rounded-full inline-flex items-center justify-center text-xs font-semibold border transition-transform duration-smooth ease-spring-pop"
+              class="w-5 h-5 rounded-full inline-flex items-center justify-center text-xs font-semibold border"
               :data-completed="index < stepIndex ? 'true' : 'false'"
-              :class="
+              :class="[
+                index < stepIndex ? 'step-complete-pop' : '',
                 index <= stepIndex
                   ? 'bg-active-bg text-ink border-accent'
-                  : 'bg-surface-muted text-ink-muted border-hairline'
-              "
+                  : 'bg-surface-muted text-ink-muted border-hairline',
+              ]"
             >
               {{ index + 1 }}
             </span>

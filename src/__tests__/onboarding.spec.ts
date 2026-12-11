@@ -253,3 +253,41 @@ describe('wizard motion: clipped step slides and immediate unmount', () => {
     wrapper.unmount();
   });
 });
+
+describe('wizard step circles play the completion pop exactly once', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('marks only completed steps with the one-shot pop class', async () => {
+    await bootstrap('fresh');
+    const wrapper = mount(OnboardingWizard);
+    await flushPromises();
+
+    const completedCount = () =>
+      wrapper.findAll("[data-completed='true']").length;
+    const popCount = () => wrapper.findAll("[data-completed='true'].step-complete-pop").length;
+
+    // Step 1 is active, nothing is completed yet.
+    expect(completedCount()).toBe(0);
+    expect(popCount()).toBe(0);
+
+    await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
+    await flushPromises();
+
+    // Exactly the first circle is now completed and carries the animation hook.
+    expect(completedCount()).toBe(1);
+    expect(popCount()).toBe(1);
+    expect(wrapper.findAll("[data-completed='true']")[0].classes()).toContain('step-complete-pop');
+    // No leftover transform transition on the circle.
+    expect(wrapper.findAll("[data-completed='true']")[0].classes()).not.toContain(
+      'transition-transform',
+    );
+    wrapper.unmount();
+  });
+});

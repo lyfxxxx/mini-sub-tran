@@ -64,6 +64,17 @@ function freezeTimer(): void {
   remainingMs.value = Math.max(0, remainingMs.value - (Date.now() - startedAt));
 }
 
+/**
+ * Dismissing while hovered unmounts the banner without a `mouseleave`/`focusout`,
+ * so the pause flags must be cleared explicitly — otherwise `armTimer()` would skip
+ * every later toast and nothing would auto-dismiss again.
+ */
+function resetPauseState(): void {
+  hovered.value = false;
+  focused.value = false;
+  paused = false;
+}
+
 function syncPauseState(): void {
   const shouldPause = hovered.value || focused.value;
   if (shouldPause && !paused) {
@@ -89,6 +100,7 @@ function setFocused(value: boolean): void {
 
 function handleClose(): void {
   clearDismissTimer();
+  resetPauseState();
   remainingMs.value = 0;
   emit('close');
 }
@@ -96,6 +108,10 @@ function handleClose(): void {
 watch(
   [() => props.message, () => props.durationMs],
   ([msg, duration]) => {
+    if (!msg) {
+      // A cleared message is the other path that removes the element without a leave event.
+      resetPauseState();
+    }
     remainingMs.value = msg && duration > 0 ? duration : 0;
     armTimer();
   },

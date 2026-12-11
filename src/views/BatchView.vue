@@ -463,7 +463,7 @@ async function submitBatchExport(): Promise<void> {
                   :data-testid="`batch-row-${item.id}`"
                   class="transition-[background-color] duration-fast ease-out-expo"
                   :class="isSelected(item.id) ? 'bg-active-bg/50' : ''"
-                >>
+                >
                   <td>
                     <input
                       :data-testid="`batch-select-${item.id}`"

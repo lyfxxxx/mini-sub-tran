@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { nextTick } from 'vue';
 import { mount } from '@vue/test-utils';
 import AccordionPanel from '@/components/AccordionPanel.vue';
@@ -187,6 +190,31 @@ describe('M-Q4 shared motion primitives', () => {
       expect(wrapper.emitted('close')).toHaveLength(1);
     });
 
+    it('clears the pause state when a hovered toast is dismissed so the next toast still auto-closes', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const wrapper = mount(ToastBanner, { props: { message: 'First', durationMs: 2500 } });
+      const banner = wrapper.get('[role="status"]');
+
+      // Hover freezes the countdown for good...
+      await banner.trigger('mouseenter');
+      vi.advanceTimersByTime(60_000);
+      expect(wrapper.emitted('close')).toBeUndefined();
+
+      // ...and manual dismissal removes the node without ever firing mouseleave.
+      await banner.get('button').trigger('click');
+      expect(wrapper.emitted('close')).toHaveLength(1);
+
+      // Parent reacts to `close` by clearing the message, then shows a brand-new toast.
+      await wrapper.setProps({ message: null });
+      expect(wrapper.find('[role="status"]').exists()).toBe(false);
+      await wrapper.setProps({ message: 'Second', durationMs: 2500 });
+
+      vi.advanceTimersByTime(2499);
+      expect(wrapper.emitted('close')).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(wrapper.emitted('close')).toHaveLength(2);
+    });
+
     it('pauses on focusin and resumes on focusout', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       const wrapper = mount(ToastBanner, { props: { message: 'Saved', durationMs: 2500 } });
@@ -201,5 +229,76 @@ describe('M-Q4 shared motion primitives', () => {
       vi.advanceTimersByTime(2000);
       expect(wrapper.emitted('close')).toHaveLength(1);
     });
+  });
+});
+
+describe('M-Q1 motion.css contracts (review fixes)', () => {
+  const motionCss = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'styles', 'motion.css'),
+    'utf8',
+  );
+
+  /** Extracts a rule block by its exact selector prefix, honouring nested braces. */
+  function blockOf(selector: string): string {
+    const start = motionCss.indexOf(selector);
+    expect(start, `missing rule ${selector}`).toBeGreaterThanOrEqual(0);
+    const open = motionCss.indexOf('{', start);
+    let depth = 0;
+    for (let i = open; i < motionCss.length; i += 1) {
+      if (motionCss[i] === '{') depth += 1;
+      if (motionCss[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return motionCss.slice(open, i + 1);
+      }
+    }
+    throw new Error(`unbalanced rule ${selector}`);
+  }
+
+  it('keeps the modal mask on the same 200ms budget as the panel spring', () => {
+    const mask = blockOf('.modal-enter-active,\n.modal-leave-active');
+    expect(mask).toContain('opacity 200ms');
+
+    const panel = blockOf('.modal-enter-active .clarity-panel');
+    expect(panel).toContain('transform 200ms');
+  });
+
+  it('draws the completion check with keyframes so it fires on insert', () => {
+    const checked = blockOf("[data-checked='true'] .check-path");
+    expect(checked).toContain('animation: check-draw');
+    expect(checked).toContain('both');
+
+    const keyframes = blockOf('@keyframes check-draw');
+    expect(keyframes).toContain('stroke-dashoffset: 24');
+    expect(keyframes).toContain('stroke-dashoffset: 0');
+    // A transition can never run on an element inserted with v-if.
+    expect(blockOf('.check-path')).not.toContain('transition:');
+  });
+
+  it('lets the spring curve own the single overshoot instead of a manual keyframe', () => {
+    const pop = blockOf('@keyframes check-pop');
+    expect(pop).toContain('scale(0.82)');
+    expect(pop).toContain('scale(1)');
+    expect(pop).not.toContain('60%');
+    expect(pop).not.toContain('1.04');
+  });
+
+  it('binds the wizard step completion pop to data-completed', () => {
+    const rule = blockOf("[data-completed='true'].step-complete-pop");
+    expect(rule).toContain('animation: check-pop');
+  });
+
+  it('gives the Firefox range thumb the same interaction states as WebKit', () => {
+    const thumb = blockOf('.range-native::-moz-range-thumb');
+    expect(thumb).toContain('transition:');
+    for (const state of ['hover', 'active', 'focus-visible']) {
+      expect(
+        motionCss,
+        `missing .range-native:${state}::-moz-range-thumb`,
+      ).toContain(`.range-native:${state}::-moz-range-thumb`);
+    }
+  });
+
+  it('never reintroduces a catch-all transition', () => {
+    expect(motionCss).not.toMatch(/transition\s*:\s*all\b/);
   });
 });

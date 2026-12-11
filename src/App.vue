@@ -98,16 +98,15 @@ onUnmounted(() => {
         </div>
       </Transition>
 
-      <Transition name="toast-slide">
-        <div v-if="noticeMessage" class="mx-6 mt-4 shrink-0" data-testid="global-notice">
-          <ToastBanner
-            :message="noticeMessage"
-            :tone="appStore.notice?.tone ?? 'info'"
-            :duration-ms="6000"
-            @close="appStore.dismissNotice()"
-          />
-        </div>
-      </Transition>
+      <!-- ToastBanner owns the slide transition; attrs land on the banner itself. -->
+      <ToastBanner
+        class="mx-6 mt-4 shrink-0"
+        data-testid="global-notice"
+        :message="noticeMessage"
+        :tone="appStore.notice?.tone ?? 'info'"
+        :duration-ms="6000"
+        @close="appStore.dismissNotice()"
+      />
 
       <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
         <NewTaskView v-if="appStore.activeView === 'new-task'" />

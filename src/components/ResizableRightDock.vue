@@ -104,6 +104,7 @@ defineExpose({
   <Transition name="dock-panel">
     <aside
       v-if="open"
+      data-testid="resizable-right-dock"
       class="relative h-full shrink-0 bg-surface border-l border-hairline flex flex-col min-h-0 overflow-hidden"
       :class="dock.isResizing.value ? 'dock-no-motion' : ''"
       :style="{ width: `${dock.width.value}px` }"
@@ -127,16 +128,19 @@ defineExpose({
         <slot name="footer" />
       </div>
 
-      <Transition name="toast-slide">
-        <div
-          v-if="resetToastVisible"
-          role="status"
-          data-testid="dock-reset-width-toast"
-          class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-[8px] bg-ink text-app text-xs font-medium shadow-clarity"
-        >
-          {{ t('dock.resetWidthToast') }}
-        </div>
-      </Transition>
+      <!-- Flex wrapper owns centring so the slide transition's transform stays uncontested. -->
+      <div class="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+        <Transition name="toast-slide">
+          <div
+            v-if="resetToastVisible"
+            role="status"
+            data-testid="dock-reset-width-toast"
+            class="px-3 py-1.5 rounded-[8px] bg-ink text-app text-xs font-medium shadow-clarity"
+          >
+            {{ t('dock.resetWidthToast') }}
+          </div>
+        </Transition>
+      </div>
     </aside>
   </Transition>
 </template>

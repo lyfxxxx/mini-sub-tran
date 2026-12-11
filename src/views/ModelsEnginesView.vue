@@ -37,7 +37,7 @@ watch(
 /** Semantic dot per dimension; never a solid `var(--accent)` fill (UI-Q5). */
 const DOT_CLASSES: Record<ReadinessStatus, string> = {
   ready: 'bg-emerald-500',
-  checking: 'bg-sky-500 animate-pulse',
+  checking: 'bg-sky-500 animate-status-pulse',
   unverified: 'bg-amber-500',
   failed: 'bg-rose-500',
   missing: 'bg-amber-500',

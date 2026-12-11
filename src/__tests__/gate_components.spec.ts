@@ -3282,3 +3282,160 @@ describe('Motion system Task 5: darkroom, batch, modular config, and settings po
     settings.unmount();
   });
 });
+
+describe('Motion system review fixes: template integrity and layer choreography', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('style preview renders no stray tag fragments and keeps one frame node', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+    const cues = taskStore.activeProofreadDoc?.doc.cues ?? [];
+
+    const wrapper = mount(StylePreviewPanel, {
+      props: { task: taskStore.activeTaskDetail!.task, cues },
+    });
+    await flushPromises();
+
+    // A stray `>` after `:class="..."` used to leak a literal `/>` text node into the canvas.
+    expect(wrapper.text()).not.toContain('/>');
+    expect(wrapper.findAll('[data-testid="preview-frame-img"]')).toHaveLength(1);
+
+    // The overlay must sit above the z-[1] fading layer so subtitles are never covered.
+    const overlay = wrapper.find('[data-testid="preview-subtitle-overlay"]');
+    if (overlay.exists()) {
+      expect(overlay.classes()).toContain('z-[2]');
+    }
+    wrapper.unmount();
+  });
+
+  it('cross-fades the outgoing frame above the incoming one and tears it down after the fade', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+    const cues = taskStore.activeProofreadDoc?.doc.cues ?? [];
+    expect(cues.length).toBeGreaterThan(1);
+
+    const wrapper = mount(StylePreviewPanel, {
+      props: { task: taskStore.activeTaskDetail!.task, cues },
+    });
+    await flushPromises();
+
+    const firstSrc = wrapper.get('[data-testid="preview-frame-img"]').attributes('src');
+    await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+    await flushPromises();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const canvas = wrapper.get('[data-testid="style-preview-stage"]').element;
+    const fading = canvas.querySelectorAll('img.z-\\[1\\]');
+    expect(fading).toHaveLength(1);
+    // The outgoing layer must start opaque and fade out — never start at opacity-0.
+    expect(fading[0].className).toContain('opacity-0');
+    expect(fading[0].className).toContain('transition-opacity');
+    expect((fading[0] as HTMLElement).style.transitionDuration).toBe('160ms');
+    expect(wrapper.get('[data-testid="preview-frame-img"]').attributes('src')).not.toBe(firstSrc);
+
+    // ...and it must be gone once the fade plus its teardown delay elapsed.
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(wrapper.get('[data-testid="style-preview-stage"]').element.querySelectorAll('img.z-\\[1\\]'))
+      .toHaveLength(0);
+    wrapper.unmount();
+  });
+
+  it('batch rows render no stray `>` fragment', async () => {
+    setApiClient(createMockApiClient());
+    const appStore = useAppStore();
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const preset = configStore.workflowPresets[1];
+    const created = await apiClient.createTasks(
+      [
+        {
+          source_media_path: '/mock/media/tpl_clip.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: preset.id,
+            preset_name: preset.name,
+            nodes: cloneData(preset.nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'Template Clip',
+        },
+      ],
+      'Template Batch',
+      true,
+    );
+    await appStore.refreshHistory();
+    appStore.openBatch(created.batch_id!);
+
+    const wrapper = mount(BatchView);
+    await flushPromises();
+
+    const row = wrapper.get(`[data-testid="batch-row-${created.task_ids[0]}"]`);
+    expect(row.text()).not.toContain('>');
+    expect(row.text()).toContain('Template Clip');
+    wrapper.unmount();
+  });
+
+  it('dock reset toast centres through a flex wrapper instead of a transform', async () => {
+    const wrapper = mount(ResizableRightDock, {
+      props: { storageKey: 'dock-review-width', open: true, defaultWidth: 390 },
+      slots: { default: '<div />' },
+    });
+    await nextTick();
+
+    await wrapper.get('.dock-resizer').trigger('dblclick');
+    await flushPromises();
+
+    const toast = wrapper.get('[data-testid="dock-reset-width-toast"]');
+    expect(toast.classes()).not.toContain('-translate-x-1/2');
+    expect(toast.classes()).not.toContain('left-1/2');
+    // The wrapper owns the centring so `toast-slide` translateY is not contested.
+    // (`closest` skips VTU's transition stub, which wraps the node in tests.)
+    expect(toast.element.closest('.justify-center')).not.toBeNull();
+    wrapper.unmount();
+  });
+
+  it('models view never falls back to Tailwind animate-pulse', async () => {
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(ModelsEnginesView);
+    await flushPromises();
+    expect(wrapper.html()).not.toContain('animate-pulse');
+    wrapper.unmount();
+  });
+
+  it('global notice is the banner itself, with no extra slide wrapper', async () => {
+    const mock = setApiClient(createMockApiClient());
+    const appStore = useAppStore();
+    const configStore = useConfigStore();
+    await appStore.refreshHistory();
+    await configStore.bootstrapConfig();
+    void mock;
+
+    appStore.notice = { key: 'taskDetail.gpuFallbackToast', tone: 'warning' };
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const notice = wrapper.get('[data-testid="global-notice"]');
+    // Attrs land on the banner node, so the hook and the status element are the same node.
+    expect(notice.attributes('role')).toBe('status');
+    expect(notice.classes()).toContain('mx-6');
+    wrapper.unmount();
+  });
+});
