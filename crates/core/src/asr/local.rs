@@ -875,7 +875,10 @@ mod tests {
             engine.vulkan_bin,
             Some(PathBuf::from("/opt/whisper/bin/cuda/whisper-cli.exe"))
         );
-        assert_eq!(engine.cpu_bin, PathBuf::from("/opt/whisper/bin/cuda/whisper-cli.exe"));
+        assert_eq!(
+            engine.cpu_bin,
+            PathBuf::from("/opt/whisper/bin/cuda/whisper-cli.exe")
+        );
         assert_eq!(engine.backend_label.as_deref(), Some("cuda"));
 
         // A binary that lives under a `cpu` directory must not be treated as accelerated.

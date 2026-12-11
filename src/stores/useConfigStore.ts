@@ -1,24 +1,55 @@
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
-import { apiClient } from '@/api/client';
+import { apiClient, CoreClientError, type UnsubscribeFn } from '@/api/client';
 import type {
   AppSettings,
   AsrProviderDto,
   CacheStatsDto,
+  DownloadableAssetDto,
+  DownloadPhase,
+  DownloadProgressEvent,
   EngineStatusDto,
+  ImportAssetResultDto,
   LlmProviderDto,
+  NetworkRegionDto,
   ProviderTestResult,
   SaveProviderRequest,
   SubtitleStyleTemplate,
   SystemFont,
   TestProviderRequest,
+  VerifiedProviderRecord,
   WorkflowPreset,
 } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
 import { useTheme } from '@/composables/useTheme';
+import { useAppStore } from '@/stores/useAppStore';
+import {
+  computeProviderFingerprint,
+  evaluateReadiness,
+  normalizeBaseUrl,
+  normalizeProxyUrl,
+  providerFingerprintKey,
+  type ReadinessSnapshot,
+} from '@/utils/readiness';
 import { cloneData } from '@/utils/workflow';
 
-function defaultSettingsFallback(): AppSettings {
+/** Per-asset download progress mirrored from `download-progress-event`. */
+/** Result of a connectivity probe: the raw result plus whether it describes the saved provider. */
+export interface ProviderProbeOutcome {
+  result: ProviderTestResult;
+  /** `false` means the probe covered an unsaved draft and nothing was persisted. */
+  persisted: boolean;
+}
+
+export interface DownloadState {
+  assetId: string;
+  phase: DownloadPhase;
+  downloadedBytes: number;
+  totalBytes: number;
+  error: string | null;
+}
+
+export function defaultSettingsFallback(): AppSettings {
   return {
     ui_language: 'system',
     default_target_language: 'zh-CN',
@@ -46,6 +77,9 @@ function defaultSettingsFallback(): AppSettings {
     proxy_url: null,
     usd_to_cny_rate: null,
     minimize_to_tray_on_close: true,
+    onboarding_completed: false,
+    llm_skip_mode: false,
+    verified_provider_fingerprints: {},
   };
 }
 
@@ -58,13 +92,33 @@ export const useConfigStore = defineStore('config', () => {
   const engineStatus = ref<EngineStatusDto | null>(null);
   const systemFonts = ref<SystemFont[]>([]);
   const cacheStats = ref<CacheStatsDto | null>(null);
+  const downloadCatalog = ref<DownloadableAssetDto[]>([]);
+  const activeDownloads = ref<Record<string, DownloadState>>({});
+  const networkRegion = ref<NetworkRegionDto | null>(null);
+  const testingProviderIds = ref<Record<string, boolean>>({});
+  const providerTestErrors = ref<Record<string, string>>({});
   const loading = ref(false);
+  const bootstrapped = ref(false);
 
   const { applyTheme } = useTheme();
   const { setUiLanguage } = useI18n();
 
   let settingsSaveChain: Promise<void> = Promise.resolve();
   let settingsSaveSeq = 0;
+  let downloadUnsubscribe: UnsubscribeFn | null = null;
+
+  const readiness = computed<ReadinessSnapshot>(() =>
+    evaluateReadiness({
+      settings: settings.value,
+      engineStatus: engineStatus.value,
+      providers: {
+        llm_providers: llmProviders.value,
+        asr_providers: asrProviders.value,
+      },
+      testingIds: testingProviderIds.value,
+      failedErrors: providerTestErrors.value,
+    }),
+  );
 
   function syncThemeAndLocale(target: AppSettings): void {
     applyTheme(target.theme_mode, target.accent_color);
@@ -92,6 +146,11 @@ export const useConfigStore = defineStore('config', () => {
       });
     settingsSaveChain = op;
     return op;
+  }
+
+  /** Persists a partial settings patch on top of the current snapshot. */
+  async function patchSettings(patch: Partial<AppSettings>): Promise<void> {
+    await saveSettings({ ...settings.value, ...patch });
   }
 
   async function loadWorkflowPresets(): Promise<WorkflowPreset[]> {
@@ -141,6 +200,11 @@ export const useConfigStore = defineStore('config', () => {
     return engineStatus.value;
   }
 
+  async function loadDownloadCatalog(): Promise<DownloadableAssetDto[]> {
+    downloadCatalog.value = await apiClient.listDownloadableAssets();
+    return downloadCatalog.value;
+  }
+
   async function loadSystemFonts(): Promise<SystemFont[]> {
     systemFonts.value = await apiClient.listSystemFonts();
     return systemFonts.value;
@@ -156,26 +220,388 @@ export const useConfigStore = defineStore('config', () => {
     return cacheStats.value;
   }
 
+  function handleDownloadProgress(ev: DownloadProgressEvent): void {
+    activeDownloads.value = {
+      ...activeDownloads.value,
+      [ev.asset_id]: {
+        assetId: ev.asset_id,
+        phase: ev.phase,
+        downloadedBytes: ev.downloaded_bytes,
+        totalBytes: ev.total_bytes,
+        error: ev.error?.error_code ?? null,
+      },
+    };
+
+    if (ev.phase === 'completed') {
+      void Promise.all([refreshEngineStatus(), loadSettings(), loadDownloadCatalog()]).catch(
+        () => undefined,
+      );
+    }
+  }
+
+  /** Starts (or resumes) one catalog asset download and tracks its phases. */
+  async function startAssetDownload(assetId: string): Promise<void> {
+    const entry = downloadCatalog.value.find((item) => item.id === assetId);
+    activeDownloads.value = {
+      ...activeDownloads.value,
+      [assetId]: {
+        assetId,
+        phase: 'downloading',
+        downloadedBytes: entry?.partial_bytes ?? 0,
+        totalBytes: entry?.size_bytes ?? 0,
+        error: null,
+      },
+    };
+    try {
+      await apiClient.downloadAsset({ asset_id: assetId });
+    } catch (err) {
+      const code = err instanceof CoreClientError ? err.errorCode : 'other';
+      const existing = activeDownloads.value[assetId];
+      activeDownloads.value = {
+        ...activeDownloads.value,
+        [assetId]: {
+          assetId,
+          phase: code === 'cancelled' ? 'paused' : 'failed',
+          downloadedBytes: existing?.downloadedBytes ?? 0,
+          totalBytes: existing?.totalBytes ?? 0,
+          error: code === 'cancelled' ? null : code,
+        },
+      };
+      if (code !== 'cancelled') {
+        throw err;
+      }
+    }
+  }
+
+  async function pauseAssetDownload(assetId: string): Promise<void> {
+    await apiClient.pauseAssetDownload(assetId);
+  }
+
+  async function importLocalAssetWithStatus(
+    assetKind: string,
+    sourcePath: string,
+  ): Promise<ImportAssetResultDto> {
+    const result = await apiClient.importLocalAsset(assetKind, sourcePath);
+    engineStatus.value = result.engine_status;
+    await loadSettings();
+    return result;
+  }
+
+  /** The saved model id that identifies a provider's active model for fingerprinting. */
+  function savedModelFor(kind: 'asr' | 'llm', providerId: string): string {
+    if (kind === 'asr') {
+      return asrProviders.value.find((p) => p.id === providerId)?.model ?? '';
+    }
+    const provider = llmProviders.value.find((p) => p.id === providerId);
+    if (!provider) {
+      return '';
+    }
+    return (
+      settings.value.default_llm_model_id ??
+      provider.default_model_id ??
+      (provider.models.length === 1 ? provider.models[0].id : '')
+    );
+  }
+
+  /**
+   * True when the probe request describes exactly the persisted configuration (same endpoint,
+   * model, stored key and already-saved proxy). Only then may the result be recorded as the
+   * verification of the saved provider.
+   */
+  function probeMatchesSaved(request: TestProviderRequest, kind: 'asr' | 'llm'): boolean {
+    const providerId = request.provider_id?.trim() ?? '';
+    if (!providerId) {
+      return false;
+    }
+    const saved =
+      kind === 'asr'
+        ? asrProviders.value.find((p) => p.id === providerId)
+        : llmProviders.value.find((p) => p.id === providerId);
+    if (!saved) {
+      return false;
+    }
+    if (request.api_key?.trim()) {
+      // A freshly typed key only becomes comparable once the backend stores its fingerprint.
+      return false;
+    }
+    const draftProxy = normalizeProxyUrl(
+      request.proxy_url === undefined ? settings.value.proxy_url : request.proxy_url,
+    );
+    return (
+      normalizeBaseUrl(request.base_url) === normalizeBaseUrl(saved.base_url) &&
+      request.model.trim() === savedModelFor(kind, providerId).trim() &&
+      draftProxy === normalizeProxyUrl(settings.value.proxy_url)
+    );
+  }
+
+  /**
+   * Runs a connectivity probe.
+   *
+   * The verification fingerprint is written **only** when the probe describes the persisted
+   * provider; an unsaved draft must never mark the stored config as verified. Callers get
+   * `persisted: false` in that case and are expected to remember the draft result locally, then
+   * call [`confirmProviderVerified`] right after they save the very same draft.
+   */
+  async function testAndPersistProvider(request: TestProviderRequest): Promise<ProviderProbeOutcome> {
+    const kind = request.kind;
+    const providerId = request.provider_id?.trim() ?? '';
+    const storageKey = providerId ? providerFingerprintKey(kind, providerId) : '';
+
+    if (storageKey) {
+      testingProviderIds.value = { ...testingProviderIds.value, [storageKey]: true };
+      const clearedErrors = { ...providerTestErrors.value };
+      delete clearedErrors[storageKey];
+      providerTestErrors.value = clearedErrors;
+    }
+
+    try {
+      const result = await apiClient.testProviderConnection(request);
+      const persisted = Boolean(storageKey) && probeMatchesSaved(request, kind);
+      if (persisted) {
+        const fingerprint = computeProviderFingerprint({
+          kind,
+          providerId,
+          baseUrl: savedBaseUrl(kind, providerId) || request.base_url,
+          model: savedModelFor(kind, providerId) || request.model,
+          apiKeyFingerprint: savedKeyFingerprint(kind, providerId),
+          draftApiKey: '',
+          proxyUrl: settings.value.proxy_url,
+        });
+        await saveSettings({
+          ...settings.value,
+          verified_provider_fingerprints: {
+            ...settings.value.verified_provider_fingerprints,
+            [storageKey]: {
+              fingerprint,
+              verified_at: new Date().toISOString(),
+              timestamp_granularity: result.timestamp_granularity ?? null,
+            },
+          },
+        });
+      }
+      return { result, persisted };
+    } catch (err) {
+      if (storageKey) {
+        providerTestErrors.value = {
+          ...providerTestErrors.value,
+          [storageKey]: err instanceof CoreClientError ? err.errorCode : 'other',
+        };
+      }
+      throw err;
+    } finally {
+      if (storageKey) {
+        const next = { ...testingProviderIds.value };
+        delete next[storageKey];
+        testingProviderIds.value = next;
+      }
+    }
+  }
+
+  /**
+   * Records a successful probe of a draft **after** that draft was saved.
+   *
+   * Uses the freshly persisted `api_key_fingerprint` returned by the backend, so the user never has
+   * to re-test just because the key was new. Components must call this only when the draft is
+   * unchanged since the probe.
+   */
+  async function confirmProviderVerified(
+    kind: 'asr' | 'llm',
+    providerId: string,
+    timestampGranularity: ProviderTestResult['timestamp_granularity'] = null,
+  ): Promise<void> {
+    const id = providerId.trim();
+    if (!id) {
+      return;
+    }
+    const baseUrl = savedBaseUrl(kind, id);
+    if (!baseUrl) {
+      return;
+    }
+    const storageKey = providerFingerprintKey(kind, id);
+    const fingerprint = computeProviderFingerprint({
+      kind,
+      providerId: id,
+      baseUrl,
+      model: savedModelFor(kind, id),
+      apiKeyFingerprint: savedKeyFingerprint(kind, id),
+      draftApiKey: '',
+      proxyUrl: settings.value.proxy_url,
+    });
+    await saveSettings({
+      ...settings.value,
+      verified_provider_fingerprints: {
+        ...settings.value.verified_provider_fingerprints,
+        [storageKey]: {
+          fingerprint,
+          verified_at: new Date().toISOString(),
+          timestamp_granularity: timestampGranularity,
+        },
+      },
+    });
+  }
+
+  function savedBaseUrl(kind: 'asr' | 'llm', providerId: string): string {
+    const saved =
+      kind === 'asr'
+        ? asrProviders.value.find((p) => p.id === providerId)
+        : llmProviders.value.find((p) => p.id === providerId);
+    return saved?.base_url ?? '';
+  }
+
+  function savedKeyFingerprint(kind: 'asr' | 'llm', providerId: string): string | null {
+    if (kind === 'asr') {
+      return asrProviders.value.find((p) => p.id === providerId)?.api_key_fingerprint ?? null;
+    }
+    return llmProviders.value.find((p) => p.id === providerId)?.api_key_fingerprint ?? null;
+  }
+
+  /** Re-probes every configured cloud provider (gate card / summary "re-check all"). */
+  async function verifyAllConfiguredCloud(): Promise<void> {
+    const probes: Promise<unknown>[] = [];
+
+    if (settings.value.active_asr_mode === 'cloud' && settings.value.active_cloud_asr_id) {
+      const provider = asrProviders.value.find(
+        (p) => p.id === settings.value.active_cloud_asr_id,
+      );
+      if (provider?.has_api_key) {
+        probes.push(
+          testAndPersistProvider({
+            kind: 'asr',
+            provider_id: provider.id,
+            base_url: provider.base_url,
+            model: provider.model,
+            api_key: null,
+            supports_thinking: null,
+          }).catch(() => undefined),
+        );
+      }
+    }
+
+    if (!settings.value.llm_skip_mode) {
+      const enabled = llmProviders.value.filter((p) => p.enabled && p.has_api_key);
+      const chosen =
+        enabled.find((p) => p.id === settings.value.default_llm_provider_id) ??
+        (enabled.length === 1 ? enabled[0] : null);
+      if (chosen) {
+        const model =
+          settings.value.default_llm_model_id ??
+          chosen.default_model_id ??
+          (chosen.models.length === 1 ? chosen.models[0].id : '');
+        probes.push(
+          testAndPersistProvider({
+            kind: 'llm',
+            provider_id: chosen.id,
+            base_url: chosen.base_url,
+            model,
+            api_key: null,
+            supports_thinking: null,
+          }).catch(() => undefined),
+        );
+      }
+    }
+
+    await Promise.all(probes);
+  }
+
+  /**
+   * Applies a detected China mirror preset only when the user never set one by hand.
+   */
+  async function applyDetectedMirrors(): Promise<void> {
+    const region = networkRegion.value;
+    if (!region || region.region !== 'cn') {
+      return;
+    }
+    const patch: Partial<AppSettings> = {};
+    if (!settings.value.github_mirror_prefix?.trim() && region.suggested_github_mirror) {
+      patch.github_mirror_prefix = region.suggested_github_mirror;
+    }
+    if (!settings.value.hf_mirror_base?.trim() && region.suggested_hf_mirror) {
+      patch.hf_mirror_base = region.suggested_hf_mirror;
+    }
+    if (Object.keys(patch).length > 0) {
+      await patchSettings(patch);
+    }
+  }
+
+  /**
+   * Bootstraps settings, engines, providers and the download catalog, then decides whether the
+   * first-run wizard is needed (returning users are never interrupted).
+   */
+  async function bootstrapConfig(): Promise<void> {
+    loading.value = true;
+    try {
+      const [loadedSettings, presetsDto, stylesDto, providersDto, engines, catalog] =
+        await Promise.all([
+          apiClient.getSettings(),
+          apiClient.listWorkflowPresets(),
+          apiClient.listStyleTemplates(),
+          apiClient.listProviders(),
+          apiClient.getEngineStatus(),
+          apiClient.listDownloadableAssets(),
+        ]);
+
+      settings.value = loadedSettings;
+      workflowPresets.value = presetsDto;
+      styleTemplates.value = stylesDto;
+      llmProviders.value = providersDto.llm_providers;
+      asrProviders.value = providersDto.asr_providers;
+      engineStatus.value = engines;
+      downloadCatalog.value = catalog;
+      syncThemeAndLocale(loadedSettings);
+      bootstrapped.value = true;
+
+      if (!downloadUnsubscribe) {
+        downloadUnsubscribe = await apiClient.onDownloadProgress(handleDownloadProgress);
+      }
+
+      void detectRegion();
+
+      const appStore = useAppStore();
+      const state = readiness.value;
+      if (loadedSettings.onboarding_completed) {
+        return;
+      }
+      // Returning users (already-ready environment or existing history) must never see the wizard.
+      if (state.allReady || appStore.history.length > 0) {
+        await saveSettings({ ...loadedSettings, onboarding_completed: true });
+        return;
+      }
+      appStore.openOnboardingWizard();
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  async function detectRegion(): Promise<void> {
+    try {
+      networkRegion.value = await apiClient.detectNetworkRegion();
+      await applyDetectedMirrors();
+    } catch {
+      // Silent by design: a failed probe must never surface an error banner on startup.
+    }
+  }
+
+  function disposeDownloadListener(): void {
+    downloadUnsubscribe?.();
+    downloadUnsubscribe = null;
+  }
+
   async function loadAll(): Promise<void> {
     loading.value = true;
     try {
-      const [
-        loadedSettings,
-        presets,
-        styles,
-        providersDto,
-        engines,
-        cache,
-      ] = await Promise.all([
-        apiClient.getSettings(),
-        apiClient.listWorkflowPresets(),
-        apiClient.listStyleTemplates(),
-        apiClient.listProviders(),
-        apiClient.getEngineStatus(),
-        apiClient.getCacheStats(),
-      ]);
+      const [loadedSettings, presets, styles, providersDto, engines, cache, catalog] =
+        await Promise.all([
+          apiClient.getSettings(),
+          apiClient.listWorkflowPresets(),
+          apiClient.listStyleTemplates(),
+          apiClient.listProviders(),
+          apiClient.getEngineStatus(),
+          apiClient.getCacheStats(),
+          apiClient.listDownloadableAssets(),
+        ]);
 
       settings.value = loadedSettings;
+      downloadCatalog.value = catalog;
       workflowPresets.value = presets;
       styleTemplates.value = styles;
       llmProviders.value = providersDto.llm_providers;
@@ -197,10 +623,18 @@ export const useConfigStore = defineStore('config', () => {
     engineStatus,
     systemFonts,
     cacheStats,
+    downloadCatalog,
+    activeDownloads,
+    networkRegion,
+    testingProviderIds,
+    providerTestErrors,
     loading,
+    bootstrapped,
+    readiness,
     loadAll,
     loadSettings,
     saveSettings,
+    patchSettings,
     loadWorkflowPresets,
     saveWorkflowPreset,
     deleteWorkflowPreset,
@@ -209,9 +643,20 @@ export const useConfigStore = defineStore('config', () => {
     loadProviders,
     saveProvider,
     testProviderConnection,
+    testAndPersistProvider,
+    confirmProviderVerified,
+    verifyAllConfiguredCloud,
     refreshEngineStatus,
+    loadDownloadCatalog,
+    startAssetDownload,
+    pauseAssetDownload,
+    importLocalAssetWithStatus,
     loadSystemFonts,
     refreshCacheStats,
     clearCache,
+    bootstrapConfig,
+    detectRegion,
+    applyDetectedMirrors,
+    disposeDownloadListener,
   };
 });

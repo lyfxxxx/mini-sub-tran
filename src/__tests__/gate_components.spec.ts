@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { nextTick } from 'vue';
+import { nextTick, reactive } from 'vue';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { apiClient, CoreClientError, resetApiClient, setApiClient } from '@/api/client';
@@ -29,7 +29,10 @@ import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import PipelineStepList from '@/components/PipelineStepList.vue';
 import ProofreadTable from '@/components/ProofreadTable.vue';
 import StylePreviewPanel from '@/components/StylePreviewPanel.vue';
-import LlmProvidersTab from '@/components/models/LlmProvidersTab.vue';
+import BaseEnginesModule from '@/components/config-modules/BaseEnginesModule.vue';
+import LlmConfigModule from '@/components/config-modules/LlmConfigModule.vue';
+import NodeParamsForm from '@/components/NodeParamsForm.vue';
+import AsrConfigModule from '@/components/config-modules/AsrConfigModule.vue';
 import NewTaskView from '@/views/NewTaskView.vue';
 import BatchView from '@/views/BatchView.vue';
 import ModelsEnginesView from '@/views/ModelsEnginesView.vue';
@@ -130,7 +133,10 @@ describe('Phase 3 Task 3 UI component gates', () => {
     const wrapper = mount(ModelsEnginesView);
     await flushPromises();
 
-    await wrapper.get('[data-testid="models-tab-cloud-asr"]').trigger('click');
+    await wrapper.get('[data-testid="models-tab-asr"]').trigger('click');
+    await nextTick();
+    await wrapper.get('[data-testid="asr-mode-cloud"]').trigger('click');
+    await flushPromises();
     await wrapper.get('[data-testid="asr-provider-name"]').setValue('SiliconFlow SenseVoice');
     await wrapper
       .get('[data-testid="asr-provider-base-url"]')
@@ -440,14 +446,20 @@ describe('Phase 3 Task 3 UI component gates', () => {
     const wrapper = mount(ModelsEnginesView);
     await flushPromises();
 
+    await wrapper.get('[data-testid="models-tab-llm"]').trigger('click');
+    await flushPromises();
+
     // New unsaved LLM provider must NOT display Set Global Default button
-    expect(wrapper.find('[data-testid="set-default-llm-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="use-default-llm-btn"]').exists()).toBe(true);
     await wrapper.get('[data-testid="add-llm-provider-btn"]').trigger('click');
     await flushPromises();
-    expect(wrapper.find('[data-testid="set-default-llm-btn"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="use-default-llm-btn"]').exists()).toBe(false);
 
     // Switch to Cloud ASR, trigger slow failing test, then switch to a new provider before it rejects
-    await wrapper.get('[data-testid="models-tab-cloud-asr"]').trigger('click');
+    await wrapper.get('[data-testid="models-tab-asr"]').trigger('click');
+    await nextTick();
+    await wrapper.get('[data-testid="asr-mode-cloud"]').trigger('click');
+    await flushPromises();
     await flushPromises();
     await wrapper.get('[data-testid="test-asr-btn"]').trigger('click');
     await wrapper.get('[data-testid="add-asr-provider-btn"]').trigger('click');
@@ -1754,13 +1766,22 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     await flushPromises();
 
     expect(wrapper.findComponent(WorkspaceHeader).exists()).toBe(true);
+    // Dependency order puts the engines tab first; the active tab must use a surface pill,
+    // never a solid accent fill (UI-Q5).
+    const activeTab = wrapper.get('[data-testid="models-tab-engines"]');
+    expect(activeTab.attributes('style') ?? '').not.toContain('var(--accent)');
+    expect(activeTab.classes()).toContain('bg-surface');
+    expect(activeTab.classes()).toContain('shadow-tab');
     const llmTab = wrapper.get('[data-testid="models-tab-llm"]');
-    expect(llmTab.attributes('style') ?? '').not.toContain('var(--accent)');
-    expect(llmTab.classes()).toContain('bg-surface');
-    expect(llmTab.classes()).toContain('shadow-tab');
+    expect(llmTab.attributes('aria-selected')).toBe('false');
 
-    await wrapper.get('[data-testid="models-tab-cloud-asr"]').trigger('click');
+    await wrapper.get('[data-testid="models-tab-asr"]').trigger('click');
     await nextTick();
+    await wrapper.get('[data-testid="asr-mode-cloud"]').trigger('click');
+    await flushPromises();
+    await nextTick();
+    // Switching the ASR mode persists `active_asr_mode`; nothing else may write settings yet.
+    const savesAfterModeSwitch = saveSettingsSpy.mock.calls.length;
 
     const setActiveLabel = useI18n().t('models.setActive');
     const setActiveButtons = wrapper
@@ -1770,7 +1791,7 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     expect(wrapper.find('[data-testid="set-active-asr-btn"]').exists()).toBe(false);
     expect(wrapper.text()).toContain(useI18n().t('models.emptyAsrProviders'));
     expect(wrapper.find('[data-testid="asr-provider-name"]').exists()).toBe(false);
-    expect(saveSettingsSpy).not.toHaveBeenCalled();
+    expect(saveSettingsSpy.mock.calls.length).toBe(savesAfterModeSwitch);
 
     await wrapper.get('[data-testid="add-asr-provider-btn"]').trigger('click');
     await nextTick();
@@ -1779,7 +1800,7 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     expect(wrapper.find('[data-testid="set-active-asr-btn"]').exists()).toBe(false);
   });
 
-  it('ModelsEnginesView engines tab renders localized encoder names, collapsible SHA-256, and zero mock-mode phrasing', async () => {
+  it('ModelsEnginesView engines tab renders localized encoders, download channel bar and import entry without any Whisper items', async () => {
     const base = createMockApiClient();
     setApiClient({
       ...base,
@@ -1805,12 +1826,16 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     expect(text).not.toContain('software_libx264');
     expect(text).not.toMatch(/模拟模式|mock mode/i);
 
-    const details = wrapper.find('details');
-    expect(details.exists()).toBe(true);
-    expect(details.text()).toContain(useI18n().t('models.advancedSha256'));
-    expect(details.find('[data-testid="asset-sha256-input"]').exists()).toBe(true);
-    expect(wrapper.find('[title="/mock/bin/ffmpeg"]').exists()).toBe(true);
-    expect(wrapper.find('[title="/mock/bin/ffprobe"]').exists()).toBe(true);
+    // Base engines tab is the public dependency: download channel bar + local import entry.
+    expect(wrapper.find('[data-testid="download-channel-bar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="import-ffmpeg-btn"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="ffmpeg-path"]').text()).toBe('/mock/bin/ffmpeg');
+    expect(wrapper.get('[data-testid="ffprobe-path"]').text()).toBe('/mock/bin/ffprobe');
+
+    // Whisper detection moved to the ASR module; the engines tab must stay media-only.
+    expect(wrapper.find('[data-testid="whisper-cli-card"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="whisper-model-card"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="download-whisper-cli-btn"]').exists()).toBe(false);
   });
 
   it('WorkflowPresetsView uses WorkspaceHeader, bg-active-bg selection, ToastBanner, and hides raw node.kind pills', async () => {
@@ -1860,24 +1885,21 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     const taskStore = useTaskStore();
     await configStore.loadAll();
 
-    // 1. ModelsEnginesView engines tab has single .btn-accent and reactive <details> toggle
+    // 1. ModelsEnginesView engines tab keeps a single .btn-accent (UI-Q9) and starts a download
     const modelsWrapper = mount(ModelsEnginesView);
     await flushPromises();
     await modelsWrapper.get('[data-testid="models-tab-engines"]').trigger('click');
     await nextTick();
 
     expect(modelsWrapper.findAll('.btn-accent')).toHaveLength(1);
-    const details = modelsWrapper.find('details');
-    (details.element as HTMLDetailsElement).open = true;
-    await details.trigger('toggle');
-    await modelsWrapper.get('[data-testid="asset-sha256-input"]').setValue('bad-sha');
-    await nextTick();
-    expect((details.element as HTMLDetailsElement).open).toBe(true);
+    expect(modelsWrapper.get('[data-testid="download-ffmpeg-btn"]').classes()).toContain(
+      'btn-accent',
+    );
 
     await modelsWrapper.get('[data-testid="download-ffmpeg-btn"]').trigger('click');
     await flushPromises();
-    expect(modelsWrapper.find('[data-testid="sha256-validation-error"]').exists()).toBe(true);
-    expect((details.element as HTMLDetailsElement).open).toBe(true);
+    // A completed mock download refreshes the engine status without adding another accent button.
+    expect(modelsWrapper.findAll('.btn-accent').length).toBeLessThanOrEqual(1);
 
     // 2. WorkflowPresetsView demotes create-preset-btn and localizes built-in descriptions
     const presetsWrapper = mount(WorkflowPresetsView);
@@ -2295,6 +2317,10 @@ describe('UX remediation Wave 3: three-part error banner, engine guidance and GP
     await wrapper.get('[data-testid="models-tab-engines"]').trigger('click');
     await flushPromises();
 
+    // The import dialog owns the archive guidance, mirroring the native picker flow.
+    await wrapper.get('[data-testid="import-ffmpeg-btn"]').trigger('click');
+    await nextTick();
+
     const guide = wrapper.get('[data-testid="engine-archive-guide"]');
     expect(guide.text()).toContain('.zip');
     expect(guide.text()).toContain('.bin');
@@ -2306,9 +2332,9 @@ describe('UX remediation Wave 3: three-part error banner, engine guidance and GP
       platform: 'Linux x86_64',
       clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
     });
-    await wrapper.get('[data-testid="local-asset-path-input"]').setValue('/opt/whisper-cli');
+    await wrapper.get('[data-testid="engine-import-path"]').setValue('/opt/whisper-cli');
 
-    await wrapper.get('[data-testid="local-asset-import-btn"]').trigger('click');
+    await wrapper.get('[data-testid="engine-import-confirm"]').trigger('click');
     await flushPromises();
 
     expect(importSpy).toHaveBeenCalled();
@@ -2705,8 +2731,9 @@ describe('Layout v2 code review regressions (dock scroll, meter tooltips, stale 
     expect(wrapper.findAll('[data-testid="duplicate-preset-btn"]')).toHaveLength(1);
 
     // P1-3: the fixed-stage guidance is an actionable button, not a decorative paragraph.
-    const asrRow = wrapper.get('[data-testid="preset-node-asr"]');
-    await asrRow.find('button').trigger('click');
+    // The ASR node now owns an override form, so `extract_audio` is the remaining fixed stage.
+    const extractRow = wrapper.get('[data-testid="preset-node-extract_audio"]');
+    await extractRow.find('button').trigger('click');
     await flushPromises();
 
     const guidance = wrapper.get('[data-testid="preset-fixed-stage-guidance"]');
@@ -2722,7 +2749,7 @@ describe('Layout v2 code review regressions (dock scroll, meter tooltips, stale 
     const configStore = useConfigStore();
     await configStore.loadAll();
 
-    const wrapper = mount(LlmProvidersTab);
+    const wrapper = mount(LlmConfigModule);
     await flushPromises();
 
     const defaultSelect = wrapper.get('[data-testid="llm-default-model-select"]');
@@ -2737,6 +2764,212 @@ describe('Layout v2 code review regressions (dock scroll, meter tooltips, stale 
     await wrapper.get('[data-testid="remove-llm-model-0"]').trigger('click');
     await flushPromises();
     expect((defaultSelect.element as HTMLSelectElement).value).toBe('');
+    wrapper.unmount();
+  });
+});
+
+describe('Readiness review fixes: asset state, model switching and primary-button styling', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('AsrConfigModule distinguishes installed, active and switchable large-v3 quantizations', async () => {
+    const base = createMockApiClient();
+    setApiClient({
+      ...base,
+      getEngineStatus: async () => ({
+        ...(await base.getEngineStatus()),
+        whisper_model_path: '/mock/models/ggml-large-v3-q5_0.bin',
+        whisper_model_name: 'large-v3',
+      }),
+      listDownloadableAssets: async () => {
+        const catalog = await base.listDownloadableAssets();
+        return catalog.map((asset) => {
+          if (asset.kind !== 'whisper_model') {
+            return asset;
+          }
+          if (asset.id === 'ggml-large-v3-q5_0' || asset.id === 'ggml-large-v3') {
+            // Both quantizations are downloaded; only q5_0 is active.
+            return { ...asset, already_installed: true };
+          }
+          return { ...asset, already_installed: false };
+        });
+      },
+    });
+
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+    configStore.settings.active_asr_mode = 'local';
+
+    const wrapper = mount(AsrConfigModule);
+    await flushPromises();
+
+    // Active quantization shows the "in use" state and offers no switch button.
+    expect(wrapper.find('[data-testid="active-whisper-tier-large-v3"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="activate-whisper-tier-large-v3"]').exists()).toBe(false);
+
+    // Switching the variant re-renders the fp16 row as installed-but-inactive with a switch action.
+    const fp16Toggle = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().trim() === 'FP16');
+    expect(fp16Toggle).toBeTruthy();
+    await fp16Toggle!.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="activate-whisper-tier-large-v3"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('activating an installed model re-resolves by exact asset id instead of reusing the old path', async () => {
+    const base = createMockApiClient();
+    setApiClient({
+      ...base,
+      getEngineStatus: async () => ({
+        ...(await base.getEngineStatus()),
+        whisper_model_path: '/mock/models/ggml-medium-q5_0.bin',
+        whisper_model_name: 'medium',
+      }),
+      listDownloadableAssets: async () => {
+        const catalog = await base.listDownloadableAssets();
+        return catalog.map((asset) =>
+          asset.kind === 'whisper_model' ? { ...asset, already_installed: true } : asset,
+        );
+      },
+    });
+
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+    const saveSpy = vi.spyOn(apiClient, 'saveSettings');
+
+    const wrapper = mount(AsrConfigModule);
+    await flushPromises();
+
+    await wrapper.get('[data-testid="activate-whisper-tier-base"]').trigger('click');
+    await flushPromises();
+
+    const saved = saveSpy.mock.calls.at(-1)?.[0];
+    expect(saved?.local_asr.model_name).toBe('ggml-base-q5_1');
+    expect(saved?.local_asr.model_path).toBeNull();
+    wrapper.unmount();
+  });
+
+  it('import source mode exposes a persistent local file picker button', async () => {
+    setApiClient(createMockApiClient());
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+    configStore.settings.active_asr_mode = 'local';
+
+    const wrapper = mount(AsrConfigModule);
+    await flushPromises();
+
+    await wrapper.get('[data-testid="whisper-source-import"]').trigger('click');
+    await flushPromises();
+
+    // Selecting the tab must not force a modal open; the picker stays available explicitly.
+    expect(wrapper.find('[data-testid="engine-import-modal"]').exists()).toBe(false);
+    const pick = wrapper.get('[data-testid="pick-whisper-model-btn"]');
+    await pick.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="engine-import-modal"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('primary download/save buttons never mix btn-accent with secondary surface styling', async () => {
+    setApiClient(createMockApiClient());
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const engines = mount(BaseEnginesModule, { props: { host: 'workbench' } });
+    await flushPromises();
+    const downloadBtn = engines.get('[data-testid="download-ffmpeg-btn"]');
+    expect(downloadBtn.classes()).toContain('btn-accent');
+    expect(downloadBtn.classes()).not.toContain('bg-surface-muted');
+    // The size hint inside the accent button must not hardcode a muted ink colour.
+    expect(downloadBtn.html()).not.toContain('text-ink-muted');
+    engines.unmount();
+
+    const asr = mount(AsrConfigModule, { props: { host: 'workbench' } });
+    await flushPromises();
+    await asr.get('[data-testid="asr-mode-cloud"]').trigger('click');
+    await flushPromises();
+    const saveAsr = asr.get('[data-testid="save-asr-btn"]');
+    expect(saveAsr.classes()).toContain('btn-accent');
+    expect(saveAsr.classes()).not.toContain('border-hairline');
+    asr.unmount();
+
+    // In the wizard host the same button degrades to a secondary style, never both.
+    const wizardAsr = mount(AsrConfigModule, { props: { host: 'wizard' } });
+    await flushPromises();
+    await wizardAsr.get('[data-testid="asr-mode-cloud"]').trigger('click');
+    await flushPromises();
+    const wizardSave = wizardAsr.get('[data-testid="save-asr-btn"]');
+    expect(wizardSave.classes()).not.toContain('btn-accent');
+    expect(wizardSave.classes()).toContain('bg-surface-muted');
+    wizardAsr.unmount();
+  });
+
+  it('NewTaskView surfaces a node-level ASR override in the pipeline preview subtitle', async () => {
+    setApiClient(createMockApiClient());
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+    // Global mode is local, but the selected preset pins the ASR step to cloud.
+    configStore.settings.active_asr_mode = 'local';
+    configStore.settings.llm_skip_mode = true;
+    configStore.workflowPresets = configStore.workflowPresets.map((preset) => {
+      if (preset.id !== 'preset-default') {
+        return preset;
+      }
+      return {
+        ...preset,
+        nodes: preset.nodes.map((node) =>
+          node.kind === 'asr'
+            ? {
+                ...node,
+                asr_config: {
+                  mode_override: 'cloud' as const,
+                  cloud_provider_id_override: 'groq-whisper',
+                  local_model_override: null,
+                },
+              }
+            : node,
+        ),
+      };
+    });
+
+    const wrapper = mount(NewTaskView);
+    await flushPromises();
+
+    const preview = wrapper.get('[data-testid="preview-node-asr"]');
+    expect(preview.text()).toContain(useI18n().t('newTask.asrCloudPaid'));
+    expect(preview.text()).not.toContain(useI18n().t('newTask.asrLocalFree'));
+    wrapper.unmount();
+  });
+
+  it('NodeParamsForm exposes the ASR override controls for an asr node', async () => {
+    setApiClient(createMockApiClient());
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    // The parent owns the node object in production, so the test must pass a reactive one too.
+    const asrNode = reactive(
+      cloneData(configStore.workflowPresets[0].nodes.find((n) => n.kind === 'asr')!),
+    );
+    const wrapper = mount(NodeParamsForm, { props: { node: asrNode } });
+    await flushPromises();
+
+    const select = wrapper.get('[data-testid="asr-override-select"]');
+    expect((select.element as HTMLSelectElement).value).toBe('global');
+    expect(wrapper.find('[data-testid="asr-override-provider-row"]').exists()).toBe(false);
+
+    await select.setValue('cloud');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="asr-override-provider"]').exists()).toBe(true);
+    // LLM-only fields must not appear on an ASR node.
+    expect(wrapper.find('[data-testid="node-prompt-asr"]').exists()).toBe(false);
     wrapper.unmount();
   });
 });

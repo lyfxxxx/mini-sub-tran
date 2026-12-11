@@ -25,6 +25,8 @@ pub struct LlmProviderDto {
     pub name: String,
     pub base_url: String,
     pub has_api_key: bool,
+    /// First 8 hex chars of `SHA-256(api_key)`; never the plaintext key itself.
+    pub api_key_fingerprint: Option<String>,
     pub models: Vec<LlmModelConfig>,
     pub default_model_id: Option<String>,
     pub enabled: bool,
@@ -38,6 +40,8 @@ pub struct AsrProviderDto {
     pub base_url: String,
     pub model: String,
     pub has_api_key: bool,
+    /// First 8 hex chars of `SHA-256(api_key)`; never the plaintext key itself.
+    pub api_key_fingerprint: Option<String>,
     pub max_file_size_bytes: u64,
     pub price_per_minute: Option<f64>,
     pub currency: Currency,
@@ -92,6 +96,10 @@ pub struct TestProviderRequest {
     pub model: String,
     pub api_key: Option<String>,
     pub supports_thinking: Option<bool>,
+    /// Draft proxy typed in the form. `Some("")` means direct connection; `None` falls back to
+    /// `settings.proxy_url` so an unsaved draft never tests against a stale proxy.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 /// Outcome returned by a successful provider connectivity probe.
@@ -178,16 +186,14 @@ pub(crate) fn list_providers_impl(state: &AppState) -> mini_sub_core::CoreResult
 
     let mut llm_providers = Vec::with_capacity(llm_raw.len());
     for p in llm_raw {
-        let has_api_key = !p.api_key_secret_ref.trim().is_empty()
-            && state
-                .secrets
-                .get_secret(&p.api_key_secret_ref)?
-                .is_some_and(|v| !v.trim().is_empty());
+        let secret = load_provider_secret(state, &p.api_key_secret_ref)?;
+        let has_api_key = secret.is_some();
         llm_providers.push(LlmProviderDto {
             id: p.id,
             name: p.name,
             base_url: p.base_url,
             has_api_key,
+            api_key_fingerprint: secret.as_deref().and_then(api_key_fingerprint),
             models: p.models,
             default_model_id: p.default_model_id,
             enabled: p.enabled,
@@ -196,17 +202,15 @@ pub(crate) fn list_providers_impl(state: &AppState) -> mini_sub_core::CoreResult
 
     let mut asr_providers = Vec::with_capacity(asr_raw.len());
     for p in asr_raw {
-        let has_api_key = !p.api_key_secret_ref.trim().is_empty()
-            && state
-                .secrets
-                .get_secret(&p.api_key_secret_ref)?
-                .is_some_and(|v| !v.trim().is_empty());
+        let secret = load_provider_secret(state, &p.api_key_secret_ref)?;
+        let has_api_key = secret.is_some();
         asr_providers.push(AsrProviderDto {
             id: p.id,
             name: p.name,
             base_url: p.base_url,
             model: p.model,
             has_api_key,
+            api_key_fingerprint: secret.as_deref().and_then(api_key_fingerprint),
             max_file_size_bytes: p.max_file_size_bytes,
             price_per_minute: p.price_per_minute,
             currency: p.currency,
@@ -218,6 +222,31 @@ pub(crate) fn list_providers_impl(state: &AppState) -> mini_sub_core::CoreResult
         llm_providers,
         asr_providers,
     })
+}
+
+/// Loads a stored secret, treating a blank reference or blank value as "no key".
+fn load_provider_secret(
+    state: &AppState,
+    secret_ref: &str,
+) -> mini_sub_core::CoreResult<Option<String>> {
+    if secret_ref.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(state
+        .secrets
+        .get_secret(secret_ref)?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty()))
+}
+
+/// Stable, non-reversible key fingerprint: first 8 lowercase hex chars of `SHA-256(secret)`.
+pub(crate) fn api_key_fingerprint(secret: &str) -> Option<String> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex = mini_sub_core::sha256_hex(trimmed.as_bytes());
+    Some(hex[..8].to_string())
 }
 
 /// Persists an LLM or Cloud ASR provider and updates its credential in `SecretStore` using `<kind>_<id>`.
@@ -296,6 +325,12 @@ pub async fn test_provider_connection(
     request: TestProviderRequest,
 ) -> Result<ProviderTestResult, CoreErrorPayload> {
     let settings = state.db.load_settings().map_err(to_payload)?;
+    // A proxy typed into the form must win over the persisted one (an empty draft means
+    // "direct"), otherwise saving happens after the test and the result looks wrong.
+    let effective_proxy = match request.proxy_url.as_deref() {
+        Some(draft) => Some(draft.trim().to_string()).filter(|value| !value.is_empty()),
+        None => settings.proxy_url.clone(),
+    };
     let api_key = match clean_opt_str(request.api_key) {
         Some(key) => key,
         None => {
@@ -320,7 +355,7 @@ pub async fn test_provider_connection(
                 api_key,
                 request.model,
                 request.supports_thinking.unwrap_or(false),
-                settings.proxy_url,
+                effective_proxy,
             )
             .map_err(to_payload)?;
             client
@@ -347,7 +382,7 @@ pub async fn test_provider_connection(
             };
             let ffmpeg_bin =
                 resolve_ffmpeg_bin(&settings).unwrap_or_else(|_| PathBuf::from("ffmpeg"));
-            let client = CloudAsrClient::new(cfg, api_key, ffmpeg_bin, settings.proxy_url)
+            let client = CloudAsrClient::new(cfg, api_key, ffmpeg_bin, effective_proxy)
                 .map_err(to_payload)?;
             let granularity = client.test_connectivity().await.map_err(to_payload)?;
             Ok(ProviderTestResult {

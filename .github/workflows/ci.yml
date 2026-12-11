@@ -89,7 +89,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install ffmpeg
+          INSTALL_DIR="$RUNNER_TEMP/ffmpeg-ci"
+          mkdir -p "$INSTALL_DIR/dl"
+          if curl -fsSL --retry 3 --retry-delay 5 -o "$INSTALL_DIR/dl/ffmpeg.zip" \
+               "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" && \
+             curl -fsSL --retry 3 --retry-delay 5 -o "$INSTALL_DIR/dl/ffprobe.zip" \
+               "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip"; then
+            unzip -q -o "$INSTALL_DIR/dl/ffmpeg.zip" -d "$INSTALL_DIR/dl/ffmpeg"
+            unzip -q -o "$INSTALL_DIR/dl/ffprobe.zip" -d "$INSTALL_DIR/dl/ffprobe"
+            cp "$(find "$INSTALL_DIR/dl/ffmpeg" -type f -name 'ffmpeg' | head -n 1)" "$INSTALL_DIR/ffmpeg"
+            cp "$(find "$INSTALL_DIR/dl/ffprobe" -type f -name 'ffprobe' | head -n 1)" "$INSTALL_DIR/ffprobe"
+            xattr -cr "$INSTALL_DIR" || true
+            chmod 0755 "$INSTALL_DIR/ffmpeg" "$INSTALL_DIR/ffprobe"
+            export PATH="$INSTALL_DIR:$PATH"
+            printf '%s\n' "$INSTALL_DIR" >> "$GITHUB_PATH"
+          else
+            brew install ffmpeg-full
+            FFMPEG_BIN_DIR="$(brew --prefix ffmpeg-full)/bin"
+            export PATH="$FFMPEG_BIN_DIR:$PATH"
+            printf '%s\n' "$FFMPEG_BIN_DIR" >> "$GITHUB_PATH"
+          fi
           command -v ffmpeg
           command -v ffprobe
           ffmpeg -version
@@ -109,15 +128,30 @@ jobs:
           $extractDir = Join-Path $installRoot "extract"
           New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
 
-          $primaryUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl.zip"
-          $fallbackUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          $urls = @(
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          )
 
-          try {
-            Invoke-WebRequest -Uri $primaryUrl -OutFile $zipPath -UseBasicParsing
+          $downloaded = $false
+          foreach ($url in $urls) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+                $downloaded = $true
+                break
+              }
+              catch {
+                Write-Warning "Windows FFmpeg download failed ($url, attempt $attempt/3): $($_.Exception.Message)"
+                if ($attempt -lt 3) {
+                  Start-Sleep -Seconds 5
+                }
+              }
+            }
+            if ($downloaded) { break }
           }
-          catch {
-            Write-Warning "Primary BtbN Windows FFmpeg download failed ($($_.Exception.Message)); falling back to gyan.dev"
-            Invoke-WebRequest -Uri $fallbackUrl -OutFile $zipPath -UseBasicParsing
+          if (-not $downloaded) {
+            throw "Failed to download Windows FFmpeg from all candidate URLs"
           }
 
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force

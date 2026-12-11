@@ -1,0 +1,2769 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>mini-sub-tran 原型：初始化引导与设置双端复用</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <style>
+    /* =========================================================================
+       1. NATIVE CLARITY DESIGN TOKENS (1rem = 16px preserved on html)
+       ========================================================================= */
+    :root,
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg-app: #ffffff;
+      --bg-sidebar: #f5f5f7;
+      --bg-surface: #ffffff;
+      --bg-surface-muted: #f2f2f7;
+      --bg-input: #f9f9fb;
+      --bg-elevated: rgba(255, 255, 255, 0.94);
+      --bg-hover: rgba(0, 0, 0, 0.04);
+      --border-hairline: rgba(0, 0, 0, 0.08);
+      --border-soft: rgba(0, 0, 0, 0.05);
+      --border-strong: rgba(0, 0, 0, 0.16);
+      --text-primary: #1d1d1f;
+      --text-secondary: #4b5563;
+      --text-muted: #6e6e73;
+      --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.05);
+      --shadow-tab: 0 1px 3px rgba(0, 0, 0, 0.10);
+      --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.06);
+
+      --accent: #007AFF;
+      --accent-soft: rgba(0, 122, 255, 0.14);
+      --accent-fg: #ffffff;
+      --accent-text: #0066D6;
+      --active-fg: #0066D6;
+      --active-bg: rgba(0, 122, 255, 0.11);
+      --accent-ring: rgba(0, 122, 255, 0.28);
+
+      --color-success: #059669;
+      --color-warning: #d97706;
+      --color-danger: #e11d48;
+      --color-info: #0284c7;
+      --sem-emerald: #10b981;
+      --sem-emerald-bg: rgba(16, 185, 129, 0.12);
+      --sem-emerald-fg: #047857;
+      --sem-sky: #0ea5e9;
+      --sem-sky-bg: rgba(14, 165, 233, 0.12);
+      --sem-sky-fg: #0369a1;
+      --sem-amber: #f59e0b;
+      --sem-amber-bg: rgba(245, 158, 11, 0.14);
+      --sem-amber-fg: #b45309;
+      --sem-rose: #f43f5e;
+      --sem-rose-bg: rgba(244, 63, 94, 0.10);
+      --sem-rose-fg: #be123c;
+
+      --stage-max-w: 1200px;
+
+      --dur-instant: 90ms;
+      --dur-fast: 150ms;
+      --dur-normal: 220ms;
+      --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg-app: #1c1c1e;
+      --bg-sidebar: #242426;
+      --bg-surface: #2c2c2e;
+      --bg-surface-muted: #333336;
+      --bg-input: #1c1c1e;
+      --bg-elevated: rgba(44, 44, 46, 0.94);
+      --bg-hover: rgba(255, 255, 255, 0.07);
+      --border-hairline: rgba(255, 255, 255, 0.10);
+      --border-soft: rgba(255, 255, 255, 0.06);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text-primary: #f5f5f7;
+      --text-secondary: #d1d5db;
+      --text-muted: #98989d;
+      --shadow-card: 0 4px 14px rgba(0, 0, 0, 0.22);
+      --shadow-tab: 0 1px 3px rgba(0, 0, 0, 0.35);
+      --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.28);
+
+      --accent: #0A84FF;
+      --accent-text: #64b5ff;
+      --active-fg: #64b5ff;
+      --active-bg: rgba(10, 132, 255, 0.20);
+      --accent-ring: rgba(10, 132, 255, 0.36);
+
+      --color-success: #34d399;
+      --color-warning: #fbbf24;
+      --color-danger: #fb7185;
+      --color-info: #38bdf8;
+      --sem-emerald-bg: rgba(16, 185, 129, 0.18);
+      --sem-emerald-fg: #34d399;
+      --sem-sky-bg: rgba(14, 165, 233, 0.18);
+      --sem-sky-fg: #38bdf8;
+      --sem-amber-bg: rgba(245, 158, 11, 0.20);
+      --sem-amber-fg: #fbbf24;
+      --sem-rose-bg: rgba(244, 63, 94, 0.18);
+      --sem-rose-fg: #fb7185;
+    }
+
+    /* =========================================================================
+       2. BASE, TYPOGRAPHY & MOTION DISCIPLINE
+       ========================================================================= */
+    html, body {
+      height: 100%;
+      width: 100%;
+      margin: 0;
+      overflow: hidden;
+      background-color: var(--bg-app);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragino Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .font-mono-code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .tabular { font-variant-numeric: tabular-nums; }
+
+    .fluid-scroll, .thin-scroll {
+      overflow-y: auto;
+      scrollbar-gutter: stable;
+    }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background-color: rgba(128, 128, 128, 0.28); border-radius: 9999px; }
+    ::-webkit-scrollbar-thumb:hover { background-color: rgba(128, 128, 128, 0.42); }
+
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, [role="separator"]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    /* =========================================================================
+       3. PROTOTYPE DEBUG BAR (Visually Isolated from App Shells)
+       ========================================================================= */
+    .proto-debug-bar {
+      background-color: #18202c;
+      color: #e2e8f0;
+      border-bottom: 2px solid #007AFF;
+      padding: 6px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+    .proto-tag {
+      background-color: rgba(0, 122, 255, 0.22);
+      color: #93c5fd;
+      border: 1px solid rgba(147, 197, 253, 0.30);
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .proto-select {
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 6px;
+      background-color: #0f172a;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      font-size: 12px;
+    }
+    .proto-btn {
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 6px;
+      background-color: #273244;
+      color: #e2e8f0;
+      border: 1px solid #3b4963;
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out-expo), border-color var(--dur-fast) var(--ease-out-expo);
+    }
+    .proto-btn:hover { background-color: #334155; }
+    .proto-btn.active { background-color: #007AFF; border-color: #007AFF; color: #ffffff; }
+
+    /* =========================================================================
+       4. LAYOUT PRIMITIVES & COMPONENTS
+       ========================================================================= */
+    .stage-inner {
+      width: 100%;
+      max-width: var(--stage-max-w);
+      margin-left: auto;
+      margin-right: auto;
+      padding-left: 24px;
+      padding-right: 24px;
+    }
+    .wizard-inner {
+      width: 100%;
+      max-width: 860px;
+      margin-left: auto;
+      margin-right: auto;
+      padding-left: 24px;
+      padding-right: 24px;
+    }
+
+    .brand-badge { background-color: var(--accent); color: var(--accent-fg); }
+
+    .unit-card {
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .clarity-panel {
+      background-color: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      border-radius: 14px;
+      box-shadow: var(--shadow-float);
+      backdrop-filter: blur(18px);
+    }
+
+    .hairline-b { border-bottom: 1px solid var(--border-hairline); }
+    .hairline-t { border-top: 1px solid var(--border-hairline); }
+    .hairline-r { border-right: 1px solid var(--border-hairline); }
+    .hairline-all { border: 1px solid var(--border-hairline); }
+    .soft-divide > * + * { border-top: 1px solid var(--border-soft); }
+
+    /* Dock Resizer */
+    .dock-resizer {
+      width: 6px; margin-left: -3px; margin-right: -2px; position: relative; flex-shrink: 0; cursor: col-resize; z-index: 15; touch-action: none;
+    }
+    .dock-resizer::after {
+      content: ""; position: absolute; top: 0; bottom: 0; left: 50%; width: 1px; transform: translateX(-50%);
+      background-color: var(--border-hairline);
+      transition: background-color var(--dur-fast) var(--ease-out-expo), width var(--dur-fast) var(--ease-out-expo);
+    }
+    .dock-resizer:hover::after, .dock-resizer.dragging::after, .dock-resizer:focus-visible::after {
+      width: 2px; background-color: var(--accent);
+    }
+    .dock-panel {
+      flex-shrink: 0; height: 100%; background-color: var(--bg-surface); display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+    }
+    body.is-resizing, body.is-resizing * { cursor: col-resize !important; user-select: none !important; -webkit-user-select: none !important; }
+    .panel-toggle-btn.active { background-color: var(--active-bg); color: var(--active-fg); border-color: transparent; }
+
+    /* Buttons */
+    .btn {
+      height: 36px; padding: 0 14px; border-radius: 10px; font-size: 13px; font-weight: 500;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out-expo),
+                  border-color var(--dur-fast) var(--ease-out-expo),
+                  color var(--dur-fast) var(--ease-out-expo),
+                  transform var(--dur-instant) var(--ease-out-expo),
+                  opacity var(--dur-fast) var(--ease-out-expo);
+    }
+    .btn:active:not(:disabled) { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-sm { height: 30px; padding: 0 11px; font-size: 12px; border-radius: 8px; }
+
+    .btn-accent { background-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+    .btn-accent:hover:not(:disabled) { filter: brightness(0.94); }
+
+    .btn-secondary { background-color: var(--bg-surface); border: 1px solid var(--border-strong); color: var(--text-primary); }
+    .btn-secondary:hover:not(:disabled) { background-color: var(--bg-hover); }
+
+    .btn-soft { background-color: var(--bg-surface-muted); border: 1px solid var(--border-soft); color: var(--text-primary); }
+    .btn-soft:hover:not(:disabled) { background-color: var(--bg-hover); border-color: var(--border-strong); }
+
+    .btn-ghost { background-color: transparent; color: var(--text-secondary); }
+    .btn-ghost:hover:not(:disabled) { background-color: var(--bg-hover); color: var(--text-primary); }
+
+    .icon-btn {
+      width: 28px; height: 28px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-secondary); cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out-expo), color var(--dur-fast) var(--ease-out-expo);
+    }
+    .icon-btn:hover:not(:disabled) { background-color: var(--bg-hover); color: var(--text-primary); }
+
+    /* Segmented Control */
+    .segmented {
+      display: inline-flex; flex-wrap: wrap; align-items: center; padding: 3px; gap: 2px;
+      background-color: var(--bg-surface-muted); border: 1px solid var(--border-soft); border-radius: 10px;
+    }
+    .segmented-btn {
+      height: 30px; padding: 0 12px; border-radius: 8px; font-size: 13px; font-weight: 500; color: var(--text-secondary);
+      white-space: nowrap; display: inline-flex; align-items: center; gap: 7px; cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out-expo), color var(--dur-fast) var(--ease-out-expo), box-shadow var(--dur-fast) var(--ease-out-expo);
+    }
+    .segmented-btn:hover:not(.active):not(:disabled) { color: var(--text-primary); }
+    .segmented-btn.active { background-color: var(--bg-surface); color: var(--text-primary); font-weight: 600; box-shadow: var(--shadow-tab); }
+
+    /* Form Controls */
+    .form-label { display: block; font-size: 12px; font-weight: 500; color: var(--text-secondary); margin-bottom: 6px; }
+    .form-input, .form-select {
+      width: 100%; height: 36px; padding: 0 11px; background-color: var(--bg-input); border: 1px solid var(--border-hairline);
+      border-radius: 10px; color: var(--text-primary); font-size: 14px;
+      transition: border-color var(--dur-fast) var(--ease-out-expo), box-shadow var(--dur-fast) var(--ease-out-expo);
+    }
+    .form-input:hover:not(:disabled), .form-select:hover:not(:disabled) { border-color: var(--border-strong); }
+    .form-input:focus, .form-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+    .form-input:disabled, .form-select:disabled, .form-textarea:disabled { opacity: 0.62; cursor: not-allowed; }
+    .form-textarea {
+      width: 100%; padding: 9px 11px; background-color: var(--bg-input); border: 1px solid var(--border-hairline);
+      border-radius: 10px; color: var(--text-primary); font-size: 13px; line-height: 1.5; resize: vertical;
+      transition: border-color var(--dur-fast) var(--ease-out-expo), box-shadow var(--dur-fast) var(--ease-out-expo);
+    }
+    .form-textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+
+    /* Sidebar Navigation */
+    .nav-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-radius: 10px;
+      font-size: 13px; font-weight: 500; color: var(--text-secondary); width: 100%; text-align: left; cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out-expo), color var(--dur-fast) var(--ease-out-expo);
+    }
+    .nav-item:hover { background-color: var(--bg-hover); color: var(--text-primary); }
+    .nav-item.active { background-color: var(--active-bg); color: var(--active-fg); font-weight: 600; }
+
+    /* Resource / Tier Cards */
+    .res-card {
+      padding: 13px 15px; border-radius: 10px; background-color: var(--bg-surface); border: 1px solid var(--border-hairline);
+      text-align: left; display: flex; flex-direction: column; gap: 6px; cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out-expo), border-color var(--dur-fast) var(--ease-out-expo), box-shadow var(--dur-fast) var(--ease-out-expo);
+    }
+    .res-card:hover { background-color: var(--bg-hover); border-color: var(--border-strong); }
+    .res-card.active { background-color: var(--active-bg); border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .res-card.active .res-card-title { color: var(--active-fg); }
+
+    .res-card-add {
+      padding: 13px 15px; border-radius: 10px; border: 1.5px dashed var(--border-strong); color: var(--text-secondary);
+      display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 13px; font-weight: 500; cursor: pointer;
+      transition: border-color var(--dur-fast) var(--ease-out-expo), color var(--dur-fast) var(--ease-out-expo), background-color var(--dur-fast) var(--ease-out-expo);
+    }
+    .res-card-add:hover { border-color: var(--accent); color: var(--active-fg); background-color: var(--active-bg); }
+
+    /* 5-Bar Speed / Accuracy Meter */
+    .meter-bars { display: inline-flex; align-items: center; gap: 3px; }
+    .meter-bar { width: 12px; height: 5px; border-radius: 2px; background-color: var(--border-hairline); }
+    .meter-bar.filled-speed { background-color: var(--sem-emerald); }
+    .meter-bar.filled-acc { background-color: var(--accent); }
+
+    /* Status Pills */
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 9999px;
+      font-size: 12px; font-weight: 500; white-space: nowrap;
+    }
+    .pill-emerald { background-color: var(--sem-emerald-bg); color: var(--sem-emerald-fg); }
+    .pill-sky { background-color: var(--sem-sky-bg); color: var(--sem-sky-fg); }
+    .pill-amber { background-color: var(--sem-amber-bg); color: var(--sem-amber-fg); }
+    .pill-rose { background-color: var(--sem-rose-bg); color: var(--sem-rose-fg); }
+    .pill-muted { background-color: var(--bg-surface-muted); color: var(--text-muted); }
+
+    /* Progress Bar */
+    .progress-track { height: 6px; width: 100%; background-color: var(--bg-surface-muted); border-radius: 9999px; overflow: hidden; }
+    .progress-fill { height: 100%; background-color: var(--accent); border-radius: 9999px; transition: width 150ms linear, background-color var(--dur-fast) var(--ease-out-expo); }
+    .progress-fill.done { background-color: var(--sem-emerald); }
+
+    /* Wizard Stepper */
+    .step-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 8px;
+      font-size: 12px; font-weight: 500; color: var(--text-muted); cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out-expo), color var(--dur-fast) var(--ease-out-expo);
+    }
+    .step-pill:disabled { cursor: not-allowed; opacity: 0.55; }
+    .step-pill:not(:disabled):hover { background-color: var(--bg-hover); color: var(--text-primary); }
+    .step-pill.active { color: var(--text-primary); background-color: var(--bg-surface-muted); font-weight: 600; }
+    .step-pill.done { color: var(--text-secondary); }
+    .step-num {
+      width: 18px; height: 18px; border-radius: 9999px; font-size: 12px; font-weight: 600;
+      display: inline-flex; align-items: center; justify-content: center;
+      background-color: var(--bg-surface-muted); color: var(--text-muted); border: 1px solid var(--border-strong);
+    }
+    .step-pill.active .step-num { background-color: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+    .step-pill.done .step-num { background-color: var(--sem-emerald); color: #ffffff; border-color: var(--sem-emerald); }
+
+    /* Switch */
+    .switch { position: relative; display: inline-flex; width: 36px; height: 20px; flex-shrink: 0; }
+    .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+    .switch-slider {
+      position: absolute; inset: 0; background-color: var(--border-strong); border-radius: 9999px; cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out-expo);
+    }
+    .switch-slider::before {
+      content: ""; position: absolute; height: 16px; width: 16px; left: 2px; bottom: 2px;
+      background-color: #ffffff; border-radius: 50%; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+      transition: transform var(--dur-fast) var(--ease-out-expo);
+    }
+    .switch input:checked + .switch-slider { background-color: var(--accent); }
+    .switch input:checked + .switch-slider::before { transform: translateX(16px); }
+    .switch input:disabled + .switch-slider { opacity: 0.5; cursor: not-allowed; }
+    .switch input:focus-visible + .switch-slider { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    /* Spec Row */
+    .spec-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px;
+      cursor: pointer; background-color: var(--bg-surface);
+      transition: background-color var(--dur-fast) var(--ease-out-expo);
+    }
+    .spec-row:hover { background-color: var(--bg-hover); }
+    .spec-row.active { background-color: var(--active-bg); }
+    .radio-dot {
+      width: 15px; height: 15px; border-radius: 9999px; border: 1.5px solid var(--border-strong);
+      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .spec-row.active .radio-dot { border-color: var(--accent); }
+    .spec-row.active .radio-dot::after { content: ""; width: 7px; height: 7px; border-radius: 9999px; background-color: var(--accent); }
+
+    /* Tables */
+    .clarity-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .clarity-table th {
+      text-align: left; padding: 9px 14px; font-size: 12px; font-weight: 600; color: var(--text-muted);
+      background-color: var(--bg-surface-muted); border-bottom: 1px solid var(--border-hairline); white-space: nowrap;
+    }
+    .clarity-table td { padding: 10px 14px; border-bottom: 1px solid var(--border-soft); vertical-align: middle; }
+    .clarity-table tbody tr:last-child td { border-bottom: none; }
+    .clarity-table tbody tr:hover { background-color: var(--bg-hover); }
+
+    .step-list-row { transition: background-color var(--dur-fast) var(--ease-out-expo); }
+    .step-list-row:hover { background-color: var(--bg-hover); }
+    .step-list-row.selected { background-color: var(--active-bg); }
+    .step-list-row.selected .step-name { color: var(--active-fg); }
+
+    /* Modal Backdrop */
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 150; background-color: rgba(16, 24, 40, 0.42); backdrop-filter: blur(4px);
+      display: flex; align-items: center; justify-content: center; padding: 20px;
+    }
+    .modal-panel {
+      width: 100%; max-width: 540px; background-color: var(--bg-surface); border: 1px solid var(--border-strong);
+      border-radius: 14px; box-shadow: var(--shadow-float); overflow: hidden;
+    }
+
+    [hidden], .view-hidden { display: none !important; }
+  </style>
+</head>
+<body class="flex flex-col h-screen w-screen overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]">
+
+  <!-- =========================================================================
+       PROTOTYPE DEBUG BAR (Visually isolated; NOT part of actual App UI)
+       ========================================================================= -->
+  <div class="proto-debug-bar">
+    <div class="flex items-center gap-2.5 flex-wrap">
+      <span class="proto-tag">仅用于原型评测，非 App 实际界面</span>
+      <div class="inline-flex items-center gap-1">
+        <button type="button" id="proto-host-wizard" class="proto-btn active" onclick="switchHost('wizard')">初始化引导页</button>
+        <button type="button" id="proto-host-workbench" class="proto-btn" onclick="switchHost('workbench')">桌面工作台</button>
+      </div>
+      <label class="flex items-center gap-1.5">
+        <span style="color: #94a3b8;">情景:</span>
+        <select id="proto-scenario-select" class="proto-select" onchange="applyScenario(this.value)">
+          <option value="A">情景 A：全新用户（大陆静默环境 · 未装 FFmpeg/模型）</option>
+          <option value="B">情景 B：全新用户（海外静默环境 · 未装 FFmpeg/模型）</option>
+          <option value="C">情景 C：云端配置待验证 / 连通失败测试</option>
+          <option value="D">情景 D：直连下载受阻（测试失败恢复与加速源/代理）</option>
+          <option value="E">情景 E：全部配置已就绪（完整工作台）</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="flex items-center gap-2 flex-wrap">
+      <div class="inline-flex items-center gap-1">
+        <span style="color: #94a3b8;">后台 IP 环境:</span>
+        <button type="button" id="proto-env-cn" class="proto-btn active" onclick="setSilentEnv('cn')">大陆环境</button>
+        <button type="button" id="proto-env-global" class="proto-btn" onclick="setSilentEnv('global')">海外环境</button>
+      </div>
+      <button type="button" id="proto-theme-btn" class="proto-btn" onclick="toggleTheme()">深色模式</button>
+      <button type="button" class="proto-btn" onclick="applyScenario(state.scenario)">重置</button>
+    </div>
+  </div>
+
+  <!-- =========================================================================
+       HOST A: FIRST-LAUNCH ONBOARDING WIZARD
+       ========================================================================= -->
+  <div id="shell-wizard" class="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-app)]">
+    <header class="h-[48px] shrink-0 hairline-b bg-[var(--bg-app)] flex items-center justify-between px-5 gap-4">
+      <div class="flex items-center gap-2 font-semibold text-[14px] shrink-0">
+        <span class="brand-badge w-[22px] h-[22px] rounded-[6px] inline-flex items-center justify-center shrink-0">
+          <i data-lucide="subtitles" class="w-3.5 h-3.5"></i>
+        </span>
+        <span>mini-sub-tran</span>
+      </div>
+
+      <nav id="wizard-stepper" class="hidden md:flex items-center gap-1" aria-label="初始化步骤"></nav>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <span id="wizard-step-counter" class="text-[12px] text-[var(--text-muted)] tabular"></span>
+        <button type="button" class="icon-btn" onclick="toggleTheme()" title="切换浅色/深色外观" aria-label="切换浅色/深色外观">
+          <i id="wiz-theme-icon" data-lucide="sun" class="w-4 h-4"></i>
+        </button>
+      </div>
+    </header>
+
+    <main class="flex-1 min-h-0 fluid-scroll bg-[var(--bg-app)]">
+      <div id="wizard-content" class="wizard-inner py-6 space-y-5"></div>
+    </main>
+
+    <footer class="h-16 shrink-0 hairline-t bg-[var(--bg-elevated)] backdrop-blur-md">
+      <div id="wizard-footer" class="wizard-inner h-full flex items-center justify-between gap-4"></div>
+    </footer>
+  </div>
+
+  <!-- =========================================================================
+       HOST B: DESKTOP WORKBENCH
+       ========================================================================= -->
+  <div id="shell-workbench" class="view-hidden flex-1 min-h-0 flex overflow-hidden bg-[var(--bg-app)]" hidden>
+    <aside class="w-[212px] xl:w-[236px] shrink-0 h-full flex flex-col bg-[var(--bg-sidebar)] hairline-r select-none">
+      <div class="h-[48px] px-3.5 flex items-center justify-between border-b border-[var(--border-soft)] shrink-0">
+        <div class="flex items-center gap-2 font-semibold text-[14px] whitespace-nowrap">
+          <span class="brand-badge w-[22px] h-[22px] rounded-[6px] inline-flex items-center justify-center shrink-0">
+            <i data-lucide="subtitles" class="w-3.5 h-3.5"></i>
+          </span>
+          <span>mini-sub-tran</span>
+        </div>
+        <button type="button" class="icon-btn" onclick="toggleTheme()" title="切换浅色/深色外观" aria-label="切换浅色/深色外观">
+          <i id="wb-theme-icon" data-lucide="sun" class="w-4 h-4"></i>
+        </button>
+      </div>
+
+      <div class="p-3 pb-2.5 shrink-0">
+        <button type="button" class="btn btn-accent w-full" onclick="navigate('new-task')">
+          <i data-lucide="plus" class="w-4 h-4"></i>
+          <span>新建任务</span>
+        </button>
+      </div>
+
+      <div class="px-4 pt-2 pb-1 text-[12px] font-semibold text-[var(--text-muted)] shrink-0">工作区配置</div>
+      <nav class="px-2 pb-2.5 flex flex-col gap-0.5 shrink-0 hairline-b" aria-label="工作区配置">
+        <button type="button" class="nav-item" data-nav="presets" onclick="navigate('presets')">
+          <span class="flex items-center gap-2.5 min-w-0">
+            <i data-lucide="sliders" class="w-4 h-4 shrink-0"></i>
+            <span class="truncate">工作流模板</span>
+          </span>
+        </button>
+        <button type="button" class="nav-item" data-nav="models" onclick="navigate('models')">
+          <span class="flex items-center gap-2.5 min-w-0">
+            <i data-lucide="cpu" class="w-4 h-4 shrink-0"></i>
+            <span class="truncate">模型与引擎</span>
+          </span>
+          <span id="sidebar-models-badge" class="view-hidden" hidden></span>
+        </button>
+        <button type="button" class="nav-item" data-nav="settings" onclick="navigate('settings')">
+          <span class="flex items-center gap-2.5 min-w-0">
+            <i data-lucide="settings" class="w-4 h-4 shrink-0"></i>
+            <span class="truncate">应用设置</span>
+          </span>
+        </button>
+      </nav>
+
+      <div class="px-4 pt-2.5 pb-1 text-[12px] font-semibold text-[var(--text-muted)] flex items-center justify-between shrink-0">
+        <span>历史任务</span>
+        <span class="tabular font-medium">2</span>
+      </div>
+      <div class="flex-1 min-h-0 thin-scroll px-2 pb-3 flex flex-col gap-0.5">
+        <div class="px-2.5 py-2 rounded-[10px] flex items-start gap-2 text-[var(--text-secondary)]">
+          <span class="w-2 h-2 rounded-full shrink-0 mt-1.5" style="background-color: var(--sem-sky);"></span>
+          <div class="min-w-0 flex-1">
+            <div class="truncate text-[13px] text-[var(--text-primary)] leading-tight">TED_Talk_Demo.mp4</div>
+            <div class="text-[12px] text-[var(--text-muted)] leading-tight mt-0.5 tabular">EN → zh-CN</div>
+          </div>
+        </div>
+        <div class="px-2.5 py-2 rounded-[10px] flex items-start gap-2 text-[var(--text-secondary)]">
+          <span class="w-2 h-2 rounded-full shrink-0 mt-1.5" style="background-color: var(--sem-emerald);"></span>
+          <div class="min-w-0 flex-1">
+            <div class="truncate text-[13px] text-[var(--text-primary)] leading-tight">Product_Launch_JP.mp4</div>
+            <div class="text-[12px] text-[var(--text-muted)] leading-tight mt-0.5 tabular">JA → zh-CN</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-[var(--bg-app)]">
+      <!-- VIEW 1: 新建字幕任务 -->
+      <section id="view-new-task" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <header class="h-[48px] shrink-0 hairline-b bg-[var(--bg-app)] flex items-center">
+          <div class="stage-inner flex items-center justify-between gap-4">
+            <div class="flex items-center gap-3 min-w-0">
+              <h1 class="text-[16px] font-semibold whitespace-nowrap">新建字幕任务</h1>
+              <span class="text-[12px] text-[var(--text-muted)] truncate">单文件直接配置，多文件自动切换批量队列</span>
+            </div>
+            <div id="nt-header-actions" class="flex items-center gap-2 shrink-0">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="toggleDemoMedia()">
+                <i data-lucide="film" class="w-3.5 h-3.5"></i>
+                <span id="nt-demo-media-label">加载示例视频</span>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <div class="flex-1 min-h-0 fluid-scroll bg-[var(--bg-app)]">
+          <div id="new-task-body" class="stage-inner py-5 space-y-5"></div>
+        </div>
+
+        <footer id="nt-footer-bar" class="h-16 shrink-0 hairline-t bg-[var(--bg-elevated)] backdrop-blur-md">
+          <div id="new-task-footer" class="stage-inner h-full flex items-center justify-between gap-4"></div>
+        </footer>
+      </section>
+
+      <!-- VIEW 2: 模型与引擎（与引导页复用同一套配置模块） -->
+      <section id="view-models" class="view-hidden flex-1 min-h-0 flex flex-col overflow-hidden" hidden>
+        <header class="h-[48px] shrink-0 hairline-b bg-[var(--bg-app)] flex items-center">
+          <div class="stage-inner flex items-center justify-between gap-4">
+            <div class="flex items-center gap-3 min-w-0">
+              <h1 class="text-[16px] font-semibold whitespace-nowrap">模型与引擎</h1>
+              <span class="text-[12px] text-[var(--text-muted)] truncate">按依赖层级配置基础引擎、语音识别（二选一）与文本模型</span>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button type="button" class="btn btn-ghost btn-sm" onclick="openWizardAt(1)">打开初始化引导</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="checkAllConnectivity()">
+                <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                <span>检测全部连通性</span>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <div class="flex-1 min-h-0 fluid-scroll bg-[var(--bg-app)]">
+          <div class="stage-inner py-5 space-y-5">
+            <div id="models-tab-seg" class="segmented" role="tablist" aria-label="模型与引擎分类"></div>
+            <div id="models-tab-content" class="space-y-5"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: 工作流模板 -->
+      <section id="view-presets" class="view-hidden flex-1 min-h-0 flex flex-col overflow-hidden" hidden>
+        <header class="h-[48px] shrink-0 px-4 xl:px-5 hairline-b bg-[var(--bg-app)] flex items-center justify-between gap-4">
+          <div class="flex items-center gap-3 min-w-0">
+            <h1 class="text-[16px] font-semibold whitespace-nowrap">工作流模板</h1>
+            <span class="text-[12px] text-[var(--text-muted)] truncate">默认跟随全局设置，自定义模板可按节点覆盖文本模型或语音识别方式</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="createNewPreset()">
+              <i data-lucide="plus" class="w-3.5 h-3.5"></i>
+              <span>新建模板</span>
+            </button>
+            <button type="button" id="presets-panel-toggle-btn" class="btn btn-secondary btn-sm panel-toggle-btn active !px-2.5" aria-expanded="true" onclick="togglePresetsDock()">
+              <span id="presets-panel-toggle-icon" class="inline-flex items-center"><i data-lucide="panel-right-close" class="w-4 h-4"></i></span>
+              <span class="hidden xl:inline">节点参数</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="flex-1 min-h-0 flex overflow-hidden bg-[var(--bg-app)]">
+          <div class="flex-1 min-w-0 fluid-scroll bg-[var(--bg-app)]">
+            <div id="presets-main-body" class="stage-inner py-5 space-y-5"></div>
+          </div>
+          <div id="presets-resizer" class="dock-resizer" role="separator" aria-orientation="vertical" tabindex="0" title="左右拖动调节右栏宽度（双击恢复默认）"></div>
+          <aside id="presets-right-dock" class="dock-panel" style="width: 390px;"></aside>
+        </div>
+      </section>
+
+      <!-- VIEW 4: 应用设置（纯粹应用偏好，无模型/引擎引导入口） -->
+      <section id="view-settings" class="view-hidden flex-1 min-h-0 flex flex-col overflow-hidden" hidden>
+        <header class="h-[48px] shrink-0 hairline-b bg-[var(--bg-app)] flex items-center">
+          <div class="stage-inner flex items-center justify-between gap-4">
+            <div class="flex items-center gap-3 min-w-0">
+              <h1 class="text-[16px] font-semibold whitespace-nowrap">应用设置</h1>
+              <span class="text-[12px] text-[var(--text-muted)] truncate">界面语言、默认目标语种与导出偏好</span>
+            </div>
+            <button type="button" class="btn btn-accent btn-sm" onclick="showToast('应用设置已保存', 'success')">保存设置</button>
+          </div>
+        </header>
+
+        <div class="flex-1 min-h-0 fluid-scroll bg-[var(--bg-app)]">
+          <div class="stage-inner py-5 space-y-5">
+            <div class="unit-card overflow-hidden">
+              <div class="px-5 py-3.5 border-b border-[var(--border-soft)] flex items-center justify-between gap-3">
+                <h2 class="text-[14px] font-semibold">界面与偏好</h2>
+                <span class="pill pill-muted">即时生效</span>
+              </div>
+              <div class="soft-divide">
+                <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-6">
+                  <div class="min-w-0">
+                    <div class="text-[14px] font-medium">界面语言</div>
+                    <div class="text-[12px] text-[var(--text-muted)] mt-0.5">支持简体中文 / 繁體中文 / English / 日本語</div>
+                  </div>
+                  <div class="sm:w-[300px] shrink-0">
+                    <select class="form-select" onchange="showToast('已切换界面语言', 'info')">
+                      <option selected>简体中文 (zh-CN)</option>
+                      <option>繁體中文 (zh-TW)</option>
+                      <option>English (en-US)</option>
+                      <option>日本語 (ja-JP)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-6">
+                  <div class="min-w-0">
+                    <div class="text-[14px] font-medium">默认目标语言</div>
+                    <div class="text-[12px] text-[var(--text-muted)] mt-0.5">新建字幕任务时的默认翻译目标语言</div>
+                  </div>
+                  <div class="sm:w-[300px] shrink-0">
+                    <select class="form-select" onchange="showToast('已更新默认目标语言', 'info')">
+                      <option selected>简体中文 (zh-CN)</option>
+                      <option>繁體中文 (zh-TW)</option>
+                      <option>English (en)</option>
+                      <option>日本語 (ja)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-6">
+                  <div class="min-w-0">
+                    <div class="text-[14px] font-medium">默认导出格式</div>
+                    <div class="text-[12px] text-[var(--text-muted)] mt-0.5">默认双语字幕导出格式偏好</div>
+                  </div>
+                  <div class="sm:w-[300px] shrink-0 flex sm:justify-end">
+                    <div class="segmented" role="radiogroup" aria-label="默认导出格式">
+                      <button type="button" class="segmented-btn active" onclick="showToast('默认导出格式：.ASS', 'info')">.ASS</button>
+                      <button type="button" class="segmented-btn" onclick="showToast('默认导出格式：.SRT', 'info')">.SRT</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- =========================================================================
+       SIMULATED NATIVE FILE PICKER MODAL
+       ========================================================================= -->
+  <div id="file-picker-modal" class="modal-backdrop view-hidden" hidden onclick="if(event.target===this) closeFilePicker()">
+    <div class="modal-panel" id="file-picker-body"></div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <script>
+    /* =========================================================================
+       1. CATALOGS & STATE
+       ========================================================================= */
+    const WHISPER_MAIN_TIERS = [
+      {
+        key: 'base',
+        title: '极速轻量档',
+        badge: '',
+        modelName: 'base',
+        modelLabel: 'base (q5_1)',
+        fileId: 'ggml-base-q5_1.bin',
+        sizeText: '59 MB',
+        params: '74M 参数',
+        ram: '~0.4 GB 内存',
+        speedScore: 5,
+        accScore: 2,
+        scene: '清晰单人英语/普通话、轻薄本无独显、快速出草稿',
+      },
+      {
+        key: 'medium',
+        title: '均衡主力档',
+        badge: '推荐',
+        modelName: 'medium',
+        modelLabel: 'medium (q5_0)',
+        fileId: 'ggml-medium-q5_0.bin',
+        sizeText: '539 MB',
+        params: '769M 参数（10×）',
+        ram: '~1.8 GB 内存',
+        speedScore: 3,
+        accScore: 4,
+        scene: '绝大多数中/英/日/韩多语种视频、日常口音与轻微背景音',
+      },
+      {
+        key: 'large-v3',
+        title: '旗舰精翻档',
+        badge: '',
+        modelName: 'large-v3',
+        modelLabel: 'large-v3',
+        fileId: 'ggml-large-v3-q5_0.bin',
+        fullFileId: 'ggml-large-v3.bin',
+        sizeText: '1.08 GB',
+        fullSizeText: '3.09 GB',
+        params: '1.55B 参数（20×）',
+        ram: '~3.5 GB 内存',
+        speedScore: 1,
+        accScore: 5,
+        scene: '强口音、嘈杂现场、专业术语密集的高要求精翻',
+      },
+    ];
+
+    const SIMULATED_LOCAL_FILES = {
+      ffmpeg: [
+        { name: 'ffmpeg & ffprobe', path: '/opt/homebrew/bin/ffmpeg', meta: 'macOS arm64 · 硬件加速导出' },
+        { name: 'ffmpeg.exe', path: 'D:\\Tools\\ffmpeg-7.1\\bin\\ffmpeg.exe', meta: 'Windows x64 · 硬件加速导出' },
+      ],
+      whisperCli: [
+        { name: 'whisper-cli', path: '/Users/demo/tools/whisper-cli', meta: 'macOS arm64 · GPU 加速' },
+        { name: 'whisper-cli.exe', path: 'D:\\Tools\\whisper-vulkan\\whisper-cli.exe', meta: 'Windows x64 · GPU 加速' },
+      ],
+      whisperCliCpu: [
+        { name: 'whisper-cli-cpu', path: '/Users/demo/tools/whisper-cli-cpu', meta: '纯 CPU 回退版' },
+      ],
+      whisperModel: [
+        { name: 'ggml-base-q5_1.bin', modelName: 'base', path: '/Users/demo/models/ggml-base-q5_1.bin', sizeText: '59 MB', meta: '59 MB · 极速轻量档' },
+        { name: 'ggml-medium-q5_0.bin', modelName: 'medium', path: '/Users/demo/models/ggml-medium-q5_0.bin', sizeText: '539 MB', meta: '539 MB · 均衡主力档' },
+        { name: 'ggml-large-v3-q5_0.bin', modelName: 'large-v3', path: '/Users/demo/models/ggml-large-v3-q5_0.bin', sizeText: '1.08 GB', meta: '1.08 GB · 旗舰精翻档' },
+      ],
+    };
+
+    const timers = {};
+
+    const state = {
+      host: 'wizard',          // 'wizard' | 'workbench'
+      activeView: 'new-task',
+      activeModelsTab: 'engines',
+      scenario: 'A',
+      silentEnv: 'cn',         // 'cn' | 'global' (background IP routing)
+      theme: 'light',
+
+      wizardStep: 1,
+      maxVisitedStep: 1,
+      route: 'hybrid',         // 'hybrid' | 'local' | 'cloud'
+
+      network: {
+        ghMirrorEnabled: true,
+        ghMirrorUrl: 'https://ghfast.top/',
+        hfMirrorEnabled: true,
+        hfMirrorUrl: 'https://hf-mirror.com',
+        proxyUrl: '',
+      },
+      networkBarOpen: { engines: false, asr: false },
+      simulateDirectBlock: false,
+
+      ffmpeg: {
+        status: 'missing',     // 'missing' | 'downloading' | 'paused' | 'verifying' | 'ready' | 'error'
+        progress: 0,
+        speed: '',
+        path: '',
+        sourceLabel: '',
+        encoderLabel: '',
+        errorMsg: '',
+      },
+
+      activeAsrMode: 'local',  // 'local' | 'cloud'
+      whisperModelTab: 'download', // 'download' | 'local'
+      selectedModelFileId: 'ggml-medium-q5_0.bin',
+      largeV3Variant: 'q5_0',
+      whisperBackend: 'auto',
+      whisperThreads: 4,
+
+      whisperCli: {
+        status: 'missing',
+        progress: 0,
+        speed: '',
+        path: '',
+        sourceLabel: '',
+        errorMsg: '',
+      },
+      whisperModel: {
+        status: 'missing',
+        progress: 0,
+        speed: '',
+        name: '',
+        modelName: 'medium',
+        sizeText: '',
+        path: '',
+        sourceLabel: '',
+        errorMsg: '',
+      },
+
+      activeCloudAsrId: 'groq-whisper',
+      selectedCloudAsrId: 'groq-whisper',
+      cloudAsrProviders: [
+        {
+          id: 'groq-whisper',
+          name: 'Groq Whisper',
+          baseUrl: 'https://api.groq.com/openai/v1',
+          model: 'whisper-large-v3-turbo',
+          apiKey: '',
+          pricePerMin: '0.0007',
+          currency: 'usd',
+          maxFileMb: 25,
+          enabled: true,
+          probe: { status: 'missing', latencyMs: null, granularity: null, error: null, fingerprint: '' },
+        },
+        {
+          id: 'openai-whisper',
+          name: 'OpenAI Whisper',
+          baseUrl: 'https://api.openai.com/v1',
+          model: 'whisper-1',
+          apiKey: '',
+          pricePerMin: '0.006',
+          currency: 'usd',
+          maxFileMb: 25,
+          enabled: true,
+          probe: { status: 'missing', latencyMs: null, granularity: null, error: null, fingerprint: '' },
+        },
+      ],
+
+      llmSkipMode: false,
+      defaultLlmProviderId: 'deepseek',
+      defaultLlmModelId: 'deepseek-chat',
+      selectedLlmId: 'deepseek',
+      llmProviders: [
+        {
+          id: 'deepseek',
+          name: 'DeepSeek',
+          baseUrl: 'https://api.deepseek.com/v1',
+          apiKey: '',
+          defaultModelId: 'deepseek-chat',
+          enabled: true,
+          isLocalFree: false,
+          models: [
+            { id: 'deepseek-chat', displayName: 'DeepSeek V3', isLocalFree: false },
+            { id: 'deepseek-reasoner', displayName: 'DeepSeek R1', isLocalFree: false },
+          ],
+          probe: { status: 'missing', latencyMs: null, error: null, fingerprint: '' },
+        },
+        {
+          id: 'ollama',
+          name: 'Ollama (本地免密)',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          apiKey: '',
+          defaultModelId: 'qwen2.5:14b',
+          enabled: true,
+          isLocalFree: true,
+          models: [{ id: 'qwen2.5:14b', displayName: 'Qwen 2.5 14B', isLocalFree: true }],
+          probe: { status: 'unverified', latencyMs: null, error: null, fingerprint: '' },
+        },
+      ],
+
+      hasDemoMedia: true,
+      selectedPresetId: 'preset-default',
+      selectedNodeId: 'asr',
+      dockOpen: true,
+      presets: [],
+      newTaskNodes: [],
+    };
+
+    function makePresets() {
+      return [
+        {
+          id: 'preset-fast',
+          name: '极速直译',
+          description: '提取音频、语音识别并单轮直译',
+          builtin: true,
+          nodes: [
+            { id: 'extract_audio', name: '提取音轨', kind: 'extract_audio', enabled: true },
+            { id: 'asr', name: '语音识别', kind: 'asr', enabled: true, asrConfig: { modeOverride: null, cloudProviderIdOverride: null, localModelOverride: null } },
+            { id: 'translate', name: '字幕翻译', kind: 'llm_transform', enabled: true, llmConfig: { strategy: 'single_pass', modelOverrideId: null, temperature: 0.3, prompt: '将每条字幕简洁自然地翻译为目标语言。' } },
+          ],
+        },
+        {
+          id: 'preset-default',
+          name: '默认精翻',
+          description: '智能断句 + 原文校对 + 单轮精译',
+          builtin: true,
+          nodes: [
+            { id: 'extract_audio', name: '提取音轨', kind: 'extract_audio', enabled: true },
+            { id: 'asr', name: '语音识别', kind: 'asr', enabled: true, asrConfig: { modeOverride: null, cloudProviderIdOverride: null, localModelOverride: null } },
+            { id: 'smart_split', name: '智能断句', kind: 'smart_split', enabled: true, llmConfig: { strategy: 'single_pass', modelOverrideId: null, temperature: 0.1, prompt: '按标点与语义自然切分长句。' } },
+            { id: 'proofread_source', name: '原文校对', kind: 'llm_transform', enabled: true, llmConfig: { strategy: 'single_pass', modelOverrideId: null, temperature: 0.1, prompt: '修正语音识别同音错字与标点。' } },
+            { id: 'translate', name: '字幕翻译', kind: 'llm_transform', enabled: true, llmConfig: { strategy: 'single_pass', modelOverrideId: null, temperature: 0.3, prompt: '将每条字幕简洁自然地翻译为目标语言。' } },
+          ],
+        },
+        {
+          id: 'preset-privacy-local',
+          name: '离线隐私精翻',
+          description: '锁定本地 Whisper 与本地大模型，音视频零上传',
+          builtin: false,
+          nodes: [
+            { id: 'extract_audio', name: '提取音轨', kind: 'extract_audio', enabled: true },
+            { id: 'asr', name: '语音识别', kind: 'asr', enabled: true, asrConfig: { modeOverride: 'local', cloudProviderIdOverride: null, localModelOverride: 'medium' } },
+            { id: 'translate', name: '字幕翻译', kind: 'llm_transform', enabled: true, llmConfig: { strategy: 'single_pass', modelOverrideId: 'qwen2.5:14b', temperature: 0.3, prompt: '将每条字幕简洁自然地翻译为目标语言。' } },
+          ],
+        },
+        {
+          id: 'preset-cloud-turbo',
+          name: '长视频云端极速',
+          description: '锁定 Groq 云端 ASR + DeepSeek 极速出稿',
+          builtin: false,
+          nodes: [
+            { id: 'extract_audio', name: '提取音轨', kind: 'extract_audio', enabled: true },
+            { id: 'asr', name: '语音识别', kind: 'asr', enabled: true, asrConfig: { modeOverride: 'cloud', cloudProviderIdOverride: 'groq-whisper', localModelOverride: null } },
+            { id: 'translate', name: '字幕翻译', kind: 'llm_transform', enabled: true, llmConfig: { strategy: 'single_pass', modelOverrideId: 'deepseek-chat', temperature: 0.3, prompt: '将每条字幕简洁自然地翻译为目标语言。' } },
+          ],
+        },
+      ];
+    }
+
+    function clone(v) { return JSON.parse(JSON.stringify(v)); }
+    function escapeHtml(str) {
+      return String(str ?? '').replace(/[&<>"']/g, (s) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]));
+    }
+    function isLocalUrl(url) {
+      return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(\/|$)/i.test((url || '').trim());
+    }
+    function providerFingerprint(p) {
+      return `${(p.baseUrl || '').trim()}|${(p.model || p.defaultModelId || '').trim()}|${(p.apiKey || '').trim()}|${(state.network.proxyUrl || '').trim()}`;
+    }
+    function clearAllTimers() {
+      Object.keys(timers).forEach((k) => { clearInterval(timers[k]); delete timers[k]; });
+    }
+
+    /* =========================================================================
+       2. SCENARIOS & SILENT IP NETWORK ROUTING
+       ========================================================================= */
+    function applyScenario(code) {
+      clearAllTimers();
+      state.scenario = code;
+      state.presets = makePresets();
+      state.wizardStep = 1;
+      state.maxVisitedStep = 1;
+      state.route = 'hybrid';
+      state.activeAsrMode = 'local';
+      state.whisperModelTab = 'download';
+      state.selectedModelFileId = 'ggml-medium-q5_0.bin';
+      state.largeV3Variant = 'q5_0';
+      state.network.proxyUrl = '';
+      state.simulateDirectBlock = false;
+      state.llmSkipMode = false;
+
+      const groq = state.cloudAsrProviders[0];
+      const deepseek = state.llmProviders[0];
+      const ollama = state.llmProviders[1];
+
+      state.ffmpeg = { status: 'missing', progress: 0, speed: '', path: '', sourceLabel: '', encoderLabel: '', errorMsg: '' };
+      state.whisperCli = { status: 'missing', progress: 0, speed: '', path: '', sourceLabel: '', errorMsg: '' };
+      state.whisperModel = { status: 'missing', progress: 0, speed: '', name: '', modelName: 'medium', sizeText: '', path: '', sourceLabel: '', errorMsg: '' };
+
+      if (code === 'A') {
+        state.host = 'wizard';
+        state.silentEnv = 'cn';
+        state.network.ghMirrorEnabled = true;
+        state.network.hfMirrorEnabled = true;
+        groq.apiKey = ''; groq.probe = { status: 'missing', latencyMs: null, granularity: null, error: null, fingerprint: '' };
+        deepseek.apiKey = ''; deepseek.probe = { status: 'missing', latencyMs: null, error: null, fingerprint: '' };
+      } else if (code === 'B') {
+        state.host = 'wizard';
+        state.silentEnv = 'global';
+        state.network.ghMirrorEnabled = false;
+        state.network.hfMirrorEnabled = false;
+        groq.apiKey = ''; groq.probe = { status: 'missing', latencyMs: null, granularity: null, error: null, fingerprint: '' };
+        deepseek.apiKey = ''; deepseek.probe = { status: 'missing', latencyMs: null, error: null, fingerprint: '' };
+      } else if (code === 'C') {
+        state.host = 'workbench';
+        state.activeView = 'new-task';
+        state.silentEnv = 'cn';
+        state.network.ghMirrorEnabled = true;
+        state.network.hfMirrorEnabled = true;
+        state.ffmpeg = { status: 'ready', progress: 100, speed: '', path: 'assets/ffmpeg/ffmpeg.exe', sourceLabel: '已检测到可用', encoderLabel: '支持硬件加速导出', errorMsg: '' };
+        state.activeAsrMode = 'cloud';
+        state.activeCloudAsrId = 'groq-whisper';
+        groq.apiKey = 'gsk_demo_valid_key';
+        groq.probe = { status: 'unverified', latencyMs: null, granularity: null, error: null, fingerprint: '' };
+        deepseek.apiKey = 'sk-bad-key';
+        deepseek.probe = {
+          status: 'failed',
+          latencyMs: null,
+          error: '文本模型鉴权失败：服务商返回 401 Unauthorized，请检查 DeepSeek 的 API Key 是否有效并重新验证。',
+          fingerprint: providerFingerprint(deepseek),
+        };
+      } else if (code === 'D') {
+        state.host = 'wizard';
+        state.wizardStep = 2;
+        state.maxVisitedStep = 2;
+        state.silentEnv = 'cn';
+        state.network.ghMirrorEnabled = false;
+        state.network.hfMirrorEnabled = false;
+        state.simulateDirectBlock = true;
+      } else if (code === 'E') {
+        state.host = 'workbench';
+        state.activeView = 'new-task';
+        state.silentEnv = 'cn';
+        state.network.ghMirrorEnabled = true;
+        state.network.hfMirrorEnabled = true;
+        state.ffmpeg = { status: 'ready', progress: 100, speed: '', path: 'assets/ffmpeg/ffmpeg.exe', sourceLabel: '已就绪', encoderLabel: '支持硬件加速导出', errorMsg: '' };
+        state.whisperCli = { status: 'ready', progress: 100, speed: '', path: 'assets/whisper/whisper-cli.exe', sourceLabel: '已就绪', errorMsg: '' };
+        state.whisperModel = { status: 'ready', progress: 100, speed: '', name: 'ggml-medium-q5_0.bin', modelName: 'medium', sizeText: '539 MB', path: 'assets/models/ggml-medium-q5_0.bin', sourceLabel: '已就绪', errorMsg: '' };
+        groq.apiKey = 'gsk_demo_valid_key';
+        groq.probe = { status: 'ready', latencyMs: 198, granularity: 'word', error: null, fingerprint: providerFingerprint(groq) };
+        deepseek.apiKey = 'sk-demo_valid_key';
+        deepseek.probe = { status: 'ready', latencyMs: 224, error: null, fingerprint: providerFingerprint(deepseek) };
+        ollama.probe = { status: 'ready', latencyMs: 22, error: null, fingerprint: providerFingerprint(ollama) };
+      }
+
+      const preset = state.presets.find((p) => p.id === state.selectedPresetId) || state.presets[1];
+      state.newTaskNodes = clone(preset.nodes);
+      renderAll();
+    }
+
+    function setSilentEnv(env) {
+      state.silentEnv = env;
+      state.network.ghMirrorEnabled = env === 'cn';
+      state.network.hfMirrorEnabled = env === 'cn';
+      renderAll();
+    }
+
+    function getGithubSourceLabel() {
+      if (state.silentEnv === 'cn' && state.network.ghMirrorEnabled) {
+        return `加速源 (${state.network.ghMirrorUrl})`;
+      }
+      return 'GitHub Releases 官方源';
+    }
+
+    function getHfSourceLabel() {
+      if (state.silentEnv === 'cn' && state.network.hfMirrorEnabled) {
+        return `加速源 (${state.network.hfMirrorUrl})`;
+      }
+      return 'Hugging Face 官方源';
+    }
+
+    /* =========================================================================
+       3. READINESS ENGINE (INCLUDING CLOUD CONNECTIVITY)
+       ========================================================================= */
+    function resolveEffectiveAsr(nodes) {
+      const asrNode = nodes ? nodes.find((n) => n.kind === 'asr') : null;
+      const ov = asrNode && asrNode.asrConfig ? asrNode.asrConfig : null;
+      const mode = ov && ov.modeOverride ? ov.modeOverride : state.activeAsrMode;
+      const isOverride = Boolean(ov && ov.modeOverride);
+      const cloudId = mode === 'cloud'
+        ? (ov && ov.cloudProviderIdOverride ? ov.cloudProviderIdOverride : state.activeCloudAsrId)
+        : null;
+      const localModel = mode === 'local'
+        ? (ov && ov.localModelOverride ? ov.localModelOverride : state.whisperModel.modelName)
+        : null;
+      return { mode, isOverride, cloudId, localModel };
+    }
+
+    function evaluateCloudAsrProvider(p) {
+      if (!p) {
+        return { status: 'missing', summary: '', detail: '尚未配置或启用任何云端 ASR 提供商，请在「语音识别 (ASR)」中填写。' };
+      }
+      if (!p.baseUrl.trim() || !p.model.trim()) {
+        return { status: 'missing', summary: '', detail: `云端配置不完整：${p.name} 缺少接口地址或模型 ID。` };
+      }
+      if (!isLocalUrl(p.baseUrl) && !p.apiKey.trim()) {
+        return { status: 'missing', summary: '', detail: `缺少 API Key：${p.name} 尚未填写密钥，请在「语音识别」中填写并验证连通性。` };
+      }
+      if (p.probe.status === 'checking') {
+        return { status: 'checking', summary: `${p.name} · 检测中…`, detail: '正在校验连通性与时间戳返回能力…' };
+      }
+      if (p.probe.status === 'failed' && p.probe.fingerprint === providerFingerprint(p)) {
+        return { status: 'failed', summary: `${p.name} · 连通失败`, detail: p.probe.error };
+      }
+      if (p.probe.status === 'ready' && p.probe.fingerprint === providerFingerprint(p)) {
+        return {
+          status: 'ready',
+          summary: `${p.name} · ${p.model} (${p.probe.granularity || 'word'} 级时间戳 · ${p.probe.latencyMs}ms)`,
+          detail: null,
+        };
+      }
+      return {
+        status: 'unverified',
+        summary: `${p.name} · 待验证`,
+        detail: `云端接口尚未验证连通性：${p.name} (${p.model}) 参数已填写或刚修改，请点击「立即检测」确认可用且支持时间戳。`,
+      };
+    }
+
+    function evaluateLocalAsr(modelOverride) {
+      const cliOk = state.whisperCli.status === 'ready';
+      const modOk = state.whisperModel.status === 'ready';
+      if (cliOk && modOk) {
+        return {
+          status: 'ready',
+          summary: `本地 Whisper (${modelOverride || state.whisperModel.name || state.whisperModel.modelName} · 离线免费)`,
+          detail: null,
+        };
+      }
+      const detail = !cliOk && !modOk
+        ? '缺少本地识别程序与模型：请在「语音识别 (ASR)」中一键安装 whisper-cli 并下载或导入模型。'
+        : !cliOk
+          ? '缺少 Whisper 执行程序：请在「语音识别 (ASR)」中一键安装或导入本地文件。'
+          : '缺少 Whisper 语音模型：请在「语音识别 (ASR)」中选择档位下载或导入本地 .bin 文件。';
+      return { status: 'missing', summary: '', detail };
+    }
+
+    function evaluateLlmProvider(p, modelId) {
+      if (!p) {
+        return { status: 'missing', summary: '', detail: '未配置文本模型：请前往「文本模型 (LLM)」填写服务商，或切换为仅提取原文字幕。' };
+      }
+      if (!p.baseUrl.trim() || !modelId) {
+        return { status: 'missing', summary: '', detail: `文本模型配置不完整：${p.name} 缺少接口地址或默认模型。` };
+      }
+      const modelObj = p.models.find((m) => m.id === modelId);
+      const needsKey = !p.isLocalFree && !(modelObj && modelObj.isLocalFree) && !isLocalUrl(p.baseUrl);
+      if (needsKey && !p.apiKey.trim()) {
+        return { status: 'missing', summary: '', detail: `缺少 API Key：${p.name} 尚未填写密钥，请填写并验证连通性。` };
+      }
+      if (p.probe.status === 'checking') {
+        return { status: 'checking', summary: `${p.name} · 检测中…`, detail: '正在探测文本模型接口连通性…' };
+      }
+      if (p.probe.status === 'failed' && p.probe.fingerprint === providerFingerprint(p)) {
+        return { status: 'failed', summary: `${p.name} · 连通失败`, detail: p.probe.error };
+      }
+      if (p.probe.status === 'ready' && p.probe.fingerprint === providerFingerprint(p)) {
+        return { status: 'ready', summary: `${p.name} · ${(modelObj && modelObj.displayName) || modelId} (${p.probe.latencyMs}ms)`, detail: null };
+      }
+      return {
+        status: 'unverified',
+        summary: `${p.name} · 待验证`,
+        detail: `文本模型尚未验证连通性：${p.name} (${modelId}) 需通过连通性检测后才能保证翻译步骤正常运行。`,
+      };
+    }
+
+    function evaluateReadiness(nodes) {
+      const ffmpegOk = state.ffmpeg.status === 'ready';
+      const ffmpeg = {
+        key: 'ffmpeg',
+        title: '基础引擎 (FFmpeg & ffprobe)',
+        status: ffmpegOk ? 'ready' : 'missing',
+        summary: ffmpegOk ? `${state.ffmpeg.path} (${state.ffmpeg.encoderLabel || '已就绪'})` : '',
+        detail: ffmpegOk ? null : '缺少 FFmpeg 与 ffprobe：无法提取音轨与导出视频，请在「基础引擎」一键安装或导入本地文件。',
+        targetTab: 'engines',
+        canQuickProbe: false,
+      };
+
+      const effAsr = resolveEffectiveAsr(nodes);
+      let asrEval;
+      let asrProviderId = null;
+      if (effAsr.mode === 'local') {
+        asrEval = evaluateLocalAsr(effAsr.localModel);
+      } else {
+        const provider = (effAsr.cloudId ? state.cloudAsrProviders.find((p) => p.id === effAsr.cloudId && p.enabled) : null)
+          || state.cloudAsrProviders.find((p) => p.enabled) || null;
+        asrProviderId = provider ? provider.id : null;
+        asrEval = evaluateCloudAsrProvider(provider);
+      }
+      const asr = {
+        key: 'asr',
+        title: effAsr.isOverride ? `语音识别 (${effAsr.mode === 'local' ? '模板锁定本地' : '模板锁定云端'})` : '语音识别 (ASR)',
+        status: asrEval.status,
+        summary: asrEval.summary,
+        detail: asrEval.detail,
+        targetTab: 'asr',
+        canQuickProbe: effAsr.mode === 'cloud' && Boolean(asrProviderId) && (asrEval.status === 'unverified' || asrEval.status === 'failed'),
+        probeTarget: asrProviderId ? { kind: 'asr', id: asrProviderId } : null,
+      };
+
+      const enabledLlmNodes = nodes ? nodes.filter((n) => n.enabled && n.llmConfig) : null;
+      const needsLlm = !state.llmSkipMode && (!nodes || enabledLlmNodes.length > 0);
+      let llm;
+      if (!needsLlm) {
+        llm = {
+          key: 'llm',
+          title: '文本模型 (LLM)',
+          status: 'optional',
+          summary: state.llmSkipMode ? '已设为仅提取原文字幕（无需文本模型）' : '当前流程未启用校对或翻译步骤',
+          detail: null,
+          targetTab: 'llm',
+          canQuickProbe: false,
+        };
+      } else {
+        let targetProvider = (state.defaultLlmProviderId ? state.llmProviders.find((p) => p.id === state.defaultLlmProviderId && p.enabled) : null)
+          || state.llmProviders.find((p) => p.enabled) || null;
+        let targetModelId = state.defaultLlmModelId || (targetProvider && targetProvider.defaultModelId) || (targetProvider && targetProvider.models[0] && targetProvider.models[0].id) || '';
+        if (enabledLlmNodes) {
+          const ovNode = enabledLlmNodes.find((n) => n.llmConfig && n.llmConfig.modelOverrideId);
+          if (ovNode) {
+            const ovId = ovNode.llmConfig.modelOverrideId;
+            const owner = state.llmProviders.find((p) => p.enabled && p.models.some((m) => m.id === ovId));
+            if (owner) { targetProvider = owner; targetModelId = ovId; }
+          }
+        }
+        const llmEval = evaluateLlmProvider(targetProvider, targetModelId);
+        llm = {
+          key: 'llm',
+          title: '文本模型 (LLM)',
+          status: llmEval.status,
+          summary: llmEval.summary,
+          detail: llmEval.detail,
+          targetTab: 'llm',
+          canQuickProbe: Boolean(targetProvider) && (llmEval.status === 'unverified' || llmEval.status === 'failed'),
+          probeTarget: targetProvider ? { kind: 'llm', id: targetProvider.id } : null,
+        };
+      }
+
+      const list = [ffmpeg, asr, llm];
+      const blockingCount = list.filter((i) => i.status !== 'ready' && i.status !== 'optional').length;
+      return {
+        isReady: blockingCount === 0,
+        blockingCount,
+        hasFailed: list.some((i) => i.status === 'failed'),
+        items: { ffmpeg, asr, llm },
+        list,
+      };
+    }
+
+    function statusMeta(status) {
+      switch (status) {
+        case 'ready': return { dot: 'var(--sem-emerald)', pill: 'pill-emerald', text: '已就绪' };
+        case 'checking': return { dot: 'var(--sem-sky)', pill: 'pill-sky', text: '检测中' };
+        case 'failed': return { dot: 'var(--sem-rose)', pill: 'pill-rose', text: '连通失败' };
+        case 'unverified': return { dot: 'var(--sem-amber)', pill: 'pill-amber', text: '待验证' };
+        case 'optional': return { dot: 'var(--text-muted)', pill: 'pill-muted', text: '仅原文' };
+        default: return { dot: 'var(--sem-amber)', pill: 'pill-amber', text: '待配置' };
+      }
+    }
+
+    /* =========================================================================
+       4. DOWNLOAD, FILE PICKER & CONNECTIVITY PROBE
+       ========================================================================= */
+    function getSelectedModelMeta() {
+      if (state.selectedModelFileId === 'ggml-large-v3-q5_0.bin') return { fileId: 'ggml-large-v3-q5_0.bin', modelName: 'large-v3', sizeText: '1.08 GB' };
+      if (state.selectedModelFileId === 'ggml-large-v3.bin') return { fileId: 'ggml-large-v3.bin', modelName: 'large-v3', sizeText: '3.09 GB' };
+      const main = WHISPER_MAIN_TIERS.find((t) => t.fileId === state.selectedModelFileId);
+      if (main) return { fileId: main.fileId, modelName: main.modelName, sizeText: main.sizeText };
+      return { fileId: 'ggml-medium-q5_0.bin', modelName: 'medium', sizeText: '539 MB' };
+    }
+
+    function startDownload(key) {
+      const target = state[key];
+      if (!target) return;
+      const isGh = key === 'ffmpeg' || key === 'whisperCli';
+      const mirrorOff = isGh ? !state.network.ghMirrorEnabled : !state.network.hfMirrorEnabled;
+      const noProxy = !state.network.proxyUrl.trim();
+
+      if (state.simulateDirectBlock && mirrorOff && noProxy) {
+        target.status = 'downloading';
+        target.progress = 8;
+        target.speed = '0.1 MB/s';
+        renderAll();
+        setTimeout(() => {
+          target.status = 'error';
+          target.errorMsg = isGh
+            ? '无法连接至 GitHub Releases（请求超时），可开启国内加速源、配置代理或手动导入本地文件。'
+            : '无法连接至 Hugging Face（请求超时），可开启国内加速源、配置代理或手动导入本地文件。';
+          renderAll();
+        }, 550);
+        return;
+      }
+
+      if (timers[key]) clearInterval(timers[key]);
+      target.status = 'downloading';
+      target.errorMsg = '';
+      if (target.progress >= 100) target.progress = 0;
+
+      const usingMirror = state.silentEnv === 'cn' && (isGh ? state.network.ghMirrorEnabled : state.network.hfMirrorEnabled);
+      const baseSpeed = usingMirror ? 18.4 : 13.6;
+
+      timers[key] = setInterval(() => {
+        const inc = key === 'whisperModel' ? 16 : 20;
+        target.progress = Math.min(100, target.progress + inc);
+        target.speed = `${(baseSpeed + (Math.random() * 2 - 1)).toFixed(1)} MB/s`;
+        if (target.progress >= 100) {
+          clearInterval(timers[key]);
+          delete timers[key];
+          target.status = 'verifying';
+          renderAll();
+          setTimeout(() => {
+            target.status = 'ready';
+            if (key === 'ffmpeg') {
+              target.path = 'assets/ffmpeg/ffmpeg.exe';
+              target.sourceLabel = getGithubSourceLabel();
+              target.encoderLabel = '支持硬件加速导出';
+            } else if (key === 'whisperCli') {
+              target.path = 'assets/whisper/whisper-cli.exe';
+              target.sourceLabel = getGithubSourceLabel();
+            } else if (key === 'whisperModel') {
+              const meta = getSelectedModelMeta();
+              target.name = meta.fileId;
+              target.modelName = meta.modelName;
+              target.sizeText = meta.sizeText;
+              target.path = `assets/models/${meta.fileId}`;
+              target.sourceLabel = getHfSourceLabel();
+            }
+            showToast('SHA-256 校验通过，组件已就绪', 'success');
+            renderAll();
+          }, 420);
+        } else {
+          renderAll();
+        }
+      }, 190);
+      renderAll();
+    }
+
+    function pauseDownload(key) {
+      if (timers[key]) { clearInterval(timers[key]); delete timers[key]; }
+      state[key].status = 'paused';
+      renderAll();
+    }
+
+    function enableMirrorAndRetry(key) {
+      if (key === 'ffmpeg' || key === 'whisperCli') state.network.ghMirrorEnabled = true;
+      else state.network.hfMirrorEnabled = true;
+      showToast('已启用国内加速源并继续下载', 'success');
+      startDownload(key);
+    }
+
+    function openFilePicker(targetKey) {
+      const modal = document.getElementById('file-picker-modal');
+      const body = document.getElementById('file-picker-body');
+      const titles = {
+        ffmpeg: '导入本地 FFmpeg（自动关联同目录 ffprobe）',
+        whisperCli: '导入本地 whisper-cli 程序',
+        whisperCliCpu: '导入本地 CPU 回退版 whisper-cli',
+        whisperModel: '导入本地 Whisper 模型文件 (.bin)',
+      };
+      const placeholder = targetKey === 'whisperModel'
+        ? 'D:\\Models\\ggml-medium-q5_0.bin'
+        : targetKey === 'ffmpeg'
+          ? 'D:\\Tools\\ffmpeg\\bin\\ffmpeg.exe'
+          : 'D:\\Tools\\whisper\\whisper-cli.exe';
+
+      const files = SIMULATED_LOCAL_FILES[targetKey] || [];
+      body.innerHTML = `
+        <div class="px-5 py-3.5 hairline-b flex items-center justify-between">
+          <span class="font-semibold text-[14px]">${titles[targetKey]}</span>
+          <button type="button" class="icon-btn" onclick="closeFilePicker()" aria-label="关闭"><i data-lucide="x" class="w-4 h-4"></i></button>
+        </div>
+        <div class="px-5 py-2.5 text-[12px] hairline-b bg-[var(--bg-surface-muted)] text-[var(--text-secondary)]">
+          从本机目录选择已有文件，或输入自定义本地路径立即校验注册。
+        </div>
+        <div class="soft-divide">
+          ${files.map((f, idx) => `
+            <button type="button" class="w-full text-left px-5 py-3 flex items-center justify-between gap-3 hover:bg-[var(--bg-hover)]" onclick="confirmLocalFilePick('${targetKey}', ${idx})">
+              <div class="min-w-0">
+                <div class="font-medium text-[13px] font-mono-code truncate">${escapeHtml(f.name)}</div>
+                <div class="text-[12px] text-[var(--text-muted)] font-mono-code truncate mt-0.5">${escapeHtml(f.path)}</div>
+              </div>
+              <span class="pill pill-muted shrink-0">${escapeHtml(f.meta)}</span>
+            </button>
+          `).join('')}
+        </div>
+        <div class="p-5 border-t border-[var(--border-hairline)]">
+          <label class="form-label">或输入自定义本地路径</label>
+          <div class="flex gap-2">
+            <input id="picker-custom-input" class="form-input font-mono-code" type="text" placeholder="${placeholder}" />
+            <button type="button" class="btn btn-accent shrink-0" onclick="confirmCustomPathPick('${targetKey}')">确认导入</button>
+          </div>
+        </div>
+      `;
+      modal.hidden = false;
+      modal.classList.remove('view-hidden');
+      refreshIcons();
+    }
+
+    function closeFilePicker() {
+      const modal = document.getElementById('file-picker-modal');
+      modal.hidden = true;
+      modal.classList.add('view-hidden');
+    }
+
+    function confirmLocalFilePick(targetKey, idx) {
+      const f = (SIMULATED_LOCAL_FILES[targetKey] || [])[idx];
+      if (!f) return;
+      applyPickedLocalFile(targetKey, f.path, f.name, f.modelName || 'medium', f.sizeText || '');
+      closeFilePicker();
+    }
+
+    function confirmCustomPathPick(targetKey) {
+      const val = (document.getElementById('picker-custom-input').value || '').trim();
+      if (!val) { showToast('请输入有效的本地文件路径', 'danger'); return; }
+      const name = val.split(/[\\/]/).pop() || val;
+      if (targetKey === 'whisperModel' && !name.toLowerCase().endsWith('.bin')) {
+        showToast('Whisper 模型文件应为 .bin 格式（ggml-*.bin）', 'danger');
+        return;
+      }
+      applyPickedLocalFile(targetKey, val, name, 'custom', '本地文件');
+      closeFilePicker();
+    }
+
+    function applyPickedLocalFile(targetKey, path, name, modelName, sizeText) {
+      if (targetKey === 'ffmpeg') {
+        if (timers.ffmpeg) { clearInterval(timers.ffmpeg); delete timers.ffmpeg; }
+        state.ffmpeg = { status: 'ready', progress: 100, speed: '', path, sourceLabel: '本地文件导入', encoderLabel: '支持硬件加速导出', errorMsg: '' };
+      } else if (targetKey === 'whisperCli' || targetKey === 'whisperCliCpu') {
+        if (timers.whisperCli) { clearInterval(timers.whisperCli); delete timers.whisperCli; }
+        state.whisperCli = { status: 'ready', progress: 100, speed: '', path, sourceLabel: '本地文件导入', errorMsg: '' };
+      } else if (targetKey === 'whisperModel') {
+        if (timers.whisperModel) { clearInterval(timers.whisperModel); delete timers.whisperModel; }
+        state.whisperModel = { status: 'ready', progress: 100, speed: '', name, modelName, sizeText: sizeText || '已校验', path, sourceLabel: '本地文件导入', errorMsg: '' };
+      }
+      showToast(`已校验并注册：${name}`, 'success');
+      renderAll();
+    }
+
+    function runSimulatedProbe(kind, id) {
+      const target = kind === 'asr'
+        ? state.cloudAsrProviders.find((p) => p.id === id)
+        : state.llmProviders.find((p) => p.id === id);
+      if (!target) return;
+
+      const fp = providerFingerprint(target);
+      target.probe.status = 'checking';
+      target.probe.error = null;
+      renderAll();
+
+      setTimeout(() => {
+        const keyLower = (target.apiKey || '').toLowerCase();
+        const urlLower = (target.baseUrl || '').toLowerCase();
+        const modelLower = (target.model || target.defaultModelId || '').toLowerCase();
+
+        if (!target.baseUrl.trim()) {
+          target.probe = { status: 'missing', latencyMs: null, granularity: null, error: '接口地址为空，请填写有效的 Base URL。', fingerprint: fp };
+        } else if (kind === 'asr' && !isLocalUrl(target.baseUrl) && !target.apiKey.trim()) {
+          target.probe = { status: 'missing', latencyMs: null, granularity: null, error: '缺少 API Key，无法发起云端识别测试。', fingerprint: fp };
+        } else if (kind === 'llm' && !target.isLocalFree && !isLocalUrl(target.baseUrl) && !target.apiKey.trim()) {
+          target.probe = { status: 'missing', latencyMs: null, error: '缺少 API Key，无法发起文本模型测试。', fingerprint: fp };
+        } else if (keyLower.includes('bad') || keyLower.includes('invalid')) {
+          target.probe = {
+            status: 'failed', latencyMs: null, granularity: null,
+            error: `${kind === 'asr' ? '云端 ASR ' : '文本模型'}鉴权失败：服务商返回 401 Unauthorized，请核对 API Key 后重试。`,
+            fingerprint: fp,
+          };
+          showToast(`${target.name} 连通性验证失败（401）`, 'danger');
+        } else if (urlLower.includes('timeout')) {
+          target.probe = {
+            status: 'failed', latencyMs: null, granularity: null,
+            error: `连接超时：无法访问 ${target.baseUrl}，请检查网络或下方代理配置。`,
+            fingerprint: fp,
+          };
+          showToast(`${target.name} 连接超时`, 'danger');
+        } else if (kind === 'asr' && modelLower.includes('no-ts')) {
+          target.probe = {
+            status: 'failed', latencyMs: null, granularity: null,
+            error: `接口未返回时间戳：模型 ${target.model} 不支持句级/词级时间轴，请更换为支持时间戳的模型或切换本地 Whisper。`,
+            fingerprint: fp,
+          };
+          showToast(`${target.name} 缺少时间戳支持`, 'danger');
+        } else {
+          const latency = isLocalUrl(target.baseUrl) ? 22 + Math.floor(Math.random() * 18) : 175 + Math.floor(Math.random() * 130);
+          target.probe = { status: 'ready', latencyMs: latency, granularity: kind === 'asr' ? 'word' : null, error: null, fingerprint: fp };
+          showToast(`${target.name} 连通性验证通过 (${latency}ms)`, 'success');
+        }
+        renderAll();
+      }, 420);
+    }
+
+    function checkAllConnectivity() {
+      const report = evaluateReadiness(null);
+      let triggered = 0;
+      if (report.items.asr.probeTarget) { runSimulatedProbe(report.items.asr.probeTarget.kind, report.items.asr.probeTarget.id); triggered++; }
+      if (report.items.llm.probeTarget) { runSimulatedProbe(report.items.llm.probeTarget.kind, report.items.llm.probeTarget.id); triggered++; }
+      if (triggered === 0) showToast('当前无需或尚未填写云端密钥，请检查配置后再检测', 'warning');
+    }
+
+    /* =========================================================================
+       5. SHARED REUSABLE MODULES (USED BY BOTH WIZARD & MODELS SETTINGS)
+       ========================================================================= */
+    function renderDownloadChannelBar(scope, hasError) {
+      const isCn = state.silentEnv === 'cn';
+      const isOpen = Boolean(state.networkBarOpen[scope] || hasError);
+      const isEngines = scope === 'engines';
+      const mirrorOn = isEngines ? state.network.ghMirrorEnabled : (state.network.ghMirrorEnabled || state.network.hfMirrorEnabled);
+      const summaryText = state.network.proxyUrl.trim()
+        ? `代理已启用 (${state.network.proxyUrl.trim()})`
+        : isCn && mirrorOn
+          ? (isEngines ? `国内加速源 (${state.network.ghMirrorUrl})` : `国内加速源 (ghfast.top · hf-mirror.com)`)
+          : '官方源直连';
+
+      return `
+        <div class="bg-[var(--bg-surface-muted)] border-b border-[var(--border-soft)]">
+          <div class="px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${(isCn && mirrorOn) || state.network.proxyUrl.trim() ? 'var(--sem-emerald)' : 'var(--text-muted)'};"></span>
+              <span class="font-medium text-[var(--text-primary)]">下载通道：</span>
+              <span class="text-[var(--text-secondary)] truncate">${escapeHtml(summaryText)}</span>
+            </div>
+            <div class="flex items-center gap-3 shrink-0">
+              ${isCn ? `
+                <label class="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-secondary)]">
+                  <input type="checkbox" ${mirrorOn ? 'checked' : ''} onchange="${isEngines ? 'state.network.ghMirrorEnabled=this.checked;' : 'state.network.ghMirrorEnabled=this.checked; state.network.hfMirrorEnabled=this.checked;'} renderAll();" style="accent-color: var(--accent);" />
+                  <span>国内加速</span>
+                </label>
+              ` : ''}
+              <button type="button" class="font-medium hover:underline" style="color: var(--accent-text);" onclick="state.networkBarOpen['${scope}']=!state.networkBarOpen['${scope}']; renderAll();">
+                ${isOpen ? '收起网络配置 ▴' : (isCn ? '调整镜像 / 代理 ▾' : '配置代理 ▾')}
+              </button>
+            </div>
+          </div>
+          ${isOpen ? `
+            <div class="px-5 pb-3.5 pt-2.5 border-t border-[var(--border-soft)] grid grid-cols-12 gap-3">
+              ${isCn ? `
+                <div class="col-span-12 ${isEngines ? 'sm:col-span-6' : 'sm:col-span-4'}">
+                  <label class="form-label">GitHub 镜像（${isEngines ? '下载 FFmpeg' : '下载 whisper-cli'}）</label>
+                  <input class="form-input font-mono-code" value="${escapeHtml(state.network.ghMirrorUrl)}" ${state.network.ghMirrorEnabled ? '' : 'disabled'} oninput="state.network.ghMirrorUrl=this.value" />
+                </div>
+                ${!isEngines ? `
+                  <div class="col-span-12 sm:col-span-4">
+                    <label class="form-label">Hugging Face 镜像（下载 Whisper 模型）</label>
+                    <input class="form-input font-mono-code" value="${escapeHtml(state.network.hfMirrorUrl)}" ${state.network.hfMirrorEnabled ? '' : 'disabled'} oninput="state.network.hfMirrorUrl=this.value" />
+                  </div>
+                ` : ''}
+              ` : ''}
+              <div class="col-span-12 ${isCn ? (isEngines ? 'sm:col-span-6' : 'sm:col-span-4') : ''}">
+                <label class="form-label">HTTP / SOCKS5 代理（全局共享 · 下载与云端 API 共用）</label>
+                <input class="form-input font-mono-code" placeholder="http://127.0.0.1:7890" value="${escapeHtml(state.network.proxyUrl)}" oninput="updateNetworkProxy(this.value)" />
+              </div>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    function renderModuleEngines(context) {
+      const f = state.ffmpeg;
+      const isCn = state.silentEnv === 'cn';
+      const sourceText = getGithubSourceLabel();
+      const useAccentPrimary = f.status === 'missing' || f.status === 'paused' || f.status === 'error';
+
+      let actionsHtml = '';
+      if (f.status === 'ready') {
+        actionsHtml = `
+          <button type="button" class="btn btn-secondary btn-sm" onclick="openFilePicker('ffmpeg')">更换文件</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="state.ffmpeg.status='missing'; state.ffmpeg.path=''; renderAll(); showToast('已模拟移除 FFmpeg', 'info');">模拟移除</button>
+        `;
+      } else if (f.status === 'downloading') {
+        actionsHtml = `<button type="button" class="btn btn-secondary btn-sm" onclick="pauseDownload('ffmpeg')">暂停下载</button>`;
+      } else if (f.status === 'paused') {
+        actionsHtml = `
+          <button type="button" class="btn btn-accent btn-sm" onclick="startDownload('ffmpeg')">继续下载</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="openFilePicker('ffmpeg')">导入本地文件</button>
+        `;
+      } else if (f.status === 'verifying') {
+        actionsHtml = `<button type="button" class="btn btn-secondary btn-sm" disabled>校验中…</button>`;
+      } else {
+        actionsHtml = `
+          <button type="button" class="btn ${useAccentPrimary ? 'btn-accent' : 'btn-secondary'} btn-sm" onclick="startDownload('ffmpeg')">
+            <i data-lucide="download" class="w-3.5 h-3.5"></i>
+            <span>一键安装（含 ffprobe）</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="openFilePicker('ffmpeg')">
+            <i data-lucide="folder-open" class="w-3.5 h-3.5"></i>
+            <span>导入本地文件</span>
+          </button>
+        `;
+      }
+
+      const progressHtml = (f.status === 'downloading' || f.status === 'paused' || f.status === 'verifying') ? `
+        <div class="mt-3 space-y-1.5">
+          <div class="progress-track"><div class="progress-fill ${f.status === 'verifying' ? 'done' : ''}" style="width: ${f.progress}%"></div></div>
+          <div class="flex justify-between text-[12px] text-[var(--text-muted)] tabular">
+            <span>${f.status === 'verifying' ? '正在执行 SHA-256 完整性校验…' : f.status === 'paused' ? '已保留断点分片 (.part)，可随时继续' : `${sourceText} · ${f.speed}`}</span>
+            <span>${f.progress}%</span>
+          </div>
+        </div>
+      ` : '';
+
+      const errorHtml = f.status === 'error' ? `
+        <div class="p-3.5 rounded-[10px] flex items-start justify-between flex-wrap gap-3 text-[12px]" style="background-color: var(--sem-rose-bg); color: var(--sem-rose-fg);">
+          <span class="leading-relaxed">${escapeHtml(f.errorMsg)}</span>
+          <div class="flex items-center gap-2 shrink-0">
+            ${isCn ? `<button type="button" class="btn btn-secondary btn-sm" onclick="enableMirrorAndRetry('ffmpeg')">开启国内加速源重试</button>` : `<button type="button" class="btn btn-secondary btn-sm" onclick="startDownload('ffmpeg')">重试下载</button>`}
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openFilePicker('ffmpeg')">导入本地文件</button>
+          </div>
+        </div>
+      ` : '';
+
+      return `
+        <section class="unit-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-[var(--border-soft)] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-[14px] font-semibold">公共底层媒体引擎（FFmpeg &amp; ffprobe）</h2>
+              <p class="text-[12px] text-[var(--text-muted)] mt-0.5">无论使用本地还是云端语音识别，均依赖此组件提取音轨、探测媒体与导出视频</p>
+            </div>
+            <span class="pill ${f.status === 'ready' ? 'pill-emerald' : f.status === 'error' ? 'pill-rose' : 'pill-amber'}">
+              ${f.status === 'ready' ? '已就绪' : f.status === 'downloading' ? `安装中 ${f.progress}%` : f.status === 'error' ? '安装失败' : '未安装'}
+            </span>
+          </div>
+
+          ${renderDownloadChannelBar('engines', f.status === 'error')}
+
+          <div class="p-5 space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+              <div class="flex-1 min-w-0 space-y-1">
+                <div class="flex items-center flex-wrap gap-2">
+                  <span class="text-[14px] font-semibold">FFmpeg &amp; ffprobe 静态组件</span>
+                  <span class="text-[12px] text-[var(--text-muted)] tabular">(~48.6 MB)</span>
+                </div>
+                <div class="text-[12px] text-[var(--text-muted)]">
+                  下载源：${sourceText} · 支持断点续传与 SHA-256 自动校验（选择本地 ffmpeg 时自动关联同目录 ffprobe）
+                </div>
+                ${f.path ? `
+                  <div class="pt-1 flex flex-wrap items-center gap-2 text-[12px]">
+                    <span class="font-mono-code text-[var(--text-secondary)] truncate" title="${escapeHtml(f.path)}">路径：${escapeHtml(f.path)}</span>
+                    <span class="pill pill-muted">${escapeHtml(f.encoderLabel || '支持硬件加速导出')}</span>
+                  </div>
+                ` : ''}
+                ${progressHtml}
+              </div>
+              <div class="flex items-center gap-2 shrink-0">${actionsHtml}</div>
+            </div>
+
+            ${errorHtml}
+          </div>
+        </section>
+      `;
+    }
+
+    function renderModuleAsr(context) {
+      const isLocal = state.activeAsrMode === 'local';
+      const isCn = state.silentEnv === 'cn';
+      const localEval = evaluateLocalAsr(state.whisperModel.modelName);
+      const activeCloud = state.cloudAsrProviders.find((p) => p.id === state.activeCloudAsrId) || state.cloudAsrProviders[0];
+      const cloudEval = evaluateCloudAsrProvider(activeCloud);
+
+      // 1) Compact single-row mode switcher (no big cards!)
+      const modeSwitchHtml = `
+        <section class="unit-card px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div class="min-w-0">
+            <div class="text-[14px] font-semibold">默认语音识别方式</div>
+            <div class="text-[12px] text-[var(--text-muted)] mt-0.5">本地离线或云端 API 二选一，日常只需配置并启用其中一种</div>
+          </div>
+          <div class="segmented shrink-0" role="radiogroup" aria-label="默认语音识别方式">
+            <button type="button" role="radio" aria-checked="${isLocal}" class="segmented-btn ${isLocal ? 'active' : ''}" onclick="switchGlobalAsrMode('local')">
+              <span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${statusMeta(localEval.status).dot};"></span>
+              <span>本地离线 Whisper</span>
+            </button>
+            <button type="button" role="radio" aria-checked="${!isLocal}" class="segmented-btn ${!isLocal ? 'active' : ''}" onclick="switchGlobalAsrMode('cloud')">
+              <span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${statusMeta(cloudEval.status).dot};"></span>
+              <span>云端 ASR API</span>
+            </button>
+          </div>
+        </section>
+      `;
+
+      if (isLocal) {
+        const cli = state.whisperCli;
+        const mod = state.whisperModel;
+
+        const cliProgressHtml = (cli.status === 'downloading' || cli.status === 'paused' || cli.status === 'verifying') ? `
+          <div class="mt-2.5 space-y-1">
+            <div class="progress-track"><div class="progress-fill ${cli.status === 'verifying' ? 'done' : ''}" style="width: ${cli.progress}%"></div></div>
+            <div class="flex justify-between text-[12px] text-[var(--text-muted)] tabular">
+              <span>${cli.status === 'verifying' ? 'SHA-256 校验中…' : `${getGithubSourceLabel()} · ${cli.speed}`}</span>
+              <span>${cli.progress}%</span>
+            </div>
+          </div>
+        ` : '';
+
+        const cliActionsHtml = cli.status === 'ready'
+          ? `
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openFilePicker('whisperCli')">更换文件</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="state.whisperCli.status='missing'; state.whisperCli.path=''; renderAll();">模拟移除</button>
+          `
+          : cli.status === 'downloading'
+            ? `<button type="button" class="btn btn-secondary btn-sm" onclick="pauseDownload('whisperCli')">暂停</button>`
+            : `
+              <button type="button" class="btn btn-accent btn-sm" onclick="startDownload('whisperCli')">
+                <i data-lucide="download" class="w-3.5 h-3.5"></i>
+                <span>一键安装</span>
+              </button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="openFilePicker('whisperCli')">导入本地文件</button>
+            `;
+
+        let modelBodyHtml = '';
+        if (state.whisperModelTab === 'local') {
+          modelBodyHtml = `
+            <div class="p-4 rounded-[10px] bg-[var(--bg-surface-muted)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div class="min-w-0">
+                <div class="text-[13px] font-semibold">导入本机已有的 Whisper 模型文件 (.bin)</div>
+                <div class="text-[12px] text-[var(--text-muted)] mt-0.5">支持任意标准 ggml-*.bin 量化或完整版模型，选中后立即校验注册</div>
+              </div>
+              <button type="button" class="btn ${mod.status === 'ready' ? 'btn-secondary' : 'btn-accent'} btn-sm shrink-0" onclick="openFilePicker('whisperModel')">
+                <i data-lucide="folder-open" class="w-3.5 h-3.5"></i>
+                <span>浏览本地 .bin 文件…</span>
+              </button>
+            </div>
+          `;
+        } else {
+          const cardsHtml = WHISPER_MAIN_TIERS.map((t) => {
+            const isLarge = t.key === 'large-v3';
+            const active = isLarge
+              ? (state.selectedModelFileId === 'ggml-large-v3-q5_0.bin' || state.selectedModelFileId === 'ggml-large-v3.bin')
+              : (state.selectedModelFileId === t.fileId);
+            const displaySize = isLarge && state.largeV3Variant === 'fp16' ? t.fullSizeText : t.sizeText;
+            const displayFile = isLarge && state.largeV3Variant === 'fp16' ? t.fullFileId : t.fileId;
+            return `
+              <div class="res-card ${active ? 'active' : ''}" role="radio" aria-checked="${active}" tabindex="0" onclick="selectMainWhisperTier('${t.key}')">
+                <div class="flex items-center justify-between gap-2 w-full">
+                  <span class="res-card-title text-[14px] font-semibold">${t.title}</span>
+                  ${t.badge ? `<span class="pill pill-sky">${t.badge}</span>` : `<span class="text-[12px] font-semibold tabular text-[var(--text-secondary)]">${displaySize}</span>`}
+                </div>
+                <div class="flex items-baseline justify-between gap-2 text-[12px]">
+                  <span class="font-mono-code font-medium">${t.modelLabel}</span>
+                  ${t.badge ? `<span class="font-semibold tabular text-[var(--text-secondary)]">${displaySize}</span>` : ''}
+                </div>
+                <div class="text-[12px] text-[var(--text-muted)] tabular">${t.params} · ${t.ram}</div>
+                <div class="space-y-1 pt-1.5 border-t border-[var(--border-soft)] text-[12px]">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[var(--text-secondary)]">速度</span>
+                    <div class="flex items-center gap-1.5">${renderMeterBars(t.speedScore, 'speed')}<span class="tabular text-[var(--text-muted)]">${t.speedScore}/5</span></div>
+                  </div>
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[var(--text-secondary)]">精度</span>
+                    <div class="flex items-center gap-1.5">${renderMeterBars(t.accScore, 'acc')}<span class="tabular text-[var(--text-muted)]">${t.accScore}/5</span></div>
+                  </div>
+                </div>
+                <p class="text-[12px] text-[var(--text-secondary)] leading-relaxed flex-1">${t.scene}</p>
+                ${isLarge ? `
+                  <div class="flex items-center gap-1.5 pt-1" onclick="event.stopPropagation()">
+                    <button type="button" class="px-2 py-0.5 rounded-[6px] text-[12px] tabular border border-[var(--border-hairline)]" style="background-color: ${state.largeV3Variant === 'q5_0' ? 'var(--active-bg)' : 'transparent'}; color: ${state.largeV3Variant === 'q5_0' ? 'var(--active-fg)' : 'var(--text-muted)'};" onclick="setLargeV3Variant('q5_0')">q5_0 (1.08 GB)</button>
+                    <button type="button" class="px-2 py-0.5 rounded-[6px] text-[12px] tabular border border-[var(--border-hairline)]" style="background-color: ${state.largeV3Variant === 'fp16' ? 'var(--active-bg)' : 'transparent'}; color: ${state.largeV3Variant === 'fp16' ? 'var(--active-fg)' : 'var(--text-muted)'};" onclick="setLargeV3Variant('fp16')">fp16 (3.09 GB)</button>
+                  </div>
+                ` : ''}
+                <div class="font-mono-code text-[12px] text-[var(--text-muted)] truncate pt-1.5 border-t border-[var(--border-soft)]">${displayFile}</div>
+              </div>
+            `;
+          }).join('');
+
+          const modProgressHtml = (mod.status === 'downloading' || mod.status === 'paused' || mod.status === 'verifying') ? `
+            <div class="space-y-1">
+              <div class="progress-track"><div class="progress-fill ${mod.status === 'verifying' ? 'done' : ''}" style="width: ${mod.progress}%"></div></div>
+              <div class="flex justify-between text-[12px] text-[var(--text-muted)] tabular">
+                <span>${mod.status === 'verifying' ? 'SHA-256 校验中…' : mod.status === 'paused' ? '已暂停（保留断点）' : `${getHfSourceLabel()} · ${mod.speed}`}</span>
+                <span>${mod.progress}%</span>
+              </div>
+            </div>
+          ` : '';
+
+          const selMeta = getSelectedModelMeta();
+          const modelBtnPrimary = cli.status === 'ready' && mod.status !== 'ready';
+          modelBodyHtml = `
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3">${cardsHtml}</div>
+
+            <div class="flex items-center justify-between flex-wrap gap-3 pt-1">
+              <span class="text-[12px] text-[var(--text-secondary)]">
+                当前已选：<span class="font-mono-code font-medium">${selMeta.fileId}</span> <span class="tabular text-[var(--text-muted)]">(${selMeta.sizeText})</span>
+              </span>
+              <div class="flex items-center gap-2">
+                ${mod.status === 'downloading'
+                  ? `<button type="button" class="btn btn-secondary btn-sm" onclick="pauseDownload('whisperModel')">暂停下载</button>`
+                  : `<button type="button" class="btn ${modelBtnPrimary ? 'btn-accent' : 'btn-secondary'} btn-sm" onclick="startDownload('whisperModel')"><i data-lucide="download" class="w-3.5 h-3.5"></i><span>${mod.status === 'paused' ? '继续下载所选模型' : '一键下载所选模型'}</span></button>`
+                }
+              </div>
+            </div>
+            ${modProgressHtml}
+          `;
+        }
+
+        return modeSwitchHtml + `
+          <section class="unit-card overflow-hidden">
+            ${renderDownloadChannelBar('asr', cli.status === 'error' || mod.status === 'error')}
+            <div class="soft-divide">
+              <!-- 1. whisper-cli -->
+              <div class="p-5 space-y-2.5">
+                <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                  <div class="flex-1 min-w-0 space-y-1">
+                    <div class="flex items-center flex-wrap gap-2">
+                      <span class="text-[14px] font-semibold">1. Whisper 执行程序</span>
+                      <span class="text-[12px] text-[var(--text-muted)] tabular">(~14.2 MB)</span>
+                      <span class="pill ${cli.status === 'ready' ? 'pill-emerald' : cli.status === 'error' ? 'pill-rose' : 'pill-amber'}">${cli.status === 'ready' ? '已就绪' : cli.status === 'error' ? '失败' : '未安装'}</span>
+                    </div>
+                    ${cli.path
+                      ? `<div class="text-[12px] font-mono-code text-[var(--text-secondary)] truncate">${escapeHtml(cli.path)}</div>`
+                      : `<div class="text-[12px] text-[var(--text-muted)]">来源：${getGithubSourceLabel()} · <button type="button" class="hover:underline" style="color: var(--accent-text);" onclick="openFilePicker('whisperCliCpu')">导入纯 CPU 回退版</button></div>`
+                    }
+                    ${cliProgressHtml}
+                  </div>
+                  <div class="flex items-center gap-2 shrink-0">${cliActionsHtml}</div>
+                </div>
+                ${cli.status === 'error' ? `
+                  <div class="p-3 rounded-[10px] flex items-center justify-between flex-wrap gap-2 text-[12px]" style="background-color: var(--sem-rose-bg); color: var(--sem-rose-fg);">
+                    <span>${escapeHtml(cli.errorMsg)}</span>
+                    ${isCn ? `<button type="button" class="btn btn-secondary btn-sm" onclick="enableMirrorAndRetry('whisperCli')">开启国内加速源重试</button>` : `<button type="button" class="btn btn-secondary btn-sm" onclick="openFilePicker('whisperCli')">导入本地文件</button>`}
+                  </div>
+                ` : ''}
+              </div>
+
+              <!-- 2. Whisper Model -->
+              <div class="p-5 space-y-3.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <span class="text-[14px] font-semibold">2. Whisper 语音模型 (.bin)</span>
+                    <span class="pill ${mod.status === 'ready' ? 'pill-emerald' : mod.status === 'error' ? 'pill-rose' : 'pill-amber'}">${mod.status === 'ready' ? '已就绪' : '未安装'}</span>
+                  </div>
+                  ${mod.status === 'ready' ? `
+                    <div class="flex items-center gap-2 text-[12px]">
+                      <span class="font-mono-code" style="color: var(--sem-emerald-fg);">${escapeHtml(mod.name)} (${escapeHtml(mod.sizeText)})</span>
+                      <button type="button" class="btn btn-ghost btn-sm" onclick="state.whisperModel.status='missing'; state.whisperModel.path=''; renderAll();">模拟移除</button>
+                    </div>
+                  ` : ''}
+                </div>
+
+                <div class="segmented">
+                  <button type="button" class="segmented-btn ${state.whisperModelTab === 'download' ? 'active' : ''}" onclick="state.whisperModelTab='download'; renderAll();">在线下载模型</button>
+                  <button type="button" class="segmented-btn ${state.whisperModelTab === 'local' ? 'active' : ''}" onclick="state.whisperModelTab='local'; renderAll();">导入本地 .bin 文件</button>
+                </div>
+
+                ${modelBodyHtml}
+              </div>
+
+              <!-- 3. Local Params -->
+              <div class="p-5">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label class="form-label" for="local-backend-sel">计算后端</label>
+                    <select id="local-backend-sel" class="form-select" onchange="state.whisperBackend=this.value">
+                      <option value="auto" ${state.whisperBackend === 'auto' ? 'selected' : ''}>自动优先 GPU（失败自动回退 CPU）</option>
+                      <option value="cpu_only" ${state.whisperBackend === 'cpu_only' ? 'selected' : ''}>仅使用 CPU</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="form-label" for="local-threads-inp">CPU 线程数</label>
+                    <input id="local-threads-inp" type="number" min="1" max="64" class="form-input tabular" value="${state.whisperThreads}" onchange="state.whisperThreads=Math.max(1, Number(this.value)||4);" />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        `;
+      }
+
+      // Branch B: Cloud ASR
+      const draftP = state.cloudAsrProviders.find((p) => p.id === state.selectedCloudAsrId) || state.cloudAsrProviders[0];
+      const draftEval = evaluateCloudAsrProvider(draftP);
+      const draftMeta = statusMeta(draftEval.status);
+      const needVerifyBtnPrimary = draftEval.status !== 'ready';
+
+      return modeSwitchHtml + `
+        <div class="grid grid-cols-2 lg:grid-cols-3 gap-3">
+          ${state.cloudAsrProviders.map((p) => {
+            const isSelected = p.id === draftP.id;
+            const isActiveCloud = state.activeAsrMode === 'cloud' && state.activeCloudAsrId === p.id;
+            const pEval = evaluateCloudAsrProvider(p);
+            const pMeta = statusMeta(pEval.status);
+            return `
+              <button type="button" class="res-card ${isSelected ? 'active' : ''}" onclick="state.selectedCloudAsrId='${p.id}'; renderAll();">
+                <div class="flex items-center justify-between gap-2 w-full">
+                  <span class="res-card-title text-[14px] font-semibold truncate">${escapeHtml(p.name)}</span>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    ${isActiveCloud ? '<span class="pill pill-emerald">当前使用</span>' : ''}
+                    <span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${pMeta.dot};"></span>
+                  </div>
+                </div>
+                <div class="text-[12px] text-[var(--text-secondary)] truncate">${escapeHtml(p.model)}</div>
+              </button>
+            `;
+          }).join('')}
+          <button type="button" class="res-card-add" onclick="addCloudAsrProvider()">
+            <i data-lucide="plus" class="w-4 h-4"></i>
+            <span>新增云端服务商</span>
+          </button>
+        </div>
+
+        <section class="unit-card p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-[14px] font-semibold">${escapeHtml(draftP.name)} 连接配置</h2>
+            <span class="pill ${draftMeta.pill}">${draftMeta.text}</span>
+          </div>
+
+          <div class="grid grid-cols-12 gap-4">
+            <div class="col-span-12 sm:col-span-4">
+              <label class="form-label">提供商名称</label>
+              <input class="form-input" value="${escapeHtml(draftP.name)}" oninput="updateCloudAsrField('${draftP.id}', 'name', this.value)" />
+            </div>
+            <div class="col-span-12 sm:col-span-8">
+              <label class="form-label">接口 Base URL（含 timeout 模拟超时）</label>
+              <input class="form-input font-mono-code" value="${escapeHtml(draftP.baseUrl)}" oninput="updateCloudAsrField('${draftP.id}', 'baseUrl', this.value)" />
+            </div>
+            <div class="col-span-12 sm:col-span-4">
+              <label class="form-label">模型 ID（含 no-ts 模拟缺少时间戳）</label>
+              <input class="form-input font-mono-code" value="${escapeHtml(draftP.model)}" oninput="updateCloudAsrField('${draftP.id}', 'model', this.value)" />
+            </div>
+            <div class="col-span-12 sm:col-span-8">
+              <label class="form-label">API Key（含 bad 模拟 401；永不回显日志）</label>
+              <input type="password" class="form-input font-mono-code" value="${escapeHtml(draftP.apiKey)}" placeholder="请输入 API Key" oninput="updateCloudAsrField('${draftP.id}', 'apiKey', this.value)" />
+            </div>
+            <div class="col-span-12">
+              <label class="form-label">网络代理（可选，全局共享 · 用于访问当前云端 ASR 接口与连通性检测，修改后需重新验证）</label>
+              <input class="form-input font-mono-code" placeholder="http://127.0.0.1:7890（直连留空；与文本模型及资源下载共用）" value="${escapeHtml(state.network.proxyUrl)}" oninput="updateNetworkProxy(this.value)" />
+            </div>
+          </div>
+
+          <div class="px-3.5 py-2.5 rounded-[10px] flex items-start gap-2.5 text-[12px]" style="background-color: ${draftEval.status === 'ready' ? 'var(--sem-emerald-bg)' : draftEval.status === 'failed' ? 'var(--sem-rose-bg)' : 'var(--sem-amber-bg)'}; color: ${draftEval.status === 'ready' ? 'var(--sem-emerald-fg)' : draftEval.status === 'failed' ? 'var(--sem-rose-fg)' : 'var(--sem-amber-fg)'};">
+            <span class="w-2 h-2 rounded-full shrink-0 mt-1.5" style="background-color: ${draftMeta.dot};"></span>
+            <span class="leading-relaxed">${escapeHtml(draftEval.detail || `连通性与时间戳验证通过：${draftEval.summary}`)}</span>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+            ${state.activeCloudAsrId !== draftP.id ? `
+              <button type="button" class="btn btn-secondary mr-auto" onclick="state.activeCloudAsrId='${draftP.id}'; renderAll(); showToast('已切换当前云端 ASR 为 ${escapeHtml(draftP.name)}', 'info');">设为当前使用</button>
+            ` : ''}
+            <button type="button" class="btn btn-secondary" ${draftP.probe.status === 'checking' ? 'disabled' : ''} onclick="runSimulatedProbe('asr', '${draftP.id}')">
+              ${draftP.probe.status === 'checking' ? '正在检测…' : '测试连通性'}
+            </button>
+            <button type="button" class="btn ${needVerifyBtnPrimary || context === 'settings' ? 'btn-accent' : 'btn-secondary'}" onclick="runSimulatedProbe('asr', '${draftP.id}')">
+              <i data-lucide="save" class="w-4 h-4"></i>
+              <span>保存并验证</span>
+            </button>
+          </div>
+        </section>
+      `;
+    }
+
+    function renderModuleLlm(context) {
+      const modeToggleHtml = `
+        <section class="unit-card px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div class="min-w-0">
+            <div class="text-[14px] font-semibold">文本模型用途</div>
+            <div class="text-[12px] text-[var(--text-muted)] mt-0.5">用于智能断句、原文纠错与双语翻译；若仅需提取原文字幕可跳过</div>
+          </div>
+          <div class="segmented shrink-0" role="radiogroup" aria-label="文本模型用途">
+            <button type="button" role="radio" aria-checked="${!state.llmSkipMode}" class="segmented-btn ${!state.llmSkipMode ? 'active' : ''}" onclick="state.llmSkipMode=false; renderAll();">配置文本模型</button>
+            <button type="button" role="radio" aria-checked="${state.llmSkipMode}" class="segmented-btn ${state.llmSkipMode ? 'active' : ''}" onclick="state.llmSkipMode=true; renderAll();">暂不配置（仅原文字幕）</button>
+          </div>
+        </section>
+      `;
+
+      if (state.llmSkipMode) {
+        return modeToggleHtml + `
+          <section class="unit-card p-5 text-[13px] text-[var(--text-secondary)]">
+            已选择仅提取原文字幕模式。任务将只运行「基础引擎提取音轨 + 语音识别」，随时可在此处重新启用文本模型。
+          </section>
+        `;
+      }
+
+      const draftP = state.llmProviders.find((p) => p.id === state.selectedLlmId) || state.llmProviders[0];
+      const modelId = draftP.defaultModelId || (draftP.models[0] && draftP.models[0].id) || '';
+      const evalRes = evaluateLlmProvider(draftP, modelId);
+      const meta = statusMeta(evalRes.status);
+      const needVerifyBtnPrimary = evalRes.status !== 'ready';
+
+      return modeToggleHtml + `
+        <div class="grid grid-cols-2 lg:grid-cols-3 gap-3">
+          ${state.llmProviders.map((p) => {
+            const isSelected = p.id === draftP.id;
+            const isDef = p.id === state.defaultLlmProviderId;
+            const pEval = evaluateLlmProvider(p, p.defaultModelId);
+            const pMeta = statusMeta(pEval.status);
+            return `
+              <button type="button" class="res-card ${isSelected ? 'active' : ''}" onclick="state.selectedLlmId='${p.id}'; renderAll();">
+                <div class="flex items-center justify-between gap-2 w-full">
+                  <span class="res-card-title text-[14px] font-semibold truncate">${escapeHtml(p.name)}</span>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    ${isDef ? '<span class="pill pill-emerald">默认</span>' : ''}
+                    <span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${pMeta.dot};"></span>
+                  </div>
+                </div>
+                <div class="text-[12px] text-[var(--text-secondary)] truncate">${escapeHtml(p.defaultModelId)} · ${p.models.length} 个模型</div>
+              </button>
+            `;
+          }).join('')}
+        </div>
+
+        <section class="unit-card p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-[14px] font-semibold">${escapeHtml(draftP.name)} 连接配置</h2>
+            <span class="pill ${meta.pill}">${meta.text}</span>
+          </div>
+
+          <div class="grid grid-cols-12 gap-4">
+            <div class="col-span-12 sm:col-span-4">
+              <label class="form-label">提供商名称</label>
+              <input class="form-input" value="${escapeHtml(draftP.name)}" oninput="updateLlmField('${draftP.id}', 'name', this.value)" />
+            </div>
+            <div class="col-span-12 sm:col-span-8">
+              <label class="form-label">接口 Base URL（含 timeout 模拟超时）</label>
+              <input class="form-input font-mono-code" value="${escapeHtml(draftP.baseUrl)}" oninput="updateLlmField('${draftP.id}', 'baseUrl', this.value)" />
+            </div>
+            <div class="col-span-12 sm:col-span-4">
+              <label class="form-label">默认模型</label>
+              <select class="form-select" onchange="updateLlmField('${draftP.id}', 'defaultModelId', this.value)">
+                ${draftP.models.map((m) => `<option value="${m.id}" ${m.id === draftP.defaultModelId ? 'selected' : ''}>${escapeHtml(m.displayName)} (${m.id})</option>`).join('')}
+              </select>
+            </div>
+            <div class="col-span-12 sm:col-span-8">
+              <label class="form-label">API Key${draftP.isLocalFree ? '（本地免密端点无需填写）' : '（含 bad 模拟 401）'}</label>
+              <input type="password" class="form-input font-mono-code" value="${escapeHtml(draftP.apiKey)}" placeholder="${draftP.isLocalFree ? '本地免密服务可留空' : '请输入 API Key'}" oninput="updateLlmField('${draftP.id}', 'apiKey', this.value)" />
+            </div>
+            <div class="col-span-12">
+              <label class="form-label">网络代理（可选，全局共享 · 用于访问云端文本模型 API 与连通性检测${draftP.isLocalFree ? '；本地服务通常无需代理' : ''}）</label>
+              <input class="form-input font-mono-code" placeholder="http://127.0.0.1:7890（直连留空；与云端 ASR 及资源下载共用）" value="${escapeHtml(state.network.proxyUrl)}" oninput="updateNetworkProxy(this.value)" />
+            </div>
+          </div>
+
+          <div class="px-3.5 py-2.5 rounded-[10px] flex items-start gap-2.5 text-[12px]" style="background-color: ${evalRes.status === 'ready' ? 'var(--sem-emerald-bg)' : evalRes.status === 'failed' ? 'var(--sem-rose-bg)' : 'var(--sem-amber-bg)'}; color: ${evalRes.status === 'ready' ? 'var(--sem-emerald-fg)' : evalRes.status === 'failed' ? 'var(--sem-rose-fg)' : 'var(--sem-amber-fg)'};">
+            <span class="w-2 h-2 rounded-full shrink-0 mt-1.5" style="background-color: ${meta.dot};"></span>
+            <span class="leading-relaxed">${escapeHtml(evalRes.detail || `文本模型连通性验证通过：${evalRes.summary}`)}</span>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+            ${state.defaultLlmProviderId !== draftP.id ? `
+              <button type="button" class="btn btn-secondary mr-auto" onclick="state.defaultLlmProviderId='${draftP.id}'; state.defaultLlmModelId='${draftP.defaultModelId}'; renderAll(); showToast('已将 ${escapeHtml(draftP.name)} 设为默认文本模型', 'info');">设为全局默认</button>
+            ` : ''}
+            <button type="button" class="btn btn-secondary" ${draftP.probe.status === 'checking' ? 'disabled' : ''} onclick="runSimulatedProbe('llm', '${draftP.id}')">
+              ${draftP.probe.status === 'checking' ? '正在检测…' : '测试连通性'}
+            </button>
+            <button type="button" class="btn ${needVerifyBtnPrimary || context === 'settings' ? 'btn-accent' : 'btn-secondary'}" onclick="runSimulatedProbe('llm', '${draftP.id}')">
+              <i data-lucide="save" class="w-4 h-4"></i>
+              <span>保存并验证</span>
+            </button>
+          </div>
+        </section>
+      `;
+    }
+
+    /* =========================================================================
+       6. HOST A: WIZARD RENDERER
+       ========================================================================= */
+    function renderWizard() {
+      const report = evaluateReadiness(null);
+      const stepDefs = [
+        { num: 1, label: '运行方式', done: state.maxVisitedStep > 1 },
+        { num: 2, label: '基础引擎', done: report.items.ffmpeg.status === 'ready' },
+        { num: 3, label: '语音识别', done: report.items.asr.status === 'ready' },
+        { num: 4, label: '文本模型', done: report.items.llm.status === 'ready' || report.items.llm.status === 'optional' },
+        { num: 5, label: '就绪总览', done: report.isReady && state.wizardStep === 5 },
+      ];
+
+      document.getElementById('wizard-stepper').innerHTML = stepDefs.map((s, i) => {
+        const active = state.wizardStep === s.num;
+        const done = s.done && !active;
+        const clickable = s.num <= state.maxVisitedStep || (s.num === 5 && report.isReady);
+        return `
+          <button type="button" class="step-pill ${active ? 'active' : ''} ${done ? 'done' : ''}" ${clickable ? `onclick="goToWizardStep(${s.num})"` : 'disabled'}>
+            <span class="step-num tabular">${done ? '✓' : s.num}</span>
+            <span>${s.label}</span>
+          </button>
+          ${i < stepDefs.length - 1 ? '<span class="text-[var(--text-muted)]">›</span>' : ''}
+        `;
+      }).join('');
+      document.getElementById('wizard-step-counter').textContent = `步骤 ${state.wizardStep} / 5`;
+
+      const content = document.getElementById('wizard-content');
+      const footer = document.getElementById('wizard-footer');
+
+      if (state.wizardStep === 1) {
+        content.innerHTML = `
+          <div>
+            <h1 class="text-[20px] font-semibold">选择字幕引擎运行方式</h1>
+            <p class="text-[13px] text-[var(--text-secondary)] mt-1">完成后即可开始制作字幕，之后随时可在工作台「模型与引擎」中复用同一套配置界面调整。</p>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+            <button type="button" class="res-card ${state.route === 'hybrid' ? 'active' : ''}" onclick="selectWizardRoute('hybrid')">
+              <div class="flex items-center justify-between gap-2 w-full">
+                <span class="res-card-title text-[14px] font-semibold">本地识别 + 云端翻译</span>
+                <span class="pill pill-sky">推荐</span>
+              </div>
+              <p class="text-[12px] text-[var(--text-secondary)] leading-relaxed flex-1">本机 Whisper 离线转写语音（零 API 费用），断句与翻译交由云端大模型 API。</p>
+            </button>
+            <button type="button" class="res-card ${state.route === 'local' ? 'active' : ''}" onclick="selectWizardRoute('local')">
+              <div class="flex items-center justify-between gap-2 w-full">
+                <span class="res-card-title text-[14px] font-semibold">全本地离线</span>
+                <span class="pill pill-emerald">隐私免费</span>
+              </div>
+              <p class="text-[12px] text-[var(--text-secondary)] leading-relaxed flex-1">本地 Whisper + 本地大模型（如 Ollama），音视频与字幕全程不出本机。</p>
+            </button>
+            <button type="button" class="res-card ${state.route === 'cloud' ? 'active' : ''}" onclick="selectWizardRoute('cloud')">
+              <div class="flex items-center justify-between gap-2 w-full">
+                <span class="res-card-title text-[14px] font-semibold">全云端 API</span>
+                <span class="pill pill-muted">免下大模型</span>
+              </div>
+              <p class="text-[12px] text-[var(--text-secondary)] leading-relaxed flex-1">仅需轻量基础 FFmpeg，语音识别与翻译全部通过云端接口完成。</p>
+            </button>
+          </div>
+        `;
+        footer.innerHTML = `
+          <button type="button" class="btn btn-ghost" onclick="switchHost('workbench')">先逛逛工作台（稍后配置）</button>
+          <button type="button" class="btn btn-accent" onclick="goToWizardStep(2)">下一步：配置基础引擎 →</button>
+        `;
+      } else if (state.wizardStep === 2) {
+        const ok = report.items.ffmpeg.status === 'ready';
+        content.innerHTML = `
+          <div>
+            <h1 class="text-[20px] font-semibold">配置基础媒体引擎（必选）</h1>
+            <p class="text-[13px] text-[var(--text-secondary)] mt-1">此页面与工作台「模型与引擎 → 基础引擎」共用同一配置模块。</p>
+          </div>
+          ${renderModuleEngines('wizard')}
+        `;
+        footer.innerHTML = `
+          <button type="button" class="btn btn-secondary" onclick="goToWizardStep(1)">← 上一步</button>
+          <div class="flex items-center gap-3">
+            ${!ok ? '<span class="text-[12px] text-[var(--text-muted)]">请先完成 FFmpeg 安装或导入</span>' : ''}
+            <button type="button" class="btn ${ok ? 'btn-accent' : 'btn-secondary'}" ${ok ? '' : 'disabled'} onclick="goToWizardStep(3)">下一步：配置语音识别 →</button>
+          </div>
+        `;
+      } else if (state.wizardStep === 3) {
+        const ok = report.items.asr.status === 'ready';
+        content.innerHTML = `
+          <div>
+            <h1 class="text-[20px] font-semibold">配置语音识别 (ASR)</h1>
+            <p class="text-[13px] text-[var(--text-secondary)] mt-1">此页面与工作台「模型与引擎 → 语音识别」共用同一配置模块。</p>
+          </div>
+          ${renderModuleAsr('wizard')}
+        `;
+        footer.innerHTML = `
+          <button type="button" class="btn btn-secondary" onclick="goToWizardStep(2)">← 上一步</button>
+          <div class="flex items-center gap-3">
+            ${!ok ? '<span class="text-[12px] text-[var(--text-muted)]">请完成本地识别或通过云端 ASR 连通性验证</span>' : ''}
+            <button type="button" class="btn ${ok ? 'btn-accent' : 'btn-secondary'}" ${ok ? '' : 'disabled'} onclick="goToWizardStep(4)">下一步：配置文本模型 →</button>
+          </div>
+        `;
+      } else if (state.wizardStep === 4) {
+        const ok = report.items.llm.status === 'ready' || report.items.llm.status === 'optional';
+        content.innerHTML = `
+          <div>
+            <h1 class="text-[20px] font-semibold">配置文本模型 (LLM)</h1>
+            <p class="text-[13px] text-[var(--text-secondary)] mt-1">此页面与工作台「模型与引擎 → 文本模型」共用同一配置模块。</p>
+          </div>
+          ${renderModuleLlm('wizard')}
+        `;
+        footer.innerHTML = `
+          <button type="button" class="btn btn-secondary" onclick="goToWizardStep(3)">← 上一步</button>
+          <div class="flex items-center gap-3">
+            ${!ok ? '<span class="text-[12px] text-[var(--text-muted)]">请验证文本模型连通性，或切为「仅原文字幕」</span>' : ''}
+            <button type="button" class="btn ${ok ? 'btn-accent' : 'btn-secondary'}" ${ok ? '' : 'disabled'} onclick="goToWizardStep(5)">完成配置，查看总览 →</button>
+          </div>
+        `;
+      } else {
+        content.innerHTML = `
+          <div>
+            <h1 class="text-[20px] font-semibold">配置就绪总览</h1>
+            <p class="text-[13px] text-[var(--text-secondary)] mt-1">必要依赖与连通性均已校验通过，随时可在工作台「模型与引擎」中调整。</p>
+          </div>
+          <section class="unit-card overflow-hidden">
+            <div class="soft-divide">
+              ${report.list.map((item) => {
+                const meta = statusMeta(item.status);
+                return `
+                  <div class="px-5 py-3.5 flex items-center justify-between gap-4">
+                    <div class="min-w-0">
+                      <div class="text-[14px] font-semibold">${item.title}</div>
+                      <div class="text-[12px] text-[var(--text-muted)] truncate mt-0.5">${escapeHtml(item.summary)}</div>
+                    </div>
+                    <span class="pill ${meta.pill} shrink-0">${meta.text}</span>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </section>
+        `;
+        footer.innerHTML = `
+          <button type="button" class="btn btn-secondary" onclick="goToWizardStep(4)">← 返回修改</button>
+          <button type="button" class="btn btn-accent" onclick="switchHost('workbench'); navigate('new-task');">进入工作台开始制作字幕 →</button>
+        `;
+      }
+      refreshIcons();
+    }
+
+    function selectWizardRoute(r) {
+      state.route = r;
+      if (r === 'hybrid') {
+        state.activeAsrMode = 'local';
+        state.llmSkipMode = false;
+        state.selectedLlmId = 'deepseek';
+        state.defaultLlmProviderId = 'deepseek';
+      } else if (r === 'local') {
+        state.activeAsrMode = 'local';
+        state.llmSkipMode = false;
+        state.selectedLlmId = 'ollama';
+        state.defaultLlmProviderId = 'ollama';
+      } else {
+        state.activeAsrMode = 'cloud';
+        state.llmSkipMode = false;
+        state.selectedLlmId = 'deepseek';
+        state.defaultLlmProviderId = 'deepseek';
+      }
+      renderAll();
+    }
+
+    function goToWizardStep(n) {
+      state.wizardStep = n;
+      if (n > state.maxVisitedStep) state.maxVisitedStep = n;
+      renderWizard();
+    }
+
+    function openWizardAt(stepNum) {
+      state.host = 'wizard';
+      state.wizardStep = stepNum;
+      if (stepNum > state.maxVisitedStep) state.maxVisitedStep = stepNum;
+      renderAll();
+    }
+
+    /* =========================================================================
+       7. HOST B: WORKBENCH RENDERERS
+       ========================================================================= */
+    function renderSidebar() {
+      const globalReport = evaluateReadiness(null);
+      const badge = document.getElementById('sidebar-models-badge');
+      badge.hidden = false;
+      badge.classList.remove('view-hidden');
+      if (globalReport.blockingCount > 0) {
+        badge.className = `pill tabular shrink-0 ${globalReport.hasFailed ? 'pill-rose' : 'pill-amber'}`;
+        badge.textContent = globalReport.hasFailed ? '异常' : `待配 ${globalReport.blockingCount}`;
+      } else {
+        badge.className = 'pill pill-emerald shrink-0';
+        badge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: var(--sem-emerald);"></span><span>已就绪</span>';
+      }
+      document.querySelectorAll('[data-nav]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.nav === state.activeView);
+      });
+    }
+
+    function renderNewTask() {
+      const globalReport = evaluateReadiness(null);
+      const taskReport = evaluateReadiness(state.newTaskNodes);
+      const effAsr = resolveEffectiveAsr(state.newTaskNodes);
+      const body = document.getElementById('new-task-body');
+      const headerActions = document.getElementById('nt-header-actions');
+      const footerBar = document.getElementById('nt-footer-bar');
+
+      // When not ready, ONLY show the readiness check & setup guidance
+      if (!globalReport.isReady) {
+        if (headerActions) { headerActions.hidden = true; headerActions.classList.add('view-hidden'); }
+        if (footerBar) { footerBar.hidden = true; footerBar.classList.add('view-hidden'); }
+
+        const readyCount = 3 - globalReport.blockingCount;
+        const firstIssue = globalReport.list.find((i) => i.status !== 'ready' && i.status !== 'optional');
+        const firstStepMap = { engines: 2, asr: 3, llm: 4 };
+
+        body.innerHTML = `
+          <section class="unit-card overflow-hidden" aria-label="配置可用性检查">
+            <div class="px-5 py-4 border-b border-[var(--border-soft)] flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: ${globalReport.hasFailed ? 'var(--sem-rose)' : 'var(--sem-amber)'};"></span>
+                <div class="min-w-0">
+                  <h2 class="text-[16px] font-semibold">完成必要配置后即可开始制作字幕</h2>
+                  <p class="text-[12px] text-[var(--text-muted)] mt-0.5">当前尚有 ${globalReport.blockingCount} 项必要依赖或连通性校验未通过</p>
+                </div>
+              </div>
+              <span class="pill tabular ${globalReport.hasFailed ? 'pill-rose' : 'pill-amber'}">已完成 ${readyCount} / 3 项</span>
+            </div>
+
+            <div class="soft-divide">
+              ${globalReport.list.map((item, idx) => {
+                const meta = statusMeta(item.status);
+                return `
+                  <div class="px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div class="flex items-start gap-3 min-w-0">
+                      <span class="w-2 h-2 rounded-full shrink-0 mt-2" style="background-color: ${meta.dot};"></span>
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-2 flex-wrap">
+                          <span class="text-[14px] font-semibold">${idx + 1}. ${item.title}</span>
+                          <span class="pill ${meta.pill}">${meta.text}</span>
+                        </div>
+                        <p class="text-[12px] text-[var(--text-secondary)] mt-1 leading-relaxed max-w-[65ch]">${escapeHtml(item.detail || item.summary)}</p>
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                      ${item.canQuickProbe ? `<button type="button" class="btn btn-soft btn-sm" onclick="runSimulatedProbe('${item.probeTarget.kind}', '${item.probeTarget.id}')">立即检测</button>` : ''}
+                      ${item.status !== 'ready' && item.status !== 'optional' ? `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('models', { modelsTab: '${item.targetTab}' })">去配置 →</button>` : ''}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+
+            <div class="px-5 py-3.5 border-t border-[var(--border-soft)] bg-[var(--bg-surface-muted)] flex flex-wrap items-center justify-between gap-3">
+              <button type="button" class="btn btn-ghost btn-sm" onclick="openWizardAt(${firstIssue ? firstStepMap[firstIssue.targetTab] : 2})">使用初始化引导逐步配置 →</button>
+              <div class="flex items-center gap-2 shrink-0">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="checkAllConnectivity()">重新检测云端连通性</button>
+                ${firstIssue ? `<button type="button" class="btn btn-accent btn-sm" onclick="navigate('models', { modelsTab: '${firstIssue.targetTab}' })">前往配置：${firstIssue.title} →</button>` : ''}
+              </div>
+            </div>
+          </section>
+        `;
+        refreshIcons();
+        return;
+      }
+
+      if (headerActions) { headerActions.hidden = false; headerActions.classList.remove('view-hidden'); }
+      if (footerBar) { footerBar.hidden = false; footerBar.classList.remove('view-hidden'); }
+      const mediaBtnLabel = document.getElementById('nt-demo-media-label');
+      if (mediaBtnLabel) mediaBtnLabel.textContent = state.hasDemoMedia ? '清空文件' : '加载示例视频';
+
+      const overrideWarningHtml = !taskReport.isReady ? `
+        <section class="unit-card px-5 py-3.5 flex flex-wrap items-center justify-between gap-3" style="background-color: var(--sem-amber-bg);">
+          <div class="flex items-center gap-2 text-[13px]" style="color: var(--sem-amber-fg);">
+            <span class="w-2 h-2 rounded-full shrink-0" style="background-color: var(--sem-amber);"></span>
+            <span>当前所选自定义模板的覆盖引擎尚未就绪，可切换回默认模板或前往补全。</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="onNewTaskPresetChange('preset-default')">切回默认精翻</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('models', { modelsTab: 'asr' })">去配置 →</button>
+          </div>
+        </section>
+      ` : '';
+
+      const mediaCardHtml = state.hasDemoMedia ? `
+        <section class="unit-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-[var(--border-soft)] flex items-center justify-between gap-3">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="text-[14px] font-semibold">已选媒体 (1)</span>
+              <span class="text-[12px]" style="color: var(--sem-emerald-fg);">音轨探测正常</span>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="toggleDemoMedia()">移除</button>
+          </div>
+          <table class="clarity-table">
+            <thead><tr><th class="w-10">#</th><th>文件</th><th class="w-[140px]">时长 / 分辨率</th><th class="w-[140px]">音轨</th></tr></thead>
+            <tbody>
+              <tr>
+                <td class="text-[12px] text-[var(--text-muted)] tabular">1</td>
+                <td class="font-medium text-[14px]">Keynote_2026_Product_Demo.mp4</td>
+                <td class="text-[12px] text-[var(--text-muted)] tabular">14:28 · 1920×1080</td>
+                <td class="text-[12px] text-[var(--text-secondary)]">#1 EN (aac)</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+      ` : `
+        <section class="unit-card p-6 border-2 border-dashed border-[var(--border-strong)] text-center space-y-2">
+          <div class="text-[14px] font-medium">拖放视频或音频文件到此处</div>
+          <div class="text-[12px] text-[var(--text-muted)]">支持 MP4 / MKV / MOV / MP3 / WAV，多文件自动创建批量任务</div>
+          <div class="pt-1"><button type="button" class="btn btn-soft btn-sm" onclick="toggleDemoMedia()">加载示例视频</button></div>
+        </section>
+      `;
+
+      const paramsCardHtml = `
+        <section class="unit-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-[var(--border-soft)]"><h2 class="text-[14px] font-semibold">任务参数</h2></div>
+          <div class="p-5 grid grid-cols-12 gap-4">
+            <div class="col-span-12 md:col-span-4">
+              <div class="h-5 flex items-center mb-1.5"><label class="form-label !mb-0" for="nt-src-lang">源语言</label></div>
+              <select id="nt-src-lang" class="form-select"><option selected>自动检测</option><option>英语 (en)</option><option>日语 (ja)</option></select>
+            </div>
+            <div class="col-span-12 md:col-span-4">
+              <div class="h-5 flex items-center mb-1.5"><label class="form-label !mb-0" for="nt-tgt-lang">目标语言</label></div>
+              <select id="nt-tgt-lang" class="form-select"><option selected>简体中文 (zh-CN)</option><option>繁體中文 (zh-TW)</option><option>English (en)</option></select>
+            </div>
+            <div class="col-span-12 md:col-span-4">
+              <div class="h-5 flex items-center justify-between mb-1.5">
+                <label class="form-label !mb-0" for="nt-preset-sel">工作流模板</label>
+                <button type="button" class="text-[12px] font-medium hover:underline" style="color: var(--accent-text);" onclick="navigate('presets')">编辑模板 →</button>
+              </div>
+              <select id="nt-preset-sel" class="form-select" onchange="onNewTaskPresetChange(this.value)">
+                ${state.presets.map((p) => `<option value="${p.id}" ${p.id === state.selectedPresetId ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+        </section>
+      `;
+
+      const enabledCount = state.newTaskNodes.filter((n) => n.enabled).length;
+      const previewCardHtml = `
+        <section class="unit-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-[var(--border-soft)] flex items-center justify-between gap-3">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <h2 class="text-[14px] font-semibold">处理流程预览</h2>
+              <span class="pill pill-muted tabular">${enabledCount} / ${state.newTaskNodes.length} 步启用</span>
+            </div>
+            <span class="pill ${effAsr.mode === 'local' ? 'pill-emerald' : 'pill-sky'}">${effAsr.mode === 'local' ? '本地 Whisper · 离线免费' : '云端 ASR · API 计费'}</span>
+          </div>
+          <div class="soft-divide">
+            ${state.newTaskNodes.map((node, idx) => {
+              let dot = node.enabled ? 'var(--sem-emerald)' : 'var(--text-muted)';
+              let sub = '';
+              if (node.kind === 'extract_audio') sub = taskReport.items.ffmpeg.summary;
+              else if (node.kind === 'asr') {
+                dot = statusMeta(taskReport.items.asr.status).dot;
+                sub = `${effAsr.isOverride ? '模板锁定' : '跟随全局默认'} · ${taskReport.items.asr.summary || statusMeta(taskReport.items.asr.status).text}`;
+              } else if (node.llmConfig) {
+                dot = !node.enabled ? 'var(--text-muted)' : statusMeta(taskReport.items.llm.status).dot;
+                sub = node.enabled ? (taskReport.items.llm.summary || '无需文本模型') : '已跳过';
+              }
+              const toggleable = node.kind === 'smart_split' || node.kind === 'llm_transform';
+              return `
+                <div class="px-5 py-3 flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${dot};"></span>
+                    <span class="text-[12px] text-[var(--text-muted)] tabular w-5 shrink-0">${idx + 1}.</span>
+                    <div class="min-w-0">
+                      <div class="text-[13px] font-medium ${node.enabled ? '' : 'line-through text-[var(--text-muted)]'}">${escapeHtml(node.name)}</div>
+                      <div class="text-[12px] text-[var(--text-muted)] truncate mt-0.5">${escapeHtml(sub)}</div>
+                    </div>
+                  </div>
+                  ${toggleable ? `<label class="switch"><input type="checkbox" ${node.enabled ? 'checked' : ''} onchange="state.newTaskNodes[${idx}].enabled=this.checked; renderNewTask();" /><span class="switch-slider"></span></label>` : '<span class="pill pill-muted">必选步骤</span>'}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </section>
+      `;
+
+      body.innerHTML = overrideWarningHtml + mediaCardHtml + paramsCardHtml + previewCardHtml;
+      const canStart = state.hasDemoMedia && taskReport.isReady;
+      footerBar.querySelector('#new-task-footer').innerHTML = `
+        <div class="min-w-0">
+          <div class="text-[16px] font-semibold tabular">预估费用：${effAsr.mode === 'local' ? '¥0.08 – ¥0.15' : '¥0.16 – ¥0.24'}</div>
+          <div class="text-[12px] text-[var(--text-muted)] truncate">所有依赖与云端连通性均已校验通过</div>
+        </div>
+        <button type="button" class="btn btn-accent shrink-0" ${canStart ? '' : 'disabled'} onclick="showToast('所有检查通过，已创建并启动字幕任务！', 'success')">
+          <i data-lucide="play" class="w-4 h-4"></i>
+          <span>开始生成字幕</span>
+        </button>
+      `;
+    }
+
+    function renderModels() {
+      const report = evaluateReadiness(null);
+      const tabs = [
+        { id: 'engines', label: '基础引擎', status: report.items.ffmpeg.status },
+        { id: 'asr', label: '语音识别 (ASR)', status: report.items.asr.status },
+        { id: 'llm', label: '文本模型 (LLM)', status: report.items.llm.status },
+      ];
+      document.getElementById('models-tab-seg').innerHTML = tabs.map((t) => `
+        <button type="button" role="tab" aria-selected="${state.activeModelsTab === t.id}" class="segmented-btn ${state.activeModelsTab === t.id ? 'active' : ''}" onclick="state.activeModelsTab='${t.id}'; renderModels();">
+          <span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${statusMeta(t.status).dot};"></span>
+          <span>${t.label}</span>
+        </button>
+      `).join('');
+
+      const content = document.getElementById('models-tab-content');
+      if (state.activeModelsTab === 'engines') content.innerHTML = renderModuleEngines('settings');
+      else if (state.activeModelsTab === 'asr') content.innerHTML = renderModuleAsr('settings');
+      else content.innerHTML = renderModuleLlm('settings');
+    }
+
+    function renderPresets() {
+      const cur = state.presets.find((p) => p.id === state.selectedPresetId) || state.presets[0];
+      const report = evaluateReadiness(cur.nodes);
+      const effAsr = resolveEffectiveAsr(cur.nodes);
+
+      document.getElementById('presets-main-body').innerHTML = `
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          ${state.presets.map((p) => `
+            <button type="button" class="res-card ${p.id === cur.id ? 'active' : ''}" onclick="state.selectedPresetId='${p.id}'; state.selectedNodeId='asr'; renderPresets();">
+              <div class="flex items-center justify-between gap-2 w-full">
+                <span class="res-card-title text-[14px] font-semibold truncate">${escapeHtml(p.name)}</span>
+                <span class="pill ${p.builtin ? 'pill-sky' : 'pill-muted'}">${p.builtin ? '内置' : '自定义'}</span>
+              </div>
+              <div class="text-[12px] text-[var(--text-secondary)] truncate">${escapeHtml(p.description)}</div>
+            </button>
+          `).join('')}
+        </div>
+        <section class="unit-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-[var(--border-soft)] flex items-center justify-between gap-2">
+            <h2 class="text-[14px] font-semibold">流水线步骤（点击节点在右侧配置覆盖）</h2>
+            <span class="pill ${report.isReady ? 'pill-emerald' : 'pill-amber'}">${report.isReady ? '当前模板可用' : `存在 ${report.blockingCount} 项未就绪`}</span>
+          </div>
+          <div class="soft-divide">
+            ${cur.nodes.map((n, idx) => {
+              let sub = n.kind === 'extract_audio'
+                ? '跟随基础引擎 (FFmpeg)'
+                : n.kind === 'asr'
+                  ? (effAsr.isOverride ? `模板锁定：${effAsr.mode === 'local' ? '本地 Whisper' : '云端 ASR'}` : `跟随全局默认（当前：${state.activeAsrMode === 'local' ? '本地 Whisper' : '云端 ASR'}）`)
+                  : (n.llmConfig && n.llmConfig.modelOverrideId ? `模板锁定模型：${n.llmConfig.modelOverrideId}` : '跟随全局默认文本模型');
+              return `
+                <div class="step-list-row ${n.id === state.selectedNodeId ? 'selected' : ''} px-5 py-3 flex items-center justify-between gap-3 cursor-pointer" onclick="state.selectedNodeId='${n.id}'; state.dockOpen=true; renderPresets();">
+                  <div class="flex items-center gap-3 min-w-0">
+                    <span class="text-[12px] text-[var(--text-muted)] tabular w-5 shrink-0">${idx + 1}.</span>
+                    <div class="min-w-0">
+                      <div class="step-name text-[14px] font-semibold truncate">${escapeHtml(n.name)}</div>
+                      <div class="text-[12px] text-[var(--text-muted)] truncate mt-0.5">${escapeHtml(sub)}</div>
+                    </div>
+                  </div>
+                  <i data-lucide="chevron-right" class="w-4 h-4 shrink-0 text-[var(--text-muted)]"></i>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </section>
+      `;
+
+      const dock = document.getElementById('presets-right-dock');
+      const node = cur.nodes.find((n) => n.id === state.selectedNodeId) || cur.nodes[0];
+      let dockBody = '';
+      if (node.kind === 'extract_audio') {
+        dockBody = `<p class="text-[12px] text-[var(--text-secondary)] leading-relaxed">音频抽取统一调用「基础引擎」中配置的 FFmpeg。</p><button type="button" class="text-[12px] font-medium hover:underline mt-2" style="color: var(--accent-text);" onclick="navigate('models', { modelsTab: 'engines' })">前往配置基础引擎 →</button>`;
+      } else if (node.kind === 'asr') {
+        const cfg = node.asrConfig || { modeOverride: null, cloudProviderIdOverride: null, localModelOverride: null };
+        dockBody = `
+          <div class="space-y-4">
+            ${cur.builtin ? `<div class="p-3 rounded-[10px] text-[12px] text-[var(--text-secondary)] flex items-center justify-between gap-2" style="background-color: var(--active-bg);"><span>内置模板只读，复制后可覆盖</span><button type="button" class="btn btn-secondary btn-sm shrink-0" onclick="duplicatePreset('${cur.id}')">复制</button></div>` : ''}
+            <div>
+              <label class="form-label">语音识别策略（默认跟随全局）</label>
+              <select class="form-select" ${cur.builtin ? 'disabled' : ''} onchange="updateAsrNodeOverride('modeOverride', this.value || null)">
+                <option value="" ${!cfg.modeOverride ? 'selected' : ''}>跟随全局默认（当前：${state.activeAsrMode === 'local' ? '本地 Whisper' : '云端 ASR'}）</option>
+                <option value="local" ${cfg.modeOverride === 'local' ? 'selected' : ''}>强制使用本地 Whisper</option>
+                <option value="cloud" ${cfg.modeOverride === 'cloud' ? 'selected' : ''}>强制使用云端 ASR</option>
+              </select>
+            </div>
+            <div class="p-3.5 rounded-[10px] bg-[var(--bg-surface-muted)] text-[12px] space-y-1.5">
+              <div class="flex items-center justify-between"><span class="font-semibold">当前生效可用性</span><span class="pill ${statusMeta(report.items.asr.status).pill}">${statusMeta(report.items.asr.status).text}</span></div>
+              <p class="text-[var(--text-secondary)]">${escapeHtml(report.items.asr.detail || report.items.asr.summary)}</p>
+            </div>
+          </div>
+        `;
+      } else if (node.llmConfig) {
+        dockBody = `
+          <div class="space-y-4">
+            <div>
+              <label class="form-label">文本模型覆盖</label>
+              <select class="form-select" ${cur.builtin ? 'disabled' : ''}>
+                <option value="">跟随全局默认模型 (${escapeHtml(state.defaultLlmModelId)})</option>
+              </select>
+            </div>
+            <div><label class="form-label">提示词模板</label><textarea rows="3" class="form-textarea" ${cur.builtin ? 'disabled' : ''}>${escapeHtml(node.llmConfig.prompt)}</textarea></div>
+          </div>
+        `;
+      }
+      dock.innerHTML = `<div class="px-5 py-3 hairline-b shrink-0"><h2 class="text-[14px] font-semibold">节点参数</h2><p class="text-[12px] text-[var(--text-muted)]">${escapeHtml(node.name)}</p></div><div class="flex-1 min-h-0 thin-scroll px-5 py-4">${dockBody}</div>`;
+      syncPresetsDock();
+    }
+
+    /* =========================================================================
+       8. INTERACTIONS & HELPERS
+       ========================================================================= */
+    function switchHost(host) {
+      state.host = host;
+      renderAll();
+    }
+
+    function navigate(viewId, opts) {
+      state.host = 'workbench';
+      state.activeView = viewId;
+      if (opts && opts.modelsTab) state.activeModelsTab = opts.modelsTab;
+      renderAll();
+    }
+
+    function switchGlobalAsrMode(mode) {
+      state.activeAsrMode = mode;
+      showToast(`已切换默认语音识别为：${mode === 'local' ? '本地离线 Whisper' : '云端 ASR API'}`, 'info');
+      renderAll();
+    }
+
+    function selectMainWhisperTier(key) {
+      if (key === 'large-v3') {
+        state.selectedModelFileId = state.largeV3Variant === 'fp16' ? 'ggml-large-v3.bin' : 'ggml-large-v3-q5_0.bin';
+      } else {
+        const t = WHISPER_MAIN_TIERS.find((x) => x.key === key);
+        if (t) state.selectedModelFileId = t.fileId;
+      }
+      renderAll();
+    }
+
+    function setLargeV3Variant(variant) {
+      state.largeV3Variant = variant;
+      state.selectedModelFileId = variant === 'fp16' ? 'ggml-large-v3.bin' : 'ggml-large-v3-q5_0.bin';
+      renderAll();
+    }
+
+    function updateNetworkProxy(value) {
+      state.network.proxyUrl = value;
+      const invalidate = (p) => {
+        if (p.probe.fingerprint && p.probe.fingerprint !== providerFingerprint(p)) {
+          p.probe.status = 'unverified';
+        }
+      };
+      state.cloudAsrProviders.forEach(invalidate);
+      state.llmProviders.forEach(invalidate);
+      renderSidebar();
+    }
+
+    function updateCloudAsrField(id, field, value) {
+      const p = state.cloudAsrProviders.find((x) => x.id === id);
+      if (!p) return;
+      p[field] = value;
+      if ((field === 'baseUrl' || field === 'model' || field === 'apiKey') && p.probe.fingerprint && p.probe.fingerprint !== providerFingerprint(p)) {
+        p.probe.status = 'unverified';
+      }
+      renderSidebar();
+    }
+
+    function updateLlmField(id, field, value) {
+      const p = state.llmProviders.find((x) => x.id === id);
+      if (!p) return;
+      p[field] = value;
+      if ((field === 'baseUrl' || field === 'defaultModelId' || field === 'apiKey') && p.probe.fingerprint && p.probe.fingerprint !== providerFingerprint(p)) {
+        p.probe.status = 'unverified';
+      }
+      renderSidebar();
+    }
+
+    function addCloudAsrProvider() {
+      const id = `asr-${Date.now()}`;
+      state.cloudAsrProviders.push({
+        id, name: '自定义云端 ASR', baseUrl: 'https://api.openai.com/v1', model: 'whisper-1',
+        apiKey: '', pricePerMin: '0.006', currency: 'usd', maxFileMb: 25, enabled: true,
+        probe: { status: 'missing', latencyMs: null, granularity: null, error: null, fingerprint: '' },
+      });
+      state.selectedCloudAsrId = id;
+      renderAll();
+    }
+
+    function toggleDemoMedia() { state.hasDemoMedia = !state.hasDemoMedia; renderAll(); }
+    function onNewTaskPresetChange(presetId) {
+      state.selectedPresetId = presetId;
+      const preset = state.presets.find((p) => p.id === presetId) || state.presets[0];
+      state.newTaskNodes = clone(preset.nodes);
+      renderAll();
+    }
+    function updateAsrNodeOverride(field, val) {
+      const cur = state.presets.find((p) => p.id === state.selectedPresetId);
+      const node = cur && cur.nodes.find((n) => n.id === state.selectedNodeId);
+      if (!node || !node.asrConfig || cur.builtin) return;
+      node.asrConfig[field] = val;
+      renderPresets();
+    }
+    function duplicatePreset(id) {
+      const src = state.presets.find((p) => p.id === id);
+      if (!src) return;
+      const copy = clone(src);
+      copy.id = `preset-custom-${Date.now()}`; copy.name = `${src.name} (副本)`; copy.builtin = false;
+      state.presets.push(copy); state.selectedPresetId = copy.id; renderPresets();
+    }
+    function createNewPreset() { duplicatePreset(state.presets[0].id); }
+
+    function renderMeterBars(score, type) {
+      const cls = type === 'speed' ? 'filled-speed' : 'filled-acc';
+      let html = `<span class="meter-bars" aria-label="${score}/5">`;
+      for (let i = 1; i <= 5; i++) html += `<span class="meter-bar ${i <= score ? cls : ''}"></span>`;
+      return `${html}</span>`;
+    }
+
+    function toggleTheme() {
+      state.theme = state.theme === 'light' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', state.theme);
+      document.getElementById('proto-theme-btn').textContent = state.theme === 'light' ? '深色模式' : '浅色模式';
+      renderAll();
+    }
+
+    function togglePresetsDock() { state.dockOpen = !state.dockOpen; syncPresetsDock(); }
+    function syncPresetsDock() {
+      const dock = document.getElementById('presets-right-dock');
+      const resizer = document.getElementById('presets-resizer');
+      const btn = document.getElementById('presets-panel-toggle-btn');
+      if (!dock || !resizer || !btn) return;
+      dock.hidden = !state.dockOpen; dock.classList.toggle('view-hidden', !state.dockOpen);
+      resizer.hidden = !state.dockOpen; resizer.classList.toggle('view-hidden', !state.dockOpen);
+      btn.classList.toggle('active', state.dockOpen);
+      btn.setAttribute('aria-expanded', String(state.dockOpen));
+    }
+
+    function showToast(msg, tone) {
+      const wrap = document.getElementById('toast-container');
+      const div = document.createElement('div');
+      const dotColor = tone === 'danger' ? 'var(--sem-rose)' : tone === 'warning' ? 'var(--sem-amber)' : tone === 'info' ? 'var(--sem-sky)' : 'var(--sem-emerald)';
+      div.className = 'clarity-panel px-4 py-2.5 flex items-center gap-2.5 text-[13px] pointer-events-auto';
+      div.innerHTML = `<span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${dotColor};"></span><span>${escapeHtml(msg)}</span>`;
+      wrap.appendChild(div);
+      setTimeout(() => { div.remove(); }, 2800);
+    }
+
+    function refreshIcons() {
+      if (window.lucide && typeof window.lucide.createIcons === 'function') window.lucide.createIcons();
+    }
+
+    function renderAll() {
+      document.getElementById('proto-host-wizard').classList.toggle('active', state.host === 'wizard');
+      document.getElementById('proto-host-workbench').classList.toggle('active', state.host === 'workbench');
+      document.getElementById('proto-env-cn').classList.toggle('active', state.silentEnv === 'cn');
+      document.getElementById('proto-env-global').classList.toggle('active', state.silentEnv === 'global');
+      document.getElementById('proto-scenario-select').value = state.scenario;
+
+      const wizShell = document.getElementById('shell-wizard');
+      const wbShell = document.getElementById('shell-workbench');
+      if (state.host === 'wizard') {
+        wizShell.hidden = false; wizShell.classList.remove('view-hidden');
+        wbShell.hidden = true; wbShell.classList.add('view-hidden');
+        renderWizard();
+      } else {
+        wizShell.hidden = true; wizShell.classList.add('view-hidden');
+        wbShell.hidden = false; wbShell.classList.remove('view-hidden');
+        ['new-task', 'models', 'presets', 'settings'].forEach((id) => {
+          const el = document.getElementById(`view-${id}`);
+          const show = id === state.activeView;
+          el.hidden = !show; el.classList.toggle('view-hidden', !show);
+        });
+        renderSidebar();
+        if (state.activeView === 'new-task') renderNewTask();
+        if (state.activeView === 'models') renderModels();
+        if (state.activeView === 'presets') renderPresets();
+        refreshIcons();
+      }
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      applyScenario('A');
+    });
+  </script>
+</body>
+</html>

@@ -10,8 +10,12 @@ import type {
   CostUpdatedEvent,
   Currency,
   CurrencyAmount,
+  DownloadableAssetDto,
+  DownloadAssetRequest,
   DownloadProgressEvent,
   EngineStatusDto,
+  ImportAssetResultDto,
+  NetworkRegionDto,
   ExportProgressEvent,
   LlmNodeConfig,
   LlmProviderDto,
@@ -38,11 +42,113 @@ import type {
   WorkflowSnapshot,
 } from '@/bindings';
 import { evaluateSubtitleQualityMock } from '@/mocks/qualityMock';
+import { computeProviderFingerprint, providerFingerprintKey } from '@/utils/readiness';
 
 export interface MockApiOptions {
   stepDelayMs?: number;
+  /** Forces a readiness/onboarding scenario instead of reading `?mockState=` from the URL. */
+  scenario?: MockScenario;
   /** Seeds `task-1` with N synthetic cues so E2E virtualisation gates can stress 10k rows. */
   cueCount?: number;
+}
+
+/** Readiness/onboarding scenarios selectable with `?mockState=` (Playwright gates). */
+export type MockScenario = 'fresh' | 'unready' | 'cloud-unverified' | 'failed';
+
+const MOCK_SCENARIOS: readonly MockScenario[] = [
+  'fresh',
+  'unready',
+  'cloud-unverified',
+  'failed',
+];
+
+/** Reads `?mockState=fresh|unready|cloud-unverified|failed`; absent means "fully ready". */
+function readMockScenarioFromUrl(): MockScenario | null {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  const raw = new URLSearchParams(window.location.search).get('mockState');
+  if (!raw) {
+    return null;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return (MOCK_SCENARIOS as readonly string[]).includes(normalized)
+    ? (normalized as MockScenario)
+    : null;
+}
+
+/**
+ * Applies a scenario on top of the green default state.
+ *
+ * The default (no `?mockState=`) is deliberately untouched so the 20+ existing E2E/unit specs keep
+ * seeing a fully configured workspace.
+ */
+function applyMockScenario(
+  scenario: MockScenario,
+  baseSettings: AppSettings,
+  baseProviders: ProvidersDto,
+): { settings: AppSettings; providers: ProvidersDto } {
+  const settings: AppSettings = clone(baseSettings);
+  const providers: ProvidersDto = clone(baseProviders);
+
+  switch (scenario) {
+    case 'fresh':
+      return {
+        settings: {
+          ...settings,
+          onboarding_completed: false,
+          ffmpeg_path: null,
+          ffprobe_path: null,
+          local_asr: {
+            ...settings.local_asr,
+            whisper_bin_path: null,
+            cpu_whisper_bin_path: null,
+            model_path: null,
+          },
+          verified_provider_fingerprints: {},
+        },
+        providers,
+      };
+    case 'unready':
+      return {
+        settings: {
+          ...settings,
+          onboarding_completed: true,
+          ffmpeg_path: null,
+          ffprobe_path: null,
+        },
+        providers,
+      };
+    case 'cloud-unverified': {
+      const withoutAsr: AppSettings['verified_provider_fingerprints'] = {
+        ...settings.verified_provider_fingerprints,
+      };
+      if (settings.active_cloud_asr_id) {
+        delete withoutAsr[providerFingerprintKey('asr', settings.active_cloud_asr_id)];
+      }
+      return {
+        settings: {
+          ...settings,
+          onboarding_completed: true,
+          active_asr_mode: 'cloud',
+          verified_provider_fingerprints: withoutAsr,
+        },
+        providers,
+      };
+    }
+    case 'failed':
+      return {
+        settings: {
+          ...settings,
+          onboarding_completed: true,
+          active_asr_mode: 'cloud',
+          verified_provider_fingerprints: {},
+        },
+        providers,
+      };
+    default:
+      return { settings, providers };
+  }
 }
 
 /** Reads `?mockCues=<n>` so Playwright can seed large subtitle documents without custom fixtures. */
@@ -470,7 +576,58 @@ function createInitialSettings(): AppSettings {
     proxy_url: null,
     usd_to_cny_rate: null,
     minimize_to_tray_on_close: true,
+    onboarding_completed: true,
+    llm_skip_mode: false,
+    verified_provider_fingerprints: {},
   };
+}
+
+/** Mock-key fingerprints: stable fake SHAs, never derived from real secrets. */
+const MOCK_LLM_KEY_FINGERPRINT = 'a1b2c3d4';
+const MOCK_ASR_KEY_FINGERPRINT = '5e6f7a8b';
+
+/**
+ * Seeds the "everything already verified" fingerprint records so the default mock state is fully
+ * ready — existing E2E and unit tests must keep seeing a green workspace.
+ */
+function seedVerifiedFingerprints(
+  settings: AppSettings,
+  providers: ProvidersDto,
+): AppSettings {
+  const records: Record<string, { fingerprint: string; verified_at: string; timestamp_granularity: null }> = {};
+  const llm = providers.llm_providers.find((p) => p.id === settings.default_llm_provider_id);
+  if (llm) {
+    records[providerFingerprintKey('llm', llm.id)] = {
+      fingerprint: computeProviderFingerprint({
+        kind: 'llm',
+        providerId: llm.id,
+        baseUrl: llm.base_url,
+        model: settings.default_llm_model_id ?? llm.default_model_id ?? '',
+        apiKeyFingerprint: llm.api_key_fingerprint,
+        draftApiKey: '',
+        proxyUrl: settings.proxy_url,
+      }),
+      verified_at: '2026-01-01T00:00:00Z',
+      timestamp_granularity: null,
+    };
+  }
+  const asr = providers.asr_providers.find((p) => p.id === settings.active_cloud_asr_id);
+  if (asr) {
+    records[providerFingerprintKey('asr', asr.id)] = {
+      fingerprint: computeProviderFingerprint({
+        kind: 'asr',
+        providerId: asr.id,
+        baseUrl: asr.base_url,
+        model: asr.model,
+        apiKeyFingerprint: asr.api_key_fingerprint,
+        draftApiKey: '',
+        proxyUrl: settings.proxy_url,
+      }),
+      verified_at: '2026-01-01T00:00:00Z',
+      timestamp_granularity: null,
+    };
+  }
+  return { ...settings, verified_provider_fingerprints: records };
 }
 
 function createInitialProviders(): ProvidersDto {
@@ -481,6 +638,7 @@ function createInitialProviders(): ProvidersDto {
         name: 'OpenAI',
         base_url: 'https://api.openai.com/v1',
         has_api_key: true,
+        api_key_fingerprint: MOCK_LLM_KEY_FINGERPRINT,
         default_model_id: 'gpt-4o-mini',
         enabled: true,
         models: [
@@ -515,6 +673,7 @@ function createInitialProviders(): ProvidersDto {
         name: 'Ollama (Local)',
         base_url: 'http://127.0.0.1:11434/v1',
         has_api_key: false,
+        api_key_fingerprint: null,
         default_model_id: 'qwen2.5:14b',
         enabled: true,
         models: [
@@ -535,6 +694,7 @@ function createInitialProviders(): ProvidersDto {
         base_url: 'https://api.groq.com/openai/v1',
         model: 'whisper-large-v3-turbo',
         has_api_key: true,
+        api_key_fingerprint: MOCK_ASR_KEY_FINGERPRINT,
         max_file_size_bytes: 25 * 1024 * 1024,
         price_per_minute: 0.00067,
         currency: 'usd',
@@ -542,6 +702,92 @@ function createInitialProviders(): ProvidersDto {
       },
     ],
   };
+}
+
+/** Mirrors the Rust `EngineStatusDto` snapshot so mock downloads flip readiness immediately. */
+function buildMockEngineStatus(settings: AppSettings): EngineStatusDto {
+  return {
+    ffmpeg_available: Boolean(settings.ffmpeg_path),
+    ffmpeg_path: settings.ffmpeg_path,
+    ffprobe_available: Boolean(settings.ffprobe_path),
+    ffprobe_path: settings.ffprobe_path,
+    whisper_bin_available: Boolean(settings.local_asr.whisper_bin_path),
+    whisper_bin_path: settings.local_asr.whisper_bin_path,
+    cpu_whisper_bin_available: Boolean(settings.local_asr.cpu_whisper_bin_path),
+    cpu_whisper_bin_path: settings.local_asr.cpu_whisper_bin_path,
+    whisper_model_available: Boolean(settings.local_asr.model_path),
+    whisper_model_path: settings.local_asr.model_path,
+    whisper_model_name: settings.local_asr.model_name,
+    available_encoders: ['software_libx264'],
+  };
+}
+
+/**
+ * Mirror of the Rust catalog: FFmpeg, whisper-cli and the three main Whisper tiers.
+ *
+ * Sizes/ids match `assets/manifest.example.json` so E2E assertions stay meaningful.
+ */
+function buildMockAssetCatalog(settings: AppSettings): DownloadableAssetDto[] {
+  const models: Array<{
+    id: string;
+    tier: string;
+    quantization: string;
+    size: number;
+    recommended: boolean;
+  }> = [
+    { id: 'ggml-base-q5_1', tier: 'base', quantization: 'q5_1', size: 59_746_816, recommended: false },
+    { id: 'ggml-medium-q5_0', tier: 'medium', quantization: 'q5_0', size: 539_201_632, recommended: true },
+    { id: 'ggml-large-v3-q5_0', tier: 'large-v3', quantization: 'q5_0', size: 1_081_124_352, recommended: false },
+    { id: 'ggml-large-v3', tier: 'large-v3', quantization: 'fp16', size: 3_094_723_852, recommended: false },
+  ];
+
+  const catalog: DownloadableAssetDto[] = [
+    {
+      id: 'ffmpeg-windows-x64-static',
+      kind: 'ffmpeg',
+      display_name: 'ffmpeg-windows-x64-static.zip',
+      tier: 'core',
+      quantization: null,
+      recommended: true,
+      url: 'https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/ffmpeg-windows-x64-static.zip',
+      sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f09',
+      size_bytes: 54_100_000,
+      already_installed: Boolean(settings.ffmpeg_path),
+      partial_bytes: 0,
+    },
+    {
+      id: 'whisper-cli-windows-x64-vulkan',
+      kind: 'whisper_cli',
+      display_name: 'whisper-cli-windows-x64-vulkan.zip',
+      tier: 'core',
+      quantization: null,
+      recommended: true,
+      url: 'https://github.com/mini-sub-tran/mini-sub-tran/releases/download/assets-v1/whisper-cli-windows-x64-vulkan.zip',
+      sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f03',
+      size_bytes: 21_500_000,
+      already_installed: Boolean(settings.local_asr.whisper_bin_path),
+      partial_bytes: 0,
+    },
+  ];
+
+  for (const model of models) {
+    catalog.push({
+      id: model.id,
+      kind: 'whisper_model',
+      display_name: `${model.id}.bin`,
+      tier: model.tier,
+      quantization: model.quantization,
+      recommended: model.recommended,
+      url: `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${model.id}.bin`,
+      sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f11',
+      size_bytes: model.size,
+      already_installed: settings.local_asr.model_name === model.id
+        || (settings.local_asr.model_path ?? '').includes(model.id),
+      partial_bytes: 0,
+    });
+  }
+
+  return catalog;
 }
 
 function invalidWorkflow(detail: string): CoreClientError {
@@ -1317,10 +1563,21 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
   const stepDelayMs = options.stepDelayMs ?? 0;
   const seededCueCount = options.cueCount ?? readMockCueCountFromUrl();
 
-  let settings: AppSettings = createInitialSettings();
+  const scenario = options.scenario ?? readMockScenarioFromUrl();
+  const baselineProviders: ProvidersDto = createInitialProviders();
+  const baselineSettings: AppSettings = seedVerifiedFingerprints(
+    createInitialSettings(),
+    baselineProviders,
+  );
+  const scenarioState = scenario
+    ? applyMockScenario(scenario, baselineSettings, baselineProviders)
+    : null;
+  let settings: AppSettings = scenarioState ? scenarioState.settings : baselineSettings;
   let workflowPresets: WorkflowPreset[] = createBuiltinPresets();
   let styleTemplates: SubtitleStyleTemplate[] = createBuiltinStyles();
-  let providers: ProvidersDto = createInitialProviders();
+  let providers: ProvidersDto = scenarioState ? scenarioState.providers : baselineProviders;
+  const shouldFailCloudProbes = scenario === 'failed';
+  const mockDownloads = new Map<string, { cancelled: boolean; downloaded: number }>();
   const tasks = new Map<string, MockTaskState>();
   let nextTaskCounter = 3;
   let nextBatchCounter = 1;
@@ -1951,6 +2208,10 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
     },
 
     async listHistory() {
+      // A brand-new install genuinely has no task history: the wizard must be reachable.
+      if (scenario === 'fresh') {
+        return [];
+      }
       const items: TaskHistoryItem[] = Array.from(tasks.values())
         .sort((a, b) => b.task.updated_at.localeCompare(a.task.updated_at))
         .map((s) => ({
@@ -2238,6 +2499,9 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           default_model_id: p.default_model_id,
           enabled: p.enabled,
           has_api_key: updatedHasKey ?? existingKey,
+          api_key_fingerprint: updatedHasKey === false
+            ? null
+            : (idx >= 0 ? providers.llm_providers[idx].api_key_fingerprint : MOCK_LLM_KEY_FINGERPRINT),
         };
         if (idx >= 0) {
           providers.llm_providers[idx] = dto;
@@ -2257,6 +2521,9 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           currency: p.currency,
           enabled: p.enabled,
           has_api_key: updatedHasKey ?? existingKey,
+          api_key_fingerprint: updatedHasKey === false
+            ? null
+            : (idx >= 0 ? providers.asr_providers[idx].api_key_fingerprint : MOCK_ASR_KEY_FINGERPRINT),
         };
         if (idx >= 0) {
           providers.asr_providers[idx] = dto;
@@ -2268,6 +2535,9 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
     },
 
     async testProviderConnection(request) {
+      if (shouldFailCloudProbes && request.kind === 'asr') {
+        throw new CoreClientError({ error_code: 'other', params: { detail: 'connection timed out' } });
+      }
       if (request.kind === 'asr') {
         const signature = `${request.model} ${request.base_url}`.toLowerCase();
         if (
@@ -2306,52 +2576,109 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
     },
 
     async getEngineStatus(): Promise<EngineStatusDto> {
-      return {
-        ffmpeg_available: Boolean(settings.ffmpeg_path),
-        ffmpeg_path: settings.ffmpeg_path,
-        ffprobe_available: Boolean(settings.ffprobe_path),
-        ffprobe_path: settings.ffprobe_path,
-        whisper_bin_available: Boolean(settings.local_asr.whisper_bin_path),
-        whisper_bin_path: settings.local_asr.whisper_bin_path,
-        cpu_whisper_bin_available: Boolean(settings.local_asr.cpu_whisper_bin_path),
-        cpu_whisper_bin_path: settings.local_asr.cpu_whisper_bin_path,
-        whisper_model_available: Boolean(settings.local_asr.model_path),
-        whisper_model_path: settings.local_asr.model_path,
-        whisper_model_name: settings.local_asr.model_name,
-        available_encoders: ['software_libx264'],
-      };
+      return buildMockEngineStatus(settings);
     },
 
-    async downloadAsset(request) {
-      const dest = `/mock/assets/${request.kind}/${request.file_name || request.asset_id}`;
-      emit(downloadProgressListeners, {
-        asset_id: request.asset_id,
-        downloaded_bytes: 512_000,
-        total_bytes: 1_024_000,
-        completed: false,
-      });
-      emit(downloadProgressListeners, {
-        asset_id: request.asset_id,
-        downloaded_bytes: 1_024_000,
-        total_bytes: 1_024_000,
-        completed: true,
-      });
-      if (request.kind === 'whisper_model') {
+    async listDownloadableAssets(): Promise<DownloadableAssetDto[]> {
+      return buildMockAssetCatalog(settings);
+    },
+
+    async downloadAsset(request: DownloadAssetRequest): Promise<string> {
+      const catalog = buildMockAssetCatalog(settings);
+      const entry = catalog.find((item) => item.id === request.asset_id);
+      const kind = request.kind ?? entry?.kind ?? 'whisper_model';
+      const fileName = request.file_name || entry?.display_name || request.asset_id;
+      const total = entry?.size_bytes ?? 1_024_000;
+      const dest = `/mock/assets/${kind}/${fileName}`;
+      const tracker = { cancelled: false, downloaded: 0 };
+      mockDownloads.set(request.asset_id, tracker);
+
+      const emitProgress = (downloaded: number, phase: DownloadProgressEvent['phase']) => {
+        emit(downloadProgressListeners, {
+          asset_id: request.asset_id,
+          downloaded_bytes: downloaded,
+          total_bytes: total,
+          completed: phase === 'completed',
+          phase,
+          error: null,
+        });
+      };
+
+      const awaitStep = async () => {
+        if (stepDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, stepDelayMs));
+        }
+      };
+
+      emitProgress(0, 'downloading');
+      for (const ratio of [0.35, 0.7]) {
+        await awaitStep();
+        if (tracker.cancelled) {
+          emitProgress(tracker.downloaded, 'paused');
+          throw new CoreClientError({ error_code: 'cancelled', params: {} });
+        }
+        tracker.downloaded = Math.round(total * ratio);
+        emitProgress(tracker.downloaded, 'downloading');
+      }
+      await awaitStep();
+      tracker.downloaded = total;
+      emitProgress(total, 'verifying');
+      await awaitStep();
+      if (kind === 'ffmpeg' || kind === 'whisper_cli') {
+        emitProgress(total, 'extracting');
+        await awaitStep();
+      }
+
+      if (kind === 'whisper_model') {
         settings.local_asr.model_path = dest;
         settings.local_asr.model_name = request.asset_id;
-      } else if (request.kind === 'ffmpeg') {
+      } else if (kind === 'ffmpeg') {
         settings.ffmpeg_path = dest;
-      } else if (request.kind === 'whisper_cli') {
-        if (request.asset_id.toLowerCase().includes('cpu')) {
-          settings.local_asr.cpu_whisper_bin_path = dest;
-        } else {
-          settings.local_asr.whisper_bin_path = dest;
-        }
+        settings.ffprobe_path = dest.replace(/ffmpeg(\.exe)?$/, 'ffprobe$1');
+      } else if (request.asset_id.toLowerCase().includes('cpu')) {
+        settings.local_asr.cpu_whisper_bin_path = dest;
+      } else {
+        settings.local_asr.whisper_bin_path = dest;
       }
+
+      emitProgress(total, 'completed');
+      mockDownloads.delete(request.asset_id);
       return dest;
     },
 
-    async importLocalAsset(assetKind, sourcePath) {
+    async pauseAssetDownload(assetId: string): Promise<boolean> {
+      const tracker = mockDownloads.get(assetId);
+      if (!tracker) {
+        emit(downloadProgressListeners, {
+          asset_id: assetId,
+          downloaded_bytes: 0,
+          total_bytes: 0,
+          completed: false,
+          phase: 'paused',
+          error: null,
+        });
+        return false;
+      }
+      tracker.cancelled = true;
+      emit(downloadProgressListeners, {
+        asset_id: assetId,
+        downloaded_bytes: tracker.downloaded,
+        total_bytes: 0,
+        completed: false,
+        phase: 'paused',
+        error: null,
+      });
+      return true;
+    },
+
+    async detectNetworkRegion(): Promise<NetworkRegionDto> {
+      return { region: 'global', suggested_github_mirror: null, suggested_hf_mirror: null };
+    },
+
+    async importLocalAsset(
+      assetKind: string,
+      sourcePath: string,
+    ): Promise<ImportAssetResultDto> {
       const trimmed = sourcePath.trim();
       if (!trimmed) {
         throw new CoreClientError({
@@ -2360,8 +2687,13 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         });
       }
       const normalized = assetKind.trim().toLowerCase();
+      let autoLinkedFfprobe = false;
       if (normalized === 'ffmpeg') {
         settings.ffmpeg_path = trimmed;
+        if (!settings.ffprobe_path) {
+          settings.ffprobe_path = trimmed.replace(/ffmpeg(\.exe)?$/, 'ffprobe$1');
+          autoLinkedFfprobe = true;
+        }
       } else if (normalized === 'ffprobe') {
         settings.ffprobe_path = trimmed;
       } else if (normalized === 'whisper_cli' || normalized === 'whisper-cli') {
@@ -2374,7 +2706,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       } else {
         throw invalidWorkflow(`unknown asset_kind: ${assetKind}`);
       }
-      return trimmed;
+      return { engine_status: await buildMockEngineStatus(settings), auto_linked_ffprobe: autoLinkedFfprobe };
     },
 
     async listSystemFonts(): Promise<SystemFont[]> {

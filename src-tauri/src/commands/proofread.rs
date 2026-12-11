@@ -143,7 +143,10 @@ pub async fn evaluate_proofread_quality(
                 Some(doc) => doc,
                 None => load_task_subtitle_doc(&cache, &task)?.unwrap_or_default(),
             };
-            Ok(evaluate_proofread_quality_impl(&effective_doc, &target_language))
+            Ok(evaluate_proofread_quality_impl(
+                &effective_doc,
+                &target_language,
+            ))
         },
     )
     .await
@@ -680,8 +683,10 @@ mod tests {
 
         let report = evaluate_proofread_quality_impl(&doc, "zh-CN");
 
-        assert!(report.timeline_overlaps.iter().any(|o| o.first_cue_id == 1
-            && o.second_cue_id == 2));
+        assert!(report
+            .timeline_overlaps
+            .iter()
+            .any(|o| o.first_cue_id == 1 && o.second_cue_id == 2));
         assert!(report.inverted_cues.contains(&2));
         assert!(report
             .too_short_or_long_cues
@@ -691,14 +696,9 @@ mod tests {
         assert!(!report.passed_hard_gates);
         // The clean cue is never reported by any rule.
         assert!(!report.inverted_cues.contains(&4));
-        assert!(!report
-            .too_short_or_long_cues
-            .iter()
-            .any(|v| v.cue_id == 4));
+        assert!(!report.too_short_or_long_cues.iter().any(|v| v.cue_id == 4));
         assert!(!report.llm_artifact_leaks.iter().any(|l| l.cue_id == 4));
-        assert!(!report
-            .script_mismatch_cues
-            .contains(&4));
+        assert!(!report.script_mismatch_cues.contains(&4));
     }
 
     #[test]

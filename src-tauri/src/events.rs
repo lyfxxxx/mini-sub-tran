@@ -45,6 +45,18 @@ pub struct ExportProgressEvent {
     pub error: Option<CoreErrorPayload>,
 }
 
+/// Lifecycle stage of a resumable asset download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadPhase {
+    Downloading,
+    Verifying,
+    Extracting,
+    Completed,
+    Paused,
+    Failed,
+}
+
 /// Resumable asset download progress notification.
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
 pub struct DownloadProgressEvent {
@@ -52,6 +64,8 @@ pub struct DownloadProgressEvent {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub completed: bool,
+    pub phase: DownloadPhase,
+    pub error: Option<CoreErrorPayload>,
 }
 
 /// Maps a core [`PipelineEvent`] onto the corresponding `tauri-specta` event on `app`.

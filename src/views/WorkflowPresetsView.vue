@@ -76,10 +76,7 @@ const selectedNode = computed<PipelineNode | null>(
   () => draft.value?.nodes.find((n) => n.id === selectedNodeId.value) ?? null,
 );
 
-const selectedIsFixedStage = computed(
-  () =>
-    selectedNode.value?.kind === 'extract_audio' || selectedNode.value?.kind === 'asr',
-);
+const selectedIsFixedStage = computed(() => selectedNode.value?.kind === 'extract_audio');
 
 const canRestorePrompt = computed(
   () =>
@@ -664,7 +661,7 @@ async function deleteCurrentPreset(): Promise<void> {
         </div>
 
         <NodeParamsForm
-          v-else-if="selectedNode.llm_config"
+          v-else-if="selectedNode.llm_config || selectedNode.kind === 'asr'"
           :node="selectedNode"
           :readonly="draft?.is_builtin ?? false"
           :all-models="allModels"

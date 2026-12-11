@@ -306,7 +306,19 @@ async getEngineStatus() : Promise<Result<EngineStatusDto, CoreErrorPayload>> {
 }
 },
 /**
- * Downloads an asset with mirror/proxy rewriting, HTTP Range resume, SHA-256 verification, and progress events.
+ * Lists installable assets for the current OS/arch with install and resume state.
+ */
+async listDownloadableAssets() : Promise<Result<DownloadableAssetDto[], CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_downloadable_assets") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Downloads an asset with mirror/proxy rewriting, HTTP Range resume, SHA-256 verification,
+ * safe extraction and progress phases.
  */
 async downloadAsset(request: DownloadAssetRequest) : Promise<Result<string, CoreErrorPayload>> {
     try {
@@ -317,9 +329,32 @@ async downloadAsset(request: DownloadAssetRequest) : Promise<Result<string, Core
 }
 },
 /**
- * Validates and registers a user-selected local `ffmpeg`, `ffprobe`, `whisper-cli`, or `.bin` model path.
+ * Cancels an in-flight download while keeping its `.part` file for a later resume.
  */
-async importLocalAsset(assetKind: string, sourcePath: string) : Promise<Result<string, CoreErrorPayload>> {
+async pauseAssetDownload(assetId: string) : Promise<Result<boolean, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("pause_asset_download", { assetId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Silently probes the network region once and caches the result for the whole session.
+ */
+async detectNetworkRegion() : Promise<Result<NetworkRegionDto, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("detect_network_region") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Validates and registers a user-selected local `ffmpeg`, `ffprobe`, `whisper-cli`, or `.bin` model
+ * path, auto-linking a sibling `ffprobe` when `ffmpeg` is imported.
+ */
+async importLocalAsset(assetKind: string, sourcePath: string) : Promise<Result<ImportAssetResultDto, CoreErrorPayload>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("import_local_asset", { assetKind, sourcePath }) };
 } catch (e) {
@@ -388,15 +423,35 @@ taskProgressEvent: "task-progress-event"
 /**
  * Persisted non-sensitive application preferences.
  */
-export type AppSettings = { ui_language: string; default_target_language: string; theme_mode: ThemeMode; accent_color: string; default_export_dir: string | null; default_export_format: ExportFormat; default_llm_provider_id: string | null; default_llm_model_id: string | null; active_asr_mode: AsrMode; active_cloud_asr_id: string | null; local_asr: LocalAsrConfig; ffmpeg_path: string | null; ffprobe_path: string | null; cloud_concurrency: number; github_mirror_prefix: string | null; hf_mirror_base: string | null; proxy_url: string | null; usd_to_cny_rate: number | null; minimize_to_tray_on_close: boolean }
+export type AppSettings = { ui_language: string; default_target_language: string; theme_mode: ThemeMode; accent_color: string; default_export_dir: string | null; default_export_format: ExportFormat; default_llm_provider_id: string | null; default_llm_model_id: string | null; active_asr_mode: AsrMode; active_cloud_asr_id: string | null; local_asr: LocalAsrConfig; ffmpeg_path: string | null; ffprobe_path: string | null; cloud_concurrency: number; github_mirror_prefix: string | null; hf_mirror_base: string | null; proxy_url: string | null; usd_to_cny_rate: number | null; minimize_to_tray_on_close: boolean; 
+/**
+ * `false` until the first-run wizard is finished or explicitly skipped.
+ */
+onboarding_completed?: boolean; 
+/**
+ * `true` keeps task pipelines on source-only subtitles and skips every LLM step.
+ */
+llm_skip_mode?: boolean; 
+/**
+ * Successful cloud connectivity probes keyed by `"asr:<id>"` / `"llm:<id>"`.
+ */
+verified_provider_fingerprints?: Partial<{ [key in string]: VerifiedProviderRecord }> }
 /**
  * Active ASR mode for new tasks.
  */
 export type AsrMode = "local" | "cloud"
 /**
+ * Per-node ASR override for `NodeKind::Asr`; `None` on the node follows global settings.
+ */
+export type AsrNodeConfig = { mode_override?: AsrMode | null; cloud_provider_id_override?: string | null; local_model_override?: string | null }
+/**
  * Sanitized Cloud ASR provider view omitting plaintext secrets and secret file paths.
  */
-export type AsrProviderDto = { id: string; name: string; base_url: string; model: string; has_api_key: boolean; max_file_size_bytes: number; price_per_minute: number | null; currency: Currency; enabled: boolean }
+export type AsrProviderDto = { id: string; name: string; base_url: string; model: string; has_api_key: boolean; 
+/**
+ * First 8 hex chars of `SHA-256(api_key)`; never the plaintext key itself.
+ */
+api_key_fingerprint: string | null; max_file_size_bytes: number; price_per_minute: number | null; currency: Currency; enabled: boolean }
 /**
  * Category of downloadable external binary or model asset.
  */
@@ -454,13 +509,32 @@ export type Currency = "usd" | "cny"
  */
 export type CurrencyAmount = { currency: Currency; estimated_min: number; estimated_max: number; actual_spent: number; cache_savings: number }
 /**
- * Request to download and SHA-256-verify an external binary or Whisper model.
+ * Request to download, verify and (when needed) extract an external binary or Whisper model.
+ * 
+ * `kind` / `url` / `sha256` may be omitted: the built-in catalog then supplies them for
+ * `asset_id`, so the UI never has to hardcode release URLs or checksums.
  */
-export type DownloadAssetRequest = { asset_id: string; kind: AssetKind; url: string; sha256: string; file_name: string | null; github_mirror_prefix: string | null; hf_mirror_base: string | null; proxy_url: string | null }
+export type DownloadAssetRequest = { asset_id: string; kind?: AssetKind | null; url?: string | null; sha256?: string | null; file_name?: string | null; github_mirror_prefix?: string | null; hf_mirror_base?: string | null; proxy_url?: string | null }
+/**
+ * Lifecycle stage of a resumable asset download.
+ */
+export type DownloadPhase = "downloading" | "verifying" | "extracting" | "completed" | "paused" | "failed"
 /**
  * Resumable asset download progress notification.
  */
-export type DownloadProgressEvent = { asset_id: string; downloaded_bytes: number; total_bytes: number; completed: boolean }
+export type DownloadProgressEvent = { asset_id: string; downloaded_bytes: number; total_bytes: number; completed: boolean; phase: DownloadPhase; error: CoreErrorPayload | null }
+/**
+ * One installable row in the "Models & Engines" download list.
+ */
+export type DownloadableAssetDto = { id: string; kind: AssetKind; display_name: string; 
+/**
+ * `core` for FFmpeg / whisper-cli, otherwise the `base` / `medium` / `large-v3` model tier.
+ */
+tier: string; quantization: string | null; recommended: boolean; url: string; sha256: string; size_bytes: number; already_installed: boolean; 
+/**
+ * Bytes already present in the `<dest>.part` file, so a restarted app can offer "resume".
+ */
+partial_bytes: number }
 /**
  * Duration outside the configured readable bounds (`< min_ms` or `> max_ms`).
  */
@@ -490,6 +564,14 @@ export type ExportTargetKind = { kind: "subtitle_file"; format: ExportFormat; st
  */
 export type HardwareEncoder = "video_toolbox" | "nvenc" | "qsv" | "amf" | "vaapi" | "software_libx264" | { custom: string }
 /**
+ * Result of importing a user-selected local binary or `.bin` model.
+ */
+export type ImportAssetResultDto = { engine_status: EngineStatusDto; 
+/**
+ * `true` when importing `ffmpeg` also registered the `ffprobe` found in the same folder.
+ */
+auto_linked_ffprobe: boolean }
+/**
  * Single line exceeding `max_chars` characters.
  */
 export type LineLengthViolation = { cue_id: number; line_number: number; char_count: number; max_chars: number }
@@ -508,7 +590,11 @@ export type LlmNodeConfig = { io_mode: TransformIoMode; strategy: ExecutionStrat
 /**
  * Sanitized LLM provider view omitting plaintext secrets and secret file paths.
  */
-export type LlmProviderDto = { id: string; name: string; base_url: string; has_api_key: boolean; models: LlmModelConfig[]; default_model_id: string | null; enabled: boolean }
+export type LlmProviderDto = { id: string; name: string; base_url: string; has_api_key: boolean; 
+/**
+ * First 8 hex chars of `SHA-256(api_key)`; never the plaintext key itself.
+ */
+api_key_fingerprint: string | null; models: LlmModelConfig[]; default_model_id: string | null; enabled: boolean }
 /**
  * Backend selection for local `whisper-cli` execution.
  */
@@ -525,6 +611,14 @@ export type MediaProbe = { path: string; format_name: string; duration_ms: numbe
  * Optional unit prices per 1M tokens for an LLM model.
  */
 export type ModelPricing = { input_per_million: number; cached_input_per_million: number | null; output_per_million: number; currency: Currency }
+/**
+ * Coarse network region that decides which mirror presets are suggested.
+ */
+export type NetworkRegion = "global" | "cn"
+/**
+ * Detected region plus the mirror presets that go with it.
+ */
+export type NetworkRegionDto = { region: NetworkRegion; suggested_github_mirror: string | null; suggested_hf_mirror: string | null }
 /**
  * Discriminator for linear pipeline steps.
  */
@@ -553,7 +647,11 @@ export type NodeStatusEvent = { task_id: string; node_id: string; step_index: nu
 /**
  * A single linear step in a workflow preset or task snapshot.
  */
-export type PipelineNode = { id: string; name: string; i18n_key: string | null; kind: NodeKind; enabled: boolean; llm_config: LlmNodeConfig | null }
+export type PipelineNode = { id: string; name: string; i18n_key: string | null; kind: NodeKind; enabled: boolean; llm_config: LlmNodeConfig | null; 
+/**
+ * Node-level ASR engine override, only valid on `NodeKind::Asr`.
+ */
+asr_config?: AsrNodeConfig | null }
 /**
  * Pricing precision/availability state for a pipeline step.
  */
@@ -653,7 +751,12 @@ export type TaskStatus = "pending" | "running" | "paused" | "awaiting_review" | 
 /**
  * Request to test connectivity (and timestamp capability for Cloud ASR) of an endpoint.
  */
-export type TestProviderRequest = { kind: ProviderKind; provider_id: string | null; base_url: string; model: string; api_key: string | null; supports_thinking: boolean | null }
+export type TestProviderRequest = { kind: ProviderKind; provider_id: string | null; base_url: string; model: string; api_key: string | null; supports_thinking: boolean | null; 
+/**
+ * Draft proxy typed in the form. `Some("")` means direct connection; `None` falls back to
+ * `settings.proxy_url` so an unsaved draft never tests against a stale proxy.
+ */
+proxy_url?: string | null }
 /**
  * Application appearance mode.
  */
@@ -682,6 +785,13 @@ export type TransformIoMode = "source_to_source" | "source_to_target" | "bilingu
  * Editable task snapshot and execution parameters payload.
  */
 export type UpdateTaskSnapshotRequest = { task_id: string; workflow_snapshot: WorkflowSnapshot; source_language: string | null; target_language: string | null; global_context: string | null; selected_audio_track: number | null; style_template_id: string | null }
+/**
+ * Cloud connectivity verification record keyed by `"asr:<id>"` / `"llm:<id>"`.
+ * 
+ * The `fingerprint` covers provider id, base URL, model, API-key fingerprint and the shared
+ * proxy URL, so editing any of them silently invalidates a previous successful probe.
+ */
+export type VerifiedProviderRecord = { fingerprint: string; verified_at: string; timestamp_granularity?: TimestampGranularity | null }
 /**
  * Word-level timing metadata returned by ASR engines that support word timestamps.
  */

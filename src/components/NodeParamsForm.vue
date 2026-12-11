@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { ChevronRight, Copy, RotateCcw } from 'lucide-vue-next';
-import type { PipelineNode } from '@/bindings';
+import type { AsrNodeConfig, PipelineNode } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
+import { useConfigStore } from '@/stores/useConfigStore';
 
 const props = withDefaults(
   defineProps<{
@@ -36,6 +37,73 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const configStore = useConfigStore();
+
+const isAsrNode = computed(() => props.node.kind === 'asr');
+const asrOverrideMode = computed<'global' | 'local' | 'cloud'>(() => {
+  const cfg = props.node.asr_config;
+  if (!cfg) {
+    return 'global';
+  }
+  const hasOverride =
+    Boolean(cfg.mode_override) ||
+    Boolean(cfg.cloud_provider_id_override?.trim()) ||
+    Boolean(cfg.local_model_override?.trim());
+  if (!hasOverride) {
+    return 'global';
+  }
+  return cfg.mode_override === 'cloud' ? 'cloud' : 'local';
+});
+
+const enabledAsrProviders = computed(() =>
+  configStore.asrProviders.filter((provider) => provider.enabled),
+);
+
+/** GGML tiers that are actually present on disk can be pinned to this step. */
+const readyWhisperModels = computed(() => {
+  const seen = new Set<string>();
+  return configStore.downloadCatalog
+    .filter((asset) => asset.kind === 'whisper_model' && asset.already_installed)
+    .filter((asset) => {
+      if (seen.has(asset.tier)) {
+        return false;
+      }
+      seen.add(asset.tier);
+      return true;
+    })
+    .map((asset) => ({ id: asset.id, tier: asset.tier, quantization: asset.quantization }));
+});
+
+function ensureAsrConfig(): AsrNodeConfig {
+  if (!props.node.asr_config) {
+    props.node.asr_config = {
+      mode_override: null,
+      cloud_provider_id_override: null,
+      local_model_override: null,
+    };
+  }
+  return props.node.asr_config;
+}
+
+function setAsrOverrideMode(next: 'global' | 'local' | 'cloud'): void {
+  if (next === 'global') {
+    props.node.asr_config = null;
+    return;
+  }
+  const cfg = ensureAsrConfig();
+  cfg.mode_override = next;
+  if (next === 'cloud') {
+    cfg.local_model_override = null;
+    if (!cfg.cloud_provider_id_override?.trim()) {
+      cfg.cloud_provider_id_override = enabledAsrProviders.value[0]?.id ?? '';
+    }
+  } else {
+    cfg.cloud_provider_id_override = null;
+    if (!cfg.local_model_override?.trim()) {
+      cfg.local_model_override = readyWhisperModels.value[0]?.id ?? '';
+    }
+  }
+}
 
 const llm = computed(() => props.node.llm_config);
 const isSmartSplit = computed(() => props.node.kind === 'smart_split');
@@ -64,7 +132,101 @@ function setModelOverride(raw: string): void {
 </script>
 
 <template>
-  <div v-if="llm" class="space-y-4">
+  <div v-if="isAsrNode" class="space-y-4" data-testid="asr-override-block">
+    <div class="flex items-start justify-between gap-3 px-3 py-2 rounded-[10px] bg-accent-soft text-xs text-ink-secondary">
+      <span class="leading-relaxed">{{ t('workflow.asrOverride.hint') }}</span>
+    </div>
+
+    <label class="block space-y-1">
+      <span class="text-xs font-medium text-ink-secondary">{{ t('presets.nodeName') }}</span>
+      <input
+        v-model="node.name"
+        type="text"
+        data-testid="asr-node-name"
+        :disabled="inputsDisabled"
+        class="w-full h-9 rounded-[10px] border border-hairline bg-input-bg px-2.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-65"
+      />
+    </label>
+
+    <label class="block space-y-1">
+      <span class="text-xs font-medium text-ink-secondary">
+        {{ t('workflow.asrOverride.engine') }}
+      </span>
+      <select
+        data-testid="asr-override-select"
+        :value="asrOverrideMode"
+        :disabled="inputsDisabled"
+        class="w-full h-9 rounded-[10px] border border-hairline bg-input-bg px-2.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60"
+        @change="
+          setAsrOverrideMode(
+            ($event.target as HTMLSelectElement).value as 'global' | 'local' | 'cloud',
+          )
+        "
+      >
+        <option value="global">{{ t('workflow.asrOverride.followGlobal') }}</option>
+        <option value="local">{{ t('workflow.asrOverride.pinLocal') }}</option>
+        <option value="cloud">{{ t('workflow.asrOverride.pinCloud') }}</option>
+      </select>
+    </label>
+
+    <label
+      v-if="asrOverrideMode === 'local'"
+      class="block space-y-1"
+      data-testid="asr-override-model-row"
+    >
+      <span class="text-xs font-medium text-ink-secondary">
+        {{ t('workflow.asrOverride.localModel') }}
+      </span>
+      <select
+        data-testid="asr-override-model"
+        :value="node.asr_config?.local_model_override ?? ''"
+        :disabled="inputsDisabled"
+        class="w-full h-9 rounded-[10px] border border-hairline bg-input-bg px-2.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60"
+        @change="
+          ensureAsrConfig().local_model_override =
+            ($event.target as HTMLSelectElement).value || null
+        "
+      >
+        <option value="">{{ t('workflow.asrOverride.chooseModel') }}</option>
+        <option v-for="model in readyWhisperModels" :key="model.id" :value="model.id">
+          {{ model.tier }} · {{ model.quantization?.toUpperCase() ?? 'FP16' }}
+        </option>
+      </select>
+      <p v-if="readyWhisperModels.length === 0" class="text-xs text-ink-muted leading-relaxed">
+        {{ t('workflow.asrOverride.noLocalModel') }}
+      </p>
+    </label>
+
+    <label
+      v-if="asrOverrideMode === 'cloud'"
+      class="block space-y-1"
+      data-testid="asr-override-provider-row"
+    >
+      <span class="text-xs font-medium text-ink-secondary">
+        {{ t('workflow.asrOverride.cloudProvider') }}
+      </span>
+      <select
+        data-testid="asr-override-provider"
+        :value="node.asr_config?.cloud_provider_id_override ?? ''"
+        :disabled="inputsDisabled"
+        class="w-full h-9 rounded-[10px] border border-hairline bg-input-bg px-2.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-60"
+        @change="
+          ensureAsrConfig().cloud_provider_id_override =
+            ($event.target as HTMLSelectElement).value || null
+        "
+      >
+        <option value="">{{ t('workflow.asrOverride.chooseProvider') }}</option>
+        <option v-for="provider in enabledAsrProviders" :key="provider.id" :value="provider.id">
+          {{ provider.name }} · {{ provider.model }}
+        </option>
+      </select>
+      <p v-if="enabledAsrProviders.length === 0" class="text-xs text-ink-muted leading-relaxed">
+        {{ t('workflow.asrOverride.noCloudProvider') }}
+      </p>
+    </label>
+  </div>
+
+  <div v-else-if="llm" class="space-y-4">
     <div
       v-if="showBuiltinBanner"
       class="flex items-start justify-between gap-3 px-3 py-2 rounded-[10px] bg-accent-soft text-xs text-ink-secondary"

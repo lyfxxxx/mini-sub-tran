@@ -28,6 +28,96 @@
     "expand": "展開",
     "toggleTheme": "ライト / ダークを切替"
   },
+  "readiness": {
+    "dimensions": {
+      "engines": "基本エンジン",
+      "asr": "音声認識",
+      "llm": "テキストモデル"
+    },
+    "status": {
+      "ready": "準備完了",
+      "checking": "確認中",
+      "unverified": "未テスト",
+      "failed": "失敗",
+      "missing": "未設定",
+      "optional": "省略可"
+    },
+    "reasons": {
+      "detecting": "ローカルエンジンを検出しています…",
+      "enginesReady": "FFmpeg と ffprobe が利用可能です",
+      "enginesMissing": "{items} が不足しています",
+      "asrLocalReady": "ローカル Whisper 準備完了（{model}）",
+      "asrLocalMissing": "{items} が不足しています",
+      "asrNoProvider": "クラウド ASR プロバイダーが未選択です",
+      "asrIncomplete": "{fields} が不足しています",
+      "asrTesting": "クラウド ASR の接続を確認中…",
+      "asrReady": "クラウド ASR の確認に成功しました（{model}）",
+      "asrFailed": "クラウド ASR の確認に失敗しました。設定を見直して再試行してください",
+      "asrUnverified": "設定済みですが未確認です（{model}）",
+      "llmNoProvider": "テキストモデルのプロバイダーが未選択です",
+      "llmIncomplete": "{fields} が不足しています",
+      "llmTesting": "テキストモデルの接続を確認中…",
+      "llmReady": "テキストモデルの確認に成功しました（{model}）",
+      "llmFailed": "テキストモデルの確認に失敗しました。設定を見直して再試行してください",
+      "llmUnverified": "設定済みですが未確認です（{model}）",
+      "llmSkipped": "原文のみのモードが有効なため、テキストモデルを省略します"
+    },
+    "badgeReady": "準備完了",
+    "badgeFailed": "異常",
+    "badgePending": "未設定 {count}",
+    "gateTitle": "設定チェック",
+    "gateSubtitle": "初期設定を完了すると作業を開始できます",
+    "gateHeading": "未設定の項目があります",
+    "gateBody": "以下の項目を設定してください。すべて準備できるとメディアを追加してタスクを作成できます。",
+    "gateAction": "設定する",
+    "recheckAll": "すべて再確認",
+    "summaryHint": "右側のボタンから該当タブを開いて調整できます。"
+  },
+  "onboarding": {
+    "title": "初回セットアップ",
+    "progressLabel": "セットアップ進捗",
+    "skip": "後で設定する",
+    "back": "戻る",
+    "next": "次へ",
+    "finish": "ワークスペースへ進む",
+    "stepCounter": "ステップ {current} / {total}",
+    "steps": {
+      "preset": {
+        "title": "実行モードを選択",
+        "desc": "音声認識と翻訳の組み合わせを選びます。後から変更できます。"
+      },
+      "engines": {
+        "title": "基本エンジンを導入",
+        "desc": "FFmpeg と ffprobe はすべての処理に必要な共通依存です。"
+      },
+      "asr": {
+        "title": "音声認識を設定",
+        "desc": "ローカルの Whisper かクラウド ASR API のどちらかを有効にします。"
+      },
+      "llm": {
+        "title": "テキストモデルを設定",
+        "desc": "文分割・校正・翻訳に使用します。原文のみの字幕なら省略できます。"
+      },
+      "summary": {
+        "title": "準備状況の確認",
+        "desc": "3 つの項目を確認し、いつでも該当タブで調整できます。"
+      }
+    },
+    "presets": {
+      "hybrid": {
+        "title": "万能プラン",
+        "desc": "ローカル FFmpeg + ローカル Whisper + クラウドテキストモデル。品質とコストのバランスが最良です。"
+      },
+      "local": {
+        "title": "完全ローカル",
+        "desc": "すべてこの端末で実行し、原文字幕のみ生成します。ネットワークも API キーも不要です。"
+      },
+      "cloud": {
+        "title": "軽量クラウド",
+        "desc": "ローカル FFmpeg + クラウド音声認識 + クラウドテキストモデル。大きなモデルは不要です。"
+      }
+    }
+  },
   "status": {
     "pending": "待機中",
     "running": "実行中",
@@ -434,10 +524,9 @@
     "title": "モデルとエンジン",
     "subtitle": "OpenAI 互換 LLM、タイムスタンプ対応クラウド ASR、ローカル whisper.cpp、FFmpeg の設定",
     "tabs": {
-      "llm": "LLM プロバイダ",
-      "cloudAsr": "クラウド ASR",
-      "localAsr": "ローカル Whisper",
-      "engines": "エンジンとミラー"
+      "engines": "基本エンジン",
+      "asr": "音声認識",
+      "llm": "テキストモデル"
     },
     "addProvider": "プロバイダ追加",
     "providerName": "プロバイダ名",
@@ -540,7 +629,61 @@
     "manualPathImport": "パスを手動でインポート",
     "coreComponentsTitle": "コアコンポーネントの準備状況",
     "coreComponentsHint": "不足しているコンポーネントは対応するステップを実行できません",
-    "threadsHint": "推論スレッド数。物理コア数以下を推奨します"
+    "threadsHint": "推論スレッド数。物理コア数以下を推奨します",
+    "downloadChannel": {
+      "hint": "ダウンロード経路は取得元を決めます",
+      "cnAcceleration": "中国本土向け高速化",
+      "adjust": "ミラー / プロキシ",
+      "mirrorActive": "中国本土ミラーで高速化",
+      "proxyActive": "カスタムプロキシ",
+      "directActive": "公式ダイレクト"
+    },
+    "whisperTiers": {
+      "onlineSource": "モデルをダウンロード",
+      "importSource": "ローカル .bin を読み込む",
+      "recommended": "推奨",
+      "active": "使用中",
+      "setActive": "現在のモデルに設定",
+      "importHint": "この端末にある GGML .bin を選択すると、読み込み後すぐに現在のモデルになります。",
+      "base": {
+        "title": "高速軽量",
+        "desc": "短い動画や試聴向け"
+      },
+      "medium": {
+        "title": "バランス重視",
+        "desc": "中英日の精度と速度のバランスが最良"
+      },
+      "large-v3": {
+        "title": "最高精度",
+        "desc": "難しいアクセントや専門的な翻訳向け"
+      },
+      "chooseLocalFile": "ローカルの .bin ファイルを選択"
+    },
+    "proxyContext": {
+      "sharedHint": "クラウド ASR・テキストモデルと同一のグローバルプロキシを共有します",
+      "asrLabel": "ネットワークプロキシ（共有）",
+      "asrHint": "クラウド ASR への通信に使用し、テキストモデルとダウンロード高速化と同じプロキシを共有します。",
+      "llmLabel": "ネットワークプロキシ（共有）",
+      "llmHint": "テキストモデルへの通信に使用し、クラウド ASR とダウンロード高速化と同じプロキシを共有します。"
+    },
+    "llmSkip": {
+      "title": "原文のみのモード",
+      "hint": "有効にするとテキストモデルの処理をすべて省略し、原文字幕のみ出力します。"
+    },
+    "downloadPhases": {
+      "downloading": "ダウンロード中",
+      "verifying": "SHA-256 を検証",
+      "extracting": "展開中",
+      "completed": "完了",
+      "paused": "一時停止",
+      "failed": "失敗"
+    },
+    "resumeDownload": "ダウンロードを再開",
+    "pauseDownload": "一時停止",
+    "importTitle": "{kind} を読み込む",
+    "importHint": "この端末の既存ファイルを選択するとすぐに反映されます。",
+    "importAutoLinkedFfprobe": "読み込み完了：{path}（同階層の ffprobe も自動で関連付けました）",
+    "testConnectionWithTimestamps": "接続をテスト（タイムスタンプ確認を含む）"
   },
   "settings": {
     "title": "設定",
@@ -610,6 +753,19 @@
       "proofread": "原文校正",
       "translate": "標準翻訳",
       "reflection_translate": "省察翻訳"
+    },
+    "asrOverride": {
+      "hint": "既定ではグローバルの音声認識設定に従います。このステップだけ別のエンジンを指定できます。",
+      "engine": "ASR エンジン",
+      "followGlobal": "グローバル設定に従う",
+      "pinLocal": "ローカル Whisper を指定",
+      "pinCloud": "クラウド ASR を指定",
+      "localModel": "ローカル Whisper モデル",
+      "chooseModel": "準備済みのモデルを選択",
+      "noLocalModel": "ローカルモデルが未ダウンロードです。音声認識タブでダウンロードしてください。",
+      "cloudProvider": "クラウド ASR プロバイダー",
+      "chooseProvider": "有効なプロバイダーを選択",
+      "noCloudProvider": "有効なクラウド ASR プロバイダーがありません。"
     }
   },
   "style": {

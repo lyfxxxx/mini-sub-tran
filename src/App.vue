@@ -6,6 +6,7 @@ import ToastBanner from '@/components/ToastBanner.vue';
 import BatchView from '@/views/BatchView.vue';
 import ModelsEnginesView from '@/views/ModelsEnginesView.vue';
 import NewTaskView from '@/views/NewTaskView.vue';
+import OnboardingWizard from '@/views/OnboardingWizard.vue';
 import SettingsView from '@/views/SettingsView.vue';
 import TaskDetailView from '@/views/TaskDetailView.vue';
 import WorkflowPresetsView from '@/views/WorkflowPresetsView.vue';
@@ -37,7 +38,9 @@ function gotoModels(): void {
 onMounted(async () => {
   try {
     await appStore.initEventListeners();
-    await Promise.all([configStore.loadAll(), appStore.refreshHistory()]);
+    // History first: the bootstrap decision uses it to detect returning users.
+    await appStore.refreshHistory();
+    await configStore.bootstrapConfig();
   } catch (err) {
     appStore.setError(err);
   }
@@ -45,11 +48,17 @@ onMounted(async () => {
 
 onUnmounted(() => {
   appStore.disposeEventListeners();
+  configStore.disposeDownloadListener();
 });
 </script>
 
 <template>
   <div class="h-screen w-screen flex overflow-hidden bg-app text-ink">
+    <!-- The wizard owns the whole window: the workspace is unmounted so keyboard focus can never
+         tab into controls hidden behind the overlay. -->
+    <OnboardingWizard v-if="appStore.showOnboardingWizard" />
+
+    <template v-else>
     <SidebarNav />
 
     <main class="flex-1 min-w-0 flex flex-col overflow-hidden">
@@ -105,5 +114,6 @@ onUnmounted(() => {
         <TaskDetailView v-else-if="appStore.activeView === 'task-detail'" />
       </div>
     </main>
+    </template>
   </div>
 </template>

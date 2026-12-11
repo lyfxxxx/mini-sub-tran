@@ -295,13 +295,18 @@ const selectedIndex = computed(() =>
     ? draftNodes.value.findIndex((n) => n.id === selectedNode.value?.id)
     : -1,
 );
-const isFixedStage = computed(() => {
-  const kind = selectedNode.value?.kind;
-  return kind === 'extract_audio' || kind === 'asr';
+/** Only audio extraction has nothing to configure; an ASR node exposes engine overrides. */
+const isFixedStage = computed(() => selectedNode.value?.kind === 'extract_audio');
+const paramsTabDisabled = computed(() => {
+  const node = selectedNode.value;
+  if (!node) {
+    return true;
+  }
+  if (node.kind === 'asr') {
+    return false;
+  }
+  return !node.llm_config || isFixedStage.value;
 });
-const paramsTabDisabled = computed(
-  () => !selectedNode.value || !selectedNode.value.llm_config || isFixedStage.value,
-);
 const dockTitle = computed(() =>
   selectedNode.value ? `${selectedIndex.value + 1}. ${stepDisplayName(selectedNode.value)}` : '',
 );

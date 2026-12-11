@@ -8,9 +8,12 @@ import {
   type CostUpdatedEvent,
   type CreateTaskRequest,
   type CreateTasksResponse,
+  type DownloadableAssetDto,
   type DownloadAssetRequest,
   type DownloadProgressEvent,
   type EngineStatusDto,
+  type ImportAssetResultDto,
+  type NetworkRegionDto,
   type ExportFormat,
   type ExportProgressEvent,
   type MediaProbe,
@@ -118,8 +121,11 @@ export interface ApiClient {
   getSettings(): Promise<AppSettings>;
   saveSettings(settings: AppSettings): Promise<null>;
   getEngineStatus(): Promise<EngineStatusDto>;
+  listDownloadableAssets(): Promise<DownloadableAssetDto[]>;
   downloadAsset(request: DownloadAssetRequest): Promise<string>;
-  importLocalAsset(assetKind: string, sourcePath: string): Promise<string>;
+  pauseAssetDownload(assetId: string): Promise<boolean>;
+  detectNetworkRegion(): Promise<NetworkRegionDto>;
+  importLocalAsset(assetKind: string, sourcePath: string): Promise<ImportAssetResultDto>;
   listSystemFonts(): Promise<SystemFont[]>;
   getCacheStats(): Promise<CacheStatsDto>;
   clearCache(taskId: string | null): Promise<CacheStatsDto>;
@@ -188,7 +194,10 @@ export function createTauriApiClient(): ApiClient {
     getSettings: async () => unwrapResult(await commands.getSettings()),
     saveSettings: async (settings) => unwrapResult(await commands.saveSettings(settings)),
     getEngineStatus: async () => unwrapResult(await commands.getEngineStatus()),
+    listDownloadableAssets: async () => unwrapResult(await commands.listDownloadableAssets()),
     downloadAsset: async (request) => unwrapResult(await commands.downloadAsset(request)),
+    pauseAssetDownload: async (assetId) => unwrapResult(await commands.pauseAssetDownload(assetId)),
+    detectNetworkRegion: async () => unwrapResult(await commands.detectNetworkRegion()),
     importLocalAsset: async (assetKind, sourcePath) =>
       unwrapResult(await commands.importLocalAsset(assetKind, sourcePath)),
     listSystemFonts: async () => unwrapResult(await commands.listSystemFonts()),
@@ -264,7 +273,10 @@ export const apiClient: ApiClient = {
   getSettings: () => ensureClient().getSettings(),
   saveSettings: (settings) => ensureClient().saveSettings(settings),
   getEngineStatus: () => ensureClient().getEngineStatus(),
+  listDownloadableAssets: () => ensureClient().listDownloadableAssets(),
   downloadAsset: (request) => ensureClient().downloadAsset(request),
+  pauseAssetDownload: (assetId) => ensureClient().pauseAssetDownload(assetId),
+  detectNetworkRegion: () => ensureClient().detectNetworkRegion(),
   importLocalAsset: (assetKind, sourcePath) =>
     ensureClient().importLocalAsset(assetKind, sourcePath),
   listSystemFonts: () => ensureClient().listSystemFonts(),

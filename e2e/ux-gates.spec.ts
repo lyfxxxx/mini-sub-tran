@@ -236,17 +236,25 @@ test.describe('UX runtime gates', () => {
     await accessibleViolations(page, 'presets');
 
     await page.getByTestId('nav-models').click();
+    // Dependency-ordered 3 tabs; the ASR tab is validated in both of its branches.
     const modelTabs = [
-      ['llm', 'save-llm-btn'],
-      ['cloud-asr', 'save-asr-btn'],
-      ['local-asr', 'save-local-whisper-btn'],
       ['engines', 'download-ffmpeg-btn'],
+      ['llm', 'save-llm-btn'],
     ] as const;
     for (const [tab, readyTestId] of modelTabs) {
       await page.getByTestId(`models-tab-${tab}`).click();
       await expect(page.getByTestId(readyTestId)).toBeVisible();
       await accessibleViolations(page, `models-${tab}`);
     }
+
+    await page.getByTestId('models-tab-asr').click();
+    await page.getByTestId('asr-mode-local').click();
+    await expect(page.getByTestId('download-whisper-cli-btn')).toBeVisible();
+    await accessibleViolations(page, 'models-asr-local');
+
+    await page.getByTestId('asr-mode-cloud').click();
+    await expect(page.getByTestId('test-asr-btn')).toBeVisible();
+    await accessibleViolations(page, 'models-asr-cloud');
 
     await page.getByTestId('nav-settings').click();
     await expect(page.getByTestId('save-settings-btn')).toBeVisible();

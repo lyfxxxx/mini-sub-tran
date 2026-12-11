@@ -3,10 +3,15 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
   ChevronRight,
   Film,
   FolderOpen,
+  Loader2,
   Play,
+  RefreshCw,
   Sparkles,
   Trash2,
   Upload,
@@ -34,6 +39,11 @@ import {
   sumEstimatedTokens,
 } from '@/utils/format';
 import { probeFilesIsolated } from '@/utils/mediaProbe';
+import {
+  READINESS_STATUS_TONE,
+  type ReadinessItem,
+  type ReadinessStatus,
+} from '@/utils/readiness';
 import { cloneData } from '@/utils/workflow';
 
 interface SelectedMediaItem {
@@ -46,6 +56,35 @@ interface SelectedMediaItem {
 const { t, translateBuiltinName } = useI18n();
 const appStore = useAppStore();
 const configStore = useConfigStore();
+
+const readiness = computed(() => configStore.readiness);
+const readinessItems = computed<ReadinessItem[]>(() => [
+  readiness.value.engines,
+  readiness.value.asr,
+  readiness.value.llm,
+]);
+const readinessTesting = ref(false);
+
+const readinessDimensionKeys: Record<string, string> = {
+  engines: 'readiness.dimensions.engines',
+  asr: 'readiness.dimensions.asr',
+  llm: 'readiness.dimensions.llm',
+};
+
+function readinessDotClass(status: ReadinessStatus): string {
+  switch (status) {
+    case 'ready':
+      return 'bg-emerald-500';
+    case 'checking':
+      return 'bg-sky-500 animate-pulse';
+    case 'failed':
+      return 'bg-rose-500';
+    case 'optional':
+      return 'bg-ink-muted';
+    default:
+      return 'bg-amber-500';
+  }
+}
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const dragOver = ref(false);
@@ -440,6 +479,13 @@ function nodeSubtitle(node: PipelineNode): string {
     return t(`presets.strategies.${node.llm_config.strategy}`);
   }
   if (node.kind === 'asr') {
+    // A node-level override changes what this step actually runs, so it must be visible here.
+    const overrideMode = node.asr_config?.mode_override;
+    if (overrideMode) {
+      return overrideMode === 'local'
+        ? t('newTask.asrLocalFree')
+        : t('newTask.asrCloudPaid');
+    }
     return isLocalAsr.value ? t('newTask.asrLocalFree') : t('newTask.asrCloudPaid');
   }
   if (node.kind === 'extract_audio') {
@@ -515,6 +561,21 @@ function audioTrackLabel(item: SelectedMediaItem): string {
   return `#${track.index + 1} ${track.language || ''} ${suffix}`.trim();
 }
 
+/** Re-detects local engines and re-probes every configured cloud provider. */
+async function recheckAll(): Promise<void> {
+  readinessTesting.value = true;
+  try {
+    await Promise.all([
+      configStore.refreshEngineStatus(),
+      configStore.loadProviders(),
+      configStore.loadSettings(),
+    ]);
+    await configStore.verifyAllConfiguredCloud();
+  } finally {
+    readinessTesting.value = false;
+  }
+}
+
 async function startTasks(): Promise<void> {
   if (!canStart.value) {
     return;
@@ -562,6 +623,94 @@ async function startTasks(): Promise<void> {
 
 <template>
   <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
+    <!-- Configuration gate: takes over the whole screen until every dimension is satisfied -->
+    <template v-if="!configStore.readiness.allReady">
+      <WorkspaceHeader
+        :centered="true"
+        :title="t('readiness.gateTitle')"
+        :subtitle="t('readiness.gateSubtitle')"
+      />
+
+      <div class="fluid-scroll flex-1 min-h-0 bg-app">
+        <div class="stage-inner py-6">
+          <section
+            data-testid="new-task-readiness-gate"
+            class="clarity-card max-w-2xl mx-auto p-6 space-y-5"
+          >
+            <div class="space-y-1">
+              <h2 class="text-sm font-semibold text-ink">{{ t('readiness.gateHeading') }}</h2>
+              <p class="text-xs text-ink-secondary leading-relaxed">
+                {{ t('readiness.gateBody') }}
+              </p>
+            </div>
+
+            <ul class="space-y-2">
+              <li
+                v-for="item in readinessItems"
+                :key="item.dimension"
+                :data-testid="`readiness-gate-${item.dimension}`"
+                class="rounded-[10px] border border-hairline bg-surface-muted px-3.5 py-3 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div class="min-w-0 flex items-center gap-2">
+                  <span
+                    class="w-1.5 h-1.5 rounded-full shrink-0"
+                    :class="readinessDotClass(item.status)"
+                    aria-hidden="true"
+                  />
+                  <div class="min-w-0">
+                    <p class="text-xs font-semibold text-ink truncate">
+                      {{ t(readinessDimensionKeys[item.dimension]) }}
+                    </p>
+                    <p
+                      :data-testid="`readiness-gate-${item.dimension}-summary`"
+                      class="text-xs text-ink-muted truncate mt-0.5"
+                    >
+                      {{ t(`readiness.reasons.${item.reason}`, item.params ?? {}) }}
+                    </p>
+                  </div>
+                </div>
+
+                <div class="flex items-center gap-2 shrink-0">
+                  <span
+                    class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium border"
+                    :class="READINESS_STATUS_TONE[item.status]"
+                  >
+                    <Loader2 v-if="item.status === 'checking'" class="w-3 h-3 animate-spin" />
+                    <CheckCircle2 v-else-if="item.status === 'ready'" class="w-3 h-3" />
+                    <AlertCircle v-else class="w-3 h-3" />
+                    <span>{{ t(`readiness.status.${item.status}`) }}</span>
+                  </span>
+                  <button
+                    type="button"
+                    :data-testid="`readiness-goto-${item.dimension}`"
+                    class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[8px] border border-hairline text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="appStore.openModelsTab(item.targetTab)"
+                  >
+                    <span>{{ t('readiness.gateAction') }}</span>
+                    <ArrowRight class="w-3 h-3" />
+                  </button>
+                </div>
+              </li>
+            </ul>
+
+            <div class="flex items-center justify-end">
+              <button
+                type="button"
+                data-testid="readiness-recheck-btn"
+                :disabled="readinessTesting"
+                class="btn-accent inline-flex items-center gap-1.5 h-[38px] px-4 text-sm font-semibold shadow-clarity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="recheckAll"
+              >
+                <RefreshCw class="w-3.5 h-3.5" :class="readinessTesting ? 'animate-spin' : ''" />
+                <span>{{ t('readiness.recheckAll') }}</span>
+              </button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </template>
+
+    <template v-else>
     <WorkspaceHeader :centered="true" :title="t('newTask.title')" :subtitle="t('newTask.subtitle')">
       <template #actions>
         <input
@@ -998,5 +1147,6 @@ async function startTasks(): Promise<void> {
         </button>
       </div>
     </footer>
+    </template>
   </div>
 </template>

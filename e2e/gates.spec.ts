@@ -455,19 +455,21 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
         },
       },
       {
-        name: 'models-cloud-asr',
+        name: 'models-asr-cloud',
         navigate: async () => {
           await page.getByTestId('nav-models').click();
-          await page.getByTestId('models-tab-cloud-asr').click();
+          await page.getByTestId('models-tab-asr').click();
+          await page.getByTestId('asr-mode-cloud').click();
           await expect(page.getByTestId('save-asr-btn')).toBeVisible();
         },
       },
       {
-        name: 'models-local-asr',
+        name: 'models-asr-local',
         navigate: async () => {
           await page.getByTestId('nav-models').click();
-          await page.getByTestId('models-tab-local-asr').click();
-          await expect(page.getByTestId('save-local-whisper-btn')).toBeVisible();
+          await page.getByTestId('models-tab-asr').click();
+          await page.getByTestId('asr-mode-local').click();
+          await expect(page.getByTestId('download-whisper-cli-btn')).toBeVisible();
         },
       },
       {

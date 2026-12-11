@@ -1,5 +1,7 @@
 use super::style::ExportFormat;
+use crate::asr::trait_def::TimestampGranularity;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Built-in major subtitle target languages used by quality gates and settings presets.
 pub const SUPPORTED_MAJOR_LANGUAGES: [&str; 8] =
@@ -121,6 +123,19 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Cloud connectivity verification record keyed by `"asr:<id>"` / `"llm:<id>"`.
+///
+/// The `fingerprint` covers provider id, base URL, model, API-key fingerprint and the shared
+/// proxy URL, so editing any of them silently invalidates a previous successful probe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct VerifiedProviderRecord {
+    pub fingerprint: String,
+    pub verified_at: String,
+    #[serde(default)]
+    pub timestamp_granularity: Option<TimestampGranularity>,
+}
+
 /// Persisted non-sensitive application preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -144,6 +159,15 @@ pub struct AppSettings {
     pub proxy_url: Option<String>,
     pub usd_to_cny_rate: Option<f64>,
     pub minimize_to_tray_on_close: bool,
+    /// `false` until the first-run wizard is finished or explicitly skipped.
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    /// `true` keeps task pipelines on source-only subtitles and skips every LLM step.
+    #[serde(default)]
+    pub llm_skip_mode: bool,
+    /// Successful cloud connectivity probes keyed by `"asr:<id>"` / `"llm:<id>"`.
+    #[serde(default)]
+    pub verified_provider_fingerprints: BTreeMap<String, VerifiedProviderRecord>,
 }
 
 impl Default for AppSettings {
@@ -168,6 +192,9 @@ impl Default for AppSettings {
             proxy_url: None,
             usd_to_cny_rate: None,
             minimize_to_tray_on_close: true,
+            onboarding_completed: false,
+            llm_skip_mode: false,
+            verified_provider_fingerprints: BTreeMap::new(),
         }
     }
 }
@@ -189,5 +216,64 @@ mod tests {
         assert!(SUPPORTED_MAJOR_LANGUAGES.contains(&"fr"));
         assert!(SUPPORTED_MAJOR_LANGUAGES.contains(&"de"));
         assert!(SUPPORTED_MAJOR_LANGUAGES.contains(&"es"));
+    }
+
+    #[test]
+    fn legacy_app_settings_json_without_onboarding_fields_deserializes_with_defaults() {
+        // Shape written by releases predating readiness/onboarding support.
+        let legacy = r##"{
+            "ui_language": "zh-CN",
+            "default_target_language": "zh-TW",
+            "theme_mode": "dark",
+            "accent_color": "#FF3B30",
+            "default_export_dir": null,
+            "default_export_format": "srt",
+            "default_llm_provider_id": "openai",
+            "default_llm_model_id": "gpt-4o-mini",
+            "active_asr_mode": "cloud",
+            "active_cloud_asr_id": "groq",
+            "local_asr": {
+                "whisper_bin_path": null,
+                "cpu_whisper_bin_path": null,
+                "model_path": null,
+                "model_name": "medium",
+                "backend": "cpu_only",
+                "threads": 8
+            },
+            "ffmpeg_path": "/usr/bin/ffmpeg",
+            "ffprobe_path": null,
+            "cloud_concurrency": 5,
+            "github_mirror_prefix": null,
+            "hf_mirror_base": "https://hf-mirror.com",
+            "proxy_url": "http://127.0.0.1:7890",
+            "usd_to_cny_rate": 7.2,
+            "minimize_to_tray_on_close": false
+        }"##;
+
+        let settings: AppSettings = serde_json::from_str(legacy).expect("legacy JSON must load");
+        assert_eq!(settings.ui_language, "zh-CN");
+        assert_eq!(settings.active_asr_mode, AsrMode::Cloud);
+        assert_eq!(settings.cloud_concurrency, 5);
+        assert_eq!(settings.usd_to_cny_rate, Some(7.2));
+        assert!(!settings.onboarding_completed);
+        assert!(!settings.llm_skip_mode);
+        assert!(settings.verified_provider_fingerprints.is_empty());
+    }
+
+    #[test]
+    fn verified_provider_record_roundtrips_and_defaults_timestamp_granularity() {
+        let legacy_record = r#"{"fingerprint":"abc","verified_at":"2026-12-06T10:00:00Z"}"#;
+        let record: VerifiedProviderRecord = serde_json::from_str(legacy_record).unwrap();
+        assert_eq!(record.fingerprint, "abc");
+        assert_eq!(record.timestamp_granularity, None);
+
+        let full = VerifiedProviderRecord {
+            fingerprint: "abc".to_string(),
+            verified_at: "2026-12-06T10:00:00Z".to_string(),
+            timestamp_granularity: Some(crate::asr::trait_def::TimestampGranularity::Word),
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        let decoded: VerifiedProviderRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, full);
     }
 }
