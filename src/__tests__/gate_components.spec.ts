@@ -1541,7 +1541,8 @@ describe('UI redesign Task 4: TargetLanguageSelector, NewTaskView, BatchView & S
 
     const toast = batchWrapper.findComponent(ToastBanner);
     expect(toast.exists()).toBe(true);
-    expect(toast.attributes('data-testid')).toBe('batch-export-notice');
+    // The banner (not the <Transition> root) owns the hook so it disappears with the toast.
+    expect(toast.find('[data-testid="batch-export-notice"]').exists()).toBe(true);
   });
 });
 
