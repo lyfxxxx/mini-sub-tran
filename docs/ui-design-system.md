@@ -182,6 +182,7 @@
 - **Level 3（Modal / Toast）**：`--bg-elevated` + `backdrop-filter: blur(18px)` + 遮罩 `rgba(0, 0, 0, 0.40)`。
 
 ### 4.5 动效与滚动条规范
+> **权威动效扩展**：完整动效 Token、物理采样 `linear()` 弹簧曲线、微交互原语契约与 `G3-MOTION`（`M-Q1 ~ M-Q6`）门禁见 [motion-design-system.md](./motion-design-system.md)。
 - **显式过渡属性**（严禁 `transition: all` / `transition-all`）：
   - 交互色/边框：`transition-[background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.22,1,0.36,1)]`
   - 按钮反馈：`transition-[filter,opacity,transform] duration-[150ms] ease-[cubic-bezier(0.22,1,0.36,1)]`
