@@ -214,6 +214,10 @@ onActivated(() => {
 onBeforeUnmount(() => {
   stageResizeObserver?.disconnect();
   stageResizeObserver = null;
+  if (previousFrameTimer !== null) {
+    clearTimeout(previousFrameTimer);
+    previousFrameTimer = null;
+  }
 });
 
 /** Real source resolution with width-only / height-only fallbacks and a safe default. */
@@ -467,6 +471,24 @@ const displayedFrameUrl = computed(
 /** Precise libass frames still allow a press-and-hold peek at the live CSS layer. */
 const holdCompareLive = ref(false);
 const preciseFrameActive = computed(() => Boolean(precisePreviewUrl.value));
+
+/** Kept for exactly one fade so the outgoing frame never exposes the dark canvas. */
+const previousFrameUrl = ref<string | null>(null);
+let previousFrameTimer: ReturnType<typeof setTimeout> | null = null;
+
+watch(displayedFrameUrl, (next, prev) => {
+  if (!next || !prev || next === prev) {
+    return;
+  }
+  previousFrameUrl.value = prev;
+  if (previousFrameTimer !== null) {
+    clearTimeout(previousFrameTimer);
+  }
+  previousFrameTimer = setTimeout(() => {
+    previousFrameTimer = null;
+    previousFrameUrl.value = null;
+  }, 160);
+});
 
 const showLiveOverlay = computed(
   () => (!precisePreviewUrl.value || holdCompareLive.value) && selectedCue.value !== null,
@@ -1041,17 +1063,22 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                 class="relative overflow-hidden rounded-lg bg-[#0f172a] border border-black/20 shadow-md shrink-0 select-none"
                 :style="canvasStyle"
               >
-                <!-- Cross-fade frames: opaque swap leaves the canvas black for a frame. -->
-                <Transition :name="preciseFrameActive ? 'frame-fade-precise' : 'frame-fade'">
-                  <img
-                    v-if="displayedFrameUrl"
-                    :key="displayedFrameUrl"
-                    data-testid="preview-frame-img"
-                    :src="displayedFrameUrl"
-                    alt="Video Frame Preview"
-                    class="absolute inset-0 w-full h-full object-cover"
-                  />
-                </Transition>
+                <!-- Previous frame fades out under the new one: an opaque swap would flash black. -->
+                <img
+                  v-if="previousFrameUrl"
+                  :src="previousFrameUrl"
+                  alt=""
+                  aria-hidden="true"
+                  class="absolute inset-0 w-full h-full object-cover opacity-0 transition-opacity ease-out-expo pointer-events-none"
+                  :class="preciseFrameActive ? 'duration-[180ms]' : 'duration-[140ms]'">
+                />
+                <img
+                  v-if="displayedFrameUrl"
+                  data-testid="preview-frame-img"
+                  :src="displayedFrameUrl"
+                  alt="Video Frame Preview"
+                  class="absolute inset-0 w-full h-full object-cover"
+                />
 
                 <div
                   v-if="showLiveOverlay"
