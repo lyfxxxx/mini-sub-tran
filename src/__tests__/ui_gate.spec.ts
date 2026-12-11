@@ -58,6 +58,31 @@ const REQUIRED_THEME_CSS = `
 }
 `;
 
+const REQUIRED_MOTION_CSS = `
+:root {
+  --dur-smooth: 300ms;
+  --dur-ambient: 1400ms;
+  --ease-in-out-std: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-spring-snappy: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --ease-spring-soft: cubic-bezier(0.22, 1.18, 0.36, 1);
+  --ease-spring-pop: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --scale-press: 0.97;
+}
+
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    --ease-spring-snappy: linear(0, 0.5, 1.01, 1);
+  }
+}
+`;
+
+const REQUIRED_MAIN_TS = `import { createApp } from 'vue';
+import '@/styles/theme.css';
+import '@/styles/motion.css';
+
+createApp({}).mount('#app');
+`;
+
 async function loadRunUiStandardsCheck(): Promise<(rootDir: string) => UiCheckResult> {
   const mod = (await import(pathToFileURL(SCRIPT_PATH).href)) as {
     runUiStandardsCheck: (rootDir: string) => UiCheckResult;
@@ -169,6 +194,8 @@ describe('G3-UI static source gate (scripts/check-ui-standards.mjs)', () => {
     const dir = createTempDir('ui-gate-pass-');
 
     writeFixtureFile(dir, 'src/styles/theme.css', REQUIRED_THEME_CSS);
+    writeFixtureFile(dir, 'src/styles/motion.css', REQUIRED_MOTION_CSS);
+    writeFixtureFile(dir, 'src/main.ts', REQUIRED_MAIN_TS);
     writeFixtureFile(
       dir,
       'src/components/SidebarNav.vue',
@@ -229,6 +256,8 @@ const isAsr = (node: { kind: string }) => node.kind === 'asr';
     const dir = createTempDir('ui-gate-win-');
 
     writeFixtureFile(dir, 'src/styles/theme.css', REQUIRED_THEME_CSS);
+    writeFixtureFile(dir, 'src/styles/motion.css', REQUIRED_MOTION_CSS);
+    writeFixtureFile(dir, 'src/main.ts', REQUIRED_MAIN_TS);
     writeFixtureFile(
       dir,
       'src/components/SidebarNav.vue',
@@ -253,6 +282,8 @@ const isAsr = (node: { kind: string }) => node.kind === 'asr';
   it('CLI exits 0 on compliant directory and 1 on violations', () => {
     const okDir = createTempDir('ui-gate-cli-ok-');
     writeFixtureFile(okDir, 'src/styles/theme.css', REQUIRED_THEME_CSS);
+    writeFixtureFile(okDir, 'src/styles/motion.css', REQUIRED_MOTION_CSS);
+    writeFixtureFile(okDir, 'src/main.ts', REQUIRED_MAIN_TS);
 
     const okRes = spawnSync(process.execPath, [SCRIPT_PATH, okDir], {
       cwd: REPO_ROOT,
@@ -268,5 +299,79 @@ const isAsr = (node: { kind: string }) => node.kind === 'asr';
     });
     expect(badRes.status).toBe(1);
     expect(badRes.stdout + badRes.stderr).toContain('UI-Q4');
+  });
+
+  it('enforces M-Q1 motion tokens, linear() @supports block, and main.ts import', async () => {
+    const runUiStandardsCheck = await loadRunUiStandardsCheck();
+
+    const mq1Messages = (result: UiCheckResult) =>
+      result.violations.filter((v) => v.rule === 'M-Q1').map((v) => v.message);
+
+    // 1) Missing src/styles/motion.css entirely.
+    const noMotion = createTempDir('motion-gate-missing-');
+    writeFixtureFile(noMotion, 'src/styles/theme.css', REQUIRED_THEME_CSS);
+    writeFixtureFile(noMotion, 'src/main.ts', REQUIRED_MAIN_TS);
+    const noMotionResult = runUiStandardsCheck(noMotion);
+    expect(noMotionResult.ok).toBe(false);
+    expect(mq1Messages(noMotionResult)).toEqual(
+      expect.arrayContaining([expect.stringContaining('src/styles/motion.css')]),
+    );
+
+    // 2) motion.css exists but omits the incremental tokens.
+    const partialTokens = createTempDir('motion-gate-tokens-');
+    writeFixtureFile(partialTokens, 'src/styles/theme.css', REQUIRED_THEME_CSS);
+    writeFixtureFile(partialTokens, 'src/main.ts', REQUIRED_MAIN_TS);
+    writeFixtureFile(
+      partialTokens,
+      'src/styles/motion.css',
+      ':root {\n  --dur-smooth: 300ms;\n}\n',
+    );
+    const partialResult = runUiStandardsCheck(partialTokens);
+    expect(partialResult.ok).toBe(false);
+    const partialMessages = mq1Messages(partialResult).join('\n');
+    for (const token of [
+      '--dur-ambient',
+      '--ease-in-out-std',
+      '--ease-spring-snappy',
+      '--ease-spring-soft',
+      '--ease-spring-pop',
+      '--scale-press',
+    ]) {
+      expect(partialMessages).toContain(token);
+    }
+
+    // 3) All tokens present but the @supports linear(0, 1) progressive block is missing.
+    const noSupports = createTempDir('motion-gate-supports-');
+    writeFixtureFile(noSupports, 'src/styles/theme.css', REQUIRED_THEME_CSS);
+    writeFixtureFile(noSupports, 'src/main.ts', REQUIRED_MAIN_TS);
+    writeFixtureFile(
+      noSupports,
+      'src/styles/motion.css',
+      REQUIRED_MOTION_CSS.replace(
+        /@supports \(transition-timing-function: linear\(0, 1\)\)[\s\S]*\n}\n?$/,
+        '',
+      ),
+    );
+    const noSupportsResult = runUiStandardsCheck(noSupports);
+    expect(noSupportsResult.ok).toBe(false);
+    expect(mq1Messages(noSupportsResult).join('\n')).toContain('@supports');
+
+    // 4) motion.css complete but src/main.ts never imports it.
+    const noImport = createTempDir('motion-gate-import-');
+    writeFixtureFile(noImport, 'src/styles/theme.css', REQUIRED_THEME_CSS);
+    writeFixtureFile(noImport, 'src/styles/motion.css', REQUIRED_MOTION_CSS);
+    writeFixtureFile(noImport, 'src/main.ts', "import '@/styles/theme.css';\n");
+    const noImportResult = runUiStandardsCheck(noImport);
+    expect(noImportResult.ok).toBe(false);
+    expect(mq1Messages(noImportResult).join('\n')).toContain('src/main.ts');
+
+    // 5) Fully compliant motion layer passes.
+    const compliant = createTempDir('motion-gate-pass-');
+    writeFixtureFile(compliant, 'src/styles/theme.css', REQUIRED_THEME_CSS);
+    writeFixtureFile(compliant, 'src/styles/motion.css', REQUIRED_MOTION_CSS);
+    writeFixtureFile(compliant, 'src/main.ts', REQUIRED_MAIN_TS);
+    const compliantResult = runUiStandardsCheck(compliant);
+    expect(compliantResult.violations).toEqual([]);
+    expect(compliantResult.ok).toBe(true);
   });
 });
