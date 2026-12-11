@@ -465,3 +465,25 @@ body.is-resizing .progress-track-scale {
     transform: scale(1);
   }
 }
+
+/* 8.8 frame-fade — stacked frames cross-fade so the darkroom never flashes black. */
+.frame-fade-enter-active,
+.frame-fade-leave-active {
+  transition: opacity 140ms var(--ease-out-expo);
+}
+
+.frame-fade-enter-from,
+.frame-fade-leave-to {
+  opacity: 0;
+}
+
+/* libass precise frame: a touch slower so the engine render reads as "resolved". */
+.frame-fade-precise-enter-active,
+.frame-fade-precise-leave-active {
+  transition: opacity 180ms var(--ease-out-expo);
+}
+
+.frame-fade-precise-enter-from,
+.frame-fade-precise-leave-to {
+  opacity: 0;
+}

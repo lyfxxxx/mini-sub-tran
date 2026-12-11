@@ -374,6 +374,7 @@
     "exportProgress": "Synthesis progress {percent}%",
     "templateSaved": "Style template saved",
     "precisePreviewActive": "libass exact frame preview",
+    "holdToCompareLive": "Hold to compare live layer",
     "liveOverlayActive": "Live CSS overlay preview",
     "noPreviewCue": "No cue available for preview",
     "alignmentOptions": {

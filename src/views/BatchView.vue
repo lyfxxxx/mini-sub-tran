@@ -17,6 +17,7 @@ import type {
   TaskHistoryItem,
   TaskStatus,
 } from '@/bindings';
+import NumericTick from '@/components/NumericTick.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import { useEscapeToClose } from '@/composables/useEscapeToClose';
@@ -150,6 +151,50 @@ const batchTasks = computed(() =>
 const batchStats = computed(() =>
   aggregateBatchStats(batchTasks.value, configStore.settings.usd_to_cny_rate),
 );
+
+/** Flattened KPI strings keep `NumericTick` on a single text node. */
+const batchCostText = computed(() => {
+  const stats = batchStats.value;
+  if (stats.totalsByCurrency.length === 0) {
+    return t('cost.localFree');
+  }
+  return stats.totalsByCurrency
+    .map((amt) => {
+      if (amt.estimated_max > 0) {
+        return t('cost.estimatedRange', {
+          min: formatCurrency(amt.estimated_min, amt.currency),
+          max: formatCurrency(amt.estimated_max, amt.currency),
+        });
+      }
+      if (amt.actual_spent > 0) {
+        return formatCurrency(amt.actual_spent, amt.currency);
+      }
+      return '\u2014';
+    })
+    .join(' + ');
+});
+
+const batchActualSpentText = computed(() => {
+  const stats = batchStats.value;
+  if (stats.totalsByCurrency.length === 0) {
+    return t('cost.localFree');
+  }
+  return stats.totalsByCurrency
+    .map((amt) => formatCurrency(amt.actual_spent, amt.currency))
+    .join(' + ');
+});
+
+const batchTokensText = computed(() => {
+  const stats = batchStats.value;
+  const actual = stats.totalPromptTokens + stats.totalCompletionTokens;
+  if (actual > 0) {
+    return formatTokenCount(actual);
+  }
+  if (stats.totalEstimatedTokensMax > 0) {
+    return `~${formatTokenCount(stats.totalEstimatedTokensMax)}`;
+  }
+  return '0';
+});
 
 function isTaskExportReady(status: TaskStatus): boolean {
   return status === 'awaiting_review' || status === 'completed';
@@ -307,6 +352,15 @@ async function submitBatchExport(): Promise<void> {
         >
           <Download class="w-4 h-4" />
           <span>{{ t('batch.batchExportAction') }}</span>
+          <Transition name="badge-pop">
+            <span
+              v-if="selectedIds.length > 0"
+              data-testid="batch-export-count"
+              class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-accent-fg/20 text-accent-fg text-xs font-semibold tabular-nums"
+            >
+              {{ selectedIds.length }}
+            </span>
+          </Transition>
         </button>
       </template>
     </WorkspaceHeader>
@@ -320,56 +374,29 @@ async function submitBatchExport(): Promise<void> {
         >
           <div class="px-5 py-4 min-w-0 sm:border-r sm:border-border-soft">
             <div class="text-xs text-ink-muted">{{ t('batch.summaryCost') }}</div>
-            <div class="text-xl font-semibold tabular-nums text-ink mt-1 truncate">
-              <template v-if="batchStats.totalsByCurrency.length > 0">
-                <span v-for="(amt, idx) in batchStats.totalsByCurrency" :key="amt.currency">
-                  <span v-if="idx > 0"> + </span>
-                  <template v-if="amt.estimated_max > 0">
-                    {{
-                      t('cost.estimatedRange', {
-                        min: formatCurrency(amt.estimated_min, amt.currency),
-                        max: formatCurrency(amt.estimated_max, amt.currency),
-                      })
-                    }}
-                  </template>
-                  <template v-else-if="amt.actual_spent > 0">
-                    {{ formatCurrency(amt.actual_spent, amt.currency) }}
-                  </template>
-                  <template v-else>—</template>
-                </span>
-              </template>
-              <template v-else>{{ t('cost.localFree') }}</template>
-            </div>
+            <NumericTick
+              data-testid="batch-cost-total"
+              :value="batchCostText"
+              class="block text-xl font-semibold tabular-nums text-ink mt-1 truncate"
+            />
           </div>
 
           <div class="px-5 py-4 min-w-0 sm:border-r sm:border-border-soft">
             <div class="text-xs text-ink-muted">{{ t('batch.actualSpent') }}</div>
-            <div class="text-xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400 mt-1 truncate">
-              <template v-if="batchStats.totalsByCurrency.length > 0">
-                <span v-for="(amt, idx) in batchStats.totalsByCurrency" :key="amt.currency">
-                  <span v-if="idx > 0"> + </span>
-                  {{ formatCurrency(amt.actual_spent, amt.currency) }}
-                </span>
-              </template>
-              <template v-else>{{ t('cost.localFree') }}</template>
-            </div>
+            <NumericTick
+              data-testid="batch-actual-spent"
+              :value="batchActualSpentText"
+              class="block text-xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400 mt-1 truncate"
+            />
           </div>
 
           <div class="px-5 py-4 min-w-0">
             <div class="text-xs text-ink-muted">{{ t('batch.totalTokens') }}</div>
-            <div class="text-xl font-semibold tabular-nums text-ink mt-1 truncate">
-              <template v-if="batchStats.totalPromptTokens + batchStats.totalCompletionTokens > 0">
-                {{
-                  formatTokenCount(
-                    batchStats.totalPromptTokens + batchStats.totalCompletionTokens,
-                  )
-                }}
-              </template>
-              <template v-else-if="batchStats.totalEstimatedTokensMax > 0">
-                ~{{ formatTokenCount(batchStats.totalEstimatedTokensMax) }}
-              </template>
-              <template v-else>0</template>
-            </div>
+            <NumericTick
+              data-testid="batch-total-tokens"
+              :value="batchTokensText"
+              class="block text-xl font-semibold tabular-nums text-ink mt-1 truncate"
+            />
           </div>
         </section>
 
@@ -430,7 +457,13 @@ async function submitBatchExport(): Promise<void> {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="item in batchHistoryItems" :key="item.id" :data-testid="`batch-row-${item.id}`">
+                <tr
+                  v-for="item in batchHistoryItems"
+                  :key="item.id"
+                  :data-testid="`batch-row-${item.id}`"
+                  class="transition-[background-color] duration-fast ease-out-expo"
+                  :class="isSelected(item.id) ? 'bg-active-bg/50' : ''"
+                >>
                   <td>
                     <input
                       :data-testid="`batch-select-${item.id}`"
@@ -469,8 +502,9 @@ async function submitBatchExport(): Promise<void> {
                       </span>
                       <div class="h-1.5 flex-1 min-w-0 rounded-full bg-surface-muted overflow-hidden">
                         <div
-                          class="h-full rounded-full bg-accent"
-                          :style="{ width: `${stepProgressState(item.id).percent}%` }"
+                          class="h-full w-full rounded-full bg-accent progress-track-scale"
+                          :class="stepProgressState(item.id).percent < 100 ? 'progress-shimmer' : ''"
+                          :style="{ transform: `scaleX(${stepProgressState(item.id).percent / 100})` }"
                         />
                       </div>
                     </div>
@@ -532,6 +566,7 @@ async function submitBatchExport(): Promise<void> {
     </div>
 
     <!-- Batch export modal -->
+    <Transition name="modal">
     <div
       v-if="exportModalOpen"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
@@ -623,5 +658,6 @@ async function submitBatchExport(): Promise<void> {
         </div>
       </div>
     </div>
+    </Transition>
   </div>
 </template>

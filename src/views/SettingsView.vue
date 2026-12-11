@@ -5,6 +5,8 @@ import { Check, FolderOpen, HardDrive, Minus, Plus, Save, Trash2 } from 'lucide-
 import { isMockRuntime } from '@/api/client';
 import type { AppSettings, ExportFormat, ThemeMode } from '@/bindings';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
+import NumericTick from '@/components/NumericTick.vue';
+import SegmentedControl from '@/components/SegmentedControl.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import { SUPPORTED_UI_LOCALES, useI18n } from '@/composables/useI18n';
@@ -63,6 +65,20 @@ const themeModesSummary = computed(() =>
   (['system', 'light', 'dark'] as ThemeMode[])
     .map((mode) => t(`settings.themeModes.${mode}`))
     .join(' / '),
+);
+
+/** Appearance switch: three-way segmented control, same instant apply path. */
+const themeModeOptions = computed(() =>
+  (['system', 'light', 'dark'] as ThemeMode[]).map((mode) => ({
+    id: mode,
+    label: t(`settings.themeModes.${mode}`),
+    testId: `theme-mode-${mode}`,
+  })),
+);
+
+/** Concurrency stepper renders through a single text node too. */
+const concurrencyValueText = computed(() =>
+  String(Math.max(1, Number(draft.cloud_concurrency) || 1)),
 );
 
 const wcagBadges = computed(() => {
@@ -332,29 +348,13 @@ async function clearAllCache(): Promise<void> {
                 <div class="text-xs text-ink-muted mt-0.5 truncate">{{ themeModesSummary }}</div>
               </div>
               <div class="sm:w-[300px] shrink-0 flex sm:justify-end">
-                <div
-                  role="tablist"
+                <SegmentedControl
+                  :model-value="draft.theme_mode"
+                  :options="themeModeOptions"
                   :aria-label="t('settings.appearance')"
-                  class="inline-flex gap-1 p-1 rounded-[12px] bg-surface-muted border border-hairline"
-                >
-                  <button
-                    v-for="mode in (['system', 'light', 'dark'] as ThemeMode[])"
-                    :key="mode"
-                    type="button"
-                    role="tab"
-                    :aria-selected="draft.theme_mode === mode"
-                    :data-testid="`theme-mode-${mode}`"
-                    class="px-3 py-1 rounded-[9px] text-xs font-medium transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                    :class="
-                      draft.theme_mode === mode
-                        ? 'bg-surface text-ink shadow-tab'
-                        : 'text-ink-secondary hover:text-ink'
-                    "
-                    @click="selectThemeMode(mode)"
-                  >
-                    {{ t(`settings.themeModes.${mode}`) }}
-                  </button>
-                </div>
+                  class="border border-hairline"
+                  @update:model-value="(id) => selectThemeMode(id as ThemeMode)"
+                />
               </div>
             </div>
 
@@ -392,7 +392,7 @@ async function clearAllCache(): Promise<void> {
                   :data-testid="`accent-preset-${preset.id}`"
                   :aria-label="t(preset.nameKey)"
                   :title="t(preset.nameKey)"
-                  class="w-7 h-7 rounded-full flex items-center justify-center border-2 transition-transform hover:scale-105 shrink-0"
+                  class="w-7 h-7 rounded-full flex items-center justify-center border-2 transition-transform duration-smooth ease-spring-pop hover:scale-105 shrink-0 interactive-press-sm"
                   :style="{
                     backgroundColor: preset.hex,
                     borderColor:
@@ -400,11 +400,13 @@ async function clearAllCache(): Promise<void> {
                   }"
                   @click="selectAccentHex(preset.hex)"
                 >
-                  <Check
-                    v-if="draft.accent_color === preset.hex"
-                    class="w-4 h-4"
-                    style="color: var(--accent-fg)"
-                  />
+                  <Transition name="badge-pop">
+                    <Check
+                      v-if="draft.accent_color === preset.hex"
+                      class="w-4 h-4"
+                      style="color: var(--accent-fg)"
+                    />
+                  </Transition>
                 </button>
 
                 <label
@@ -508,20 +510,22 @@ async function clearAllCache(): Promise<void> {
                     data-testid="settings-decrease-concurrency"
                     :aria-label="t('settings.decreaseConcurrency')"
                     :disabled="draft.cloud_concurrency <= 1"
-                    class="w-9 h-full flex items-center justify-center text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    class="w-9 h-full flex items-center justify-center text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] interactive-press-sm"
                     @click="stepConcurrency(-1)"
                   >
                     <Minus class="w-3.5 h-3.5" />
                   </button>
-                  <span class="w-10 text-center text-sm font-semibold tabular-nums text-ink border-x border-border-soft leading-[34px]">
-                    {{ Math.max(1, Number(draft.cloud_concurrency) || 1) }}
-                  </span>
+                  <NumericTick
+                    data-testid="settings-concurrency-value"
+                    :value="concurrencyValueText"
+                    class="w-10 text-center text-sm font-semibold tabular-nums text-ink border-x border-border-soft leading-[34px]"
+                  />
                   <button
                     type="button"
                     data-testid="settings-increase-concurrency"
                     :aria-label="t('settings.increaseConcurrency')"
                     :disabled="draft.cloud_concurrency >= 16"
-                    class="w-9 h-full flex items-center justify-center text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    class="w-9 h-full flex items-center justify-center text-ink-secondary hover:bg-hover-bg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] interactive-press-sm"
                     @click="stepConcurrency(1)"
                   >
                     <Plus class="w-3.5 h-3.5" />

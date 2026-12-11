@@ -3168,3 +3168,117 @@ describe('Motion system Task 4: detail stage, dock, pipeline choreography, zero-
     wrapper.unmount();
   });
 });
+
+describe('Motion system Task 5: darkroom, batch, modular config, and settings polish', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('batch keeps a single visible accent CTA and grows a selection counter badge', async () => {
+    setApiClient(createMockApiClient());
+    const appStore = useAppStore();
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const preset = configStore.workflowPresets[1];
+    const created = await apiClient.createTasks(
+      [
+        {
+          source_media_path: '/mock/media/t5_clip.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: preset.id,
+            preset_name: preset.name,
+            nodes: cloneData(preset.nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'T5 Clip',
+        },
+      ],
+      'T5 Batch',
+      true,
+    );
+    await appStore.refreshHistory();
+    appStore.openBatch(created.batch_id!);
+
+    const wrapper = mount(BatchView);
+    await flushPromises();
+
+    // UI-Q9: one accent CTA per screen, badge or not.
+    expect(wrapper.findAll('.btn-accent')).toHaveLength(1);
+    expect(wrapper.find('[data-testid="batch-export-count"]').exists()).toBe(false);
+
+    await wrapper.get(`[data-testid="batch-select-${created.task_ids[0]}"]`).setValue(true);
+    await nextTick();
+
+    const badge = wrapper.get('[data-testid="batch-export-count"]');
+    expect(badge.text()).toBe('1');
+    expect(wrapper.findAll('.btn-accent')).toHaveLength(1);
+    wrapper.unmount();
+  });
+
+  it('style preview keeps the subtitle overlay transition-free and styles every native slider', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(StylePreviewPanel, {
+      props: { task: taskStore.activeTaskDetail!.task, cues: [] },
+    });
+    await flushPromises();
+
+    for (const testId of ['preview-primary-line', 'preview-secondary-line']) {
+      const node = wrapper.find(`[data-testid="${testId}"]`);
+      if (!node.exists()) {
+        continue;
+      }
+      const classes = Array.from(node.element.classList).join(' ');
+      expect(classes, `${testId} must stay 0s`).not.toMatch(
+        /\btransition(-|\[)|animate-|duration-/,
+      );
+    }
+
+    const ranges = wrapper.findAll('input[type="range"]');
+    expect(ranges.length).toBeGreaterThan(0);
+    for (const range of ranges) {
+      expect(range.classes()).toContain('range-native');
+    }
+    wrapper.unmount();
+  });
+
+  it('models tabs keep readiness dots and settings keeps the instant accent contract after the segmented migration', async () => {
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const models = mount(ModelsEnginesView);
+    await flushPromises();
+    const modelTabs = models.findAll('[role="tab"]');
+    expect(modelTabs).toHaveLength(3);
+    for (const tab of modelTabs) {
+      expect(tab.find('span.rounded-full').exists()).toBe(true);
+      expect(tab.classes()).toContain('whitespace-nowrap');
+    }
+    models.unmount();
+
+    const settings = mount(SettingsView);
+    await flushPromises();
+    const themeTabs = settings.findAll('[data-testid^="theme-mode-"]');
+    expect(themeTabs).toHaveLength(3);
+    expect(themeTabs.map((tab) => tab.attributes('role'))).toEqual(['tab', 'tab', 'tab']);
+    const activeTheme = themeTabs.find((tab) => tab.attributes('aria-selected') === 'true');
+    expect(activeTheme?.classes()).toContain('bg-surface');
+    expect(activeTheme?.classes()).toContain('shadow-tab');
+    expect(settings.get('[data-testid="save-settings-btn"]').classes()).toContain('btn-accent');
+    settings.unmount();
+  });
+});
