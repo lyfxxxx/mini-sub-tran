@@ -3439,3 +3439,56 @@ describe('Motion system review fixes: template integrity and layer choreography'
     wrapper.unmount();
   });
 });
+
+describe('Motion system review fixes: frame teardown timing', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('arms the outgoing frame teardown only after the fade actually starts', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+    const cues = taskStore.activeProofreadDoc?.doc.cues ?? [];
+    expect(cues.length).toBeGreaterThan(1);
+
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const wrapper = mount(StylePreviewPanel, {
+        props: { task: taskStore.activeTaskDetail!.task, cues },
+      });
+      await flushPromises();
+
+      const canvas = wrapper.get('[data-testid="style-preview-stage"]').element;
+      const fadingCount = () => canvas.querySelectorAll('img.z-\\[1\\]').length;
+      const teardownArmed = () =>
+        timeoutSpy.mock.calls.some((call) => call[1] === 160);
+
+      await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+
+      // Wait for the swap: the outgoing layer is mounted but the fade has not started yet.
+      for (let i = 0; i < 40 && fadingCount() === 0; i += 1) {
+        await flushPromises();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(fadingCount(), 'outgoing layer must appear on the swap').toBe(1);
+
+      // A timer armed on the swap would already exist here and would tear the layer down
+      // ~1 frame before the 160ms fade is over.
+      expect(teardownArmed()).toBe(false);
+
+      // One animation frame later the fade starts and the teardown timer may be armed.
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      expect(teardownArmed()).toBe(true);
+      wrapper.unmount();
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+});

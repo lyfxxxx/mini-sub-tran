@@ -318,8 +318,8 @@
    8. Vue <Transition> contracts
    ========================================================================= */
 
-/* 8.1 modal — mask 150ms opacity, panel 200ms spring (<= 220ms M-Q5 budget) */
-/* Mask and panel share one 200ms budget (< M-Q5 220ms) so the panel is never cut short. */
+/* 8.1 modal — mask and panel share one 200ms budget (< M-Q5 220ms) so the panel spring
+   is never cut short; the mask previously ran 150ms and ended before the panel settled. */
 .modal-enter-active,
 .modal-leave-active {
   transition: opacity 200ms var(--ease-out-expo);

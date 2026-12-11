@@ -500,15 +500,17 @@ watch(displayedFrameUrl, (next, prev) => {
   previousFrameUrl.value = prev;
   previousFrameFading.value = false;
   const fade = previousFrameFadeMs.value;
+  // The fade only starts on the next paint, so the teardown timer starts there too —
+  // anchoring it to the swap would remove the layer ~1 frame before it is finished.
   previousFrameRaf = requestAnimationFrame(() => {
     previousFrameRaf = null;
     previousFrameFading.value = true;
+    previousFrameTimer = setTimeout(() => {
+      previousFrameTimer = null;
+      previousFrameUrl.value = null;
+      previousFrameFading.value = false;
+    }, fade);
   });
-  previousFrameTimer = setTimeout(() => {
-    previousFrameTimer = null;
-    previousFrameUrl.value = null;
-    previousFrameFading.value = false;
-  }, fade);
 });
 
 const showLiveOverlay = computed(
