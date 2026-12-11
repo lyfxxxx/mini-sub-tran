@@ -28,6 +28,8 @@ const appStore = useAppStore();
 const configStore = useConfigStore();
 
 const step = ref<WizardStep>('preset');
+/** Drives the directional slide class on the step body (forward vs back). */
+const stepDirection = ref<'wizard-forward' | 'wizard-back'>('wizard-forward');
 const chosenPreset = ref<PresetId>('hybrid');
 const finishing = ref(false);
 /** Records whether the user finished or skipped, for diagnostics and follow-up UX. */
@@ -121,6 +123,7 @@ async function finish(skipped = false): Promise<void> {
 
 /** Jumps back to the wizard step that owns a readiness dimension. */
 function goToStep(dimension: 'engines' | 'asr' | 'llm'): void {
+  stepDirection.value = STEPS.indexOf(dimension) < stepIndex.value ? 'wizard-back' : 'wizard-forward';
   step.value = dimension;
 }
 
@@ -130,12 +133,14 @@ function next(): void {
     void finish();
     return;
   }
+  stepDirection.value = 'wizard-forward';
   step.value = STEPS[idx + 1];
 }
 
 function back(): void {
   const idx = stepIndex.value;
   if (idx > 0) {
+    stepDirection.value = 'wizard-back';
     step.value = STEPS[idx - 1];
   }
 }
@@ -175,11 +180,13 @@ async function recheckAll(): Promise<void> {
           >
             <span
               class="w-5 h-5 rounded-full inline-flex items-center justify-center text-xs font-semibold border"
-              :class="
+              :data-completed="index < stepIndex ? 'true' : 'false'"
+              :class="[
+                index < stepIndex ? 'step-complete-pop' : '',
                 index <= stepIndex
                   ? 'bg-active-bg text-ink border-accent'
-                  : 'bg-surface-muted text-ink-muted border-hairline'
-              "
+                  : 'bg-surface-muted text-ink-muted border-hairline',
+              ]"
             >
               {{ index + 1 }}
             </span>
@@ -214,85 +221,93 @@ async function recheckAll(): Promise<void> {
           </p>
         </div>
 
-        <!-- Step 1: preset -->
-        <div v-if="step === 'preset'" class="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <button
-            v-for="preset in presets"
-            :key="preset.id"
-            type="button"
-            :data-testid="preset.testId"
-            class="rounded-[12px] border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            :class="
-              chosenPreset === preset.id
-                ? 'bg-active-bg text-ink border-accent'
-                : 'bg-surface border-hairline text-ink hover:bg-hover-bg shadow-clarity'
-            "
-            @click="applyPreset(preset.id)"
-          >
-            <div class="flex items-center gap-2 min-w-0">
-              <component :is="preset.icon" class="w-4 h-4 shrink-0" />
-              <span class="text-sm font-semibold truncate">{{ t(preset.titleKey) }}</span>
+        <!-- Step body: clipped horizontally so directional slides never overflow 1024×680 -->
+        <div class="overflow-x-hidden">
+          <Transition :name="stepDirection" mode="out-in">
+            <!-- Step 1: preset -->
+            <div v-if="step === 'preset'" key="preset" class="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <button
+                v-for="preset in presets"
+                :key="preset.id"
+                type="button"
+                :data-testid="preset.testId"
+                class="rounded-[12px] border p-4 text-left interactive-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                :class="
+                  chosenPreset === preset.id
+                    ? 'bg-active-bg text-ink border-accent'
+                    : 'bg-surface border-hairline text-ink hover:bg-hover-bg shadow-clarity'
+                "
+                @click="applyPreset(preset.id)"
+              >
+                <div class="flex items-center gap-2 min-w-0">
+                  <component :is="preset.icon" class="w-4 h-4 shrink-0" />
+                  <span class="text-sm font-semibold truncate">{{ t(preset.titleKey) }}</span>
+                </div>
+                <p class="text-xs mt-1.5 leading-relaxed text-ink-secondary">
+                  {{ t(preset.descKey) }}
+                </p>
+              </button>
             </div>
-            <p class="text-xs mt-1.5 leading-relaxed text-ink-secondary">
-              {{ t(preset.descKey) }}
-            </p>
-          </button>
-        </div>
 
-        <BaseEnginesModule v-else-if="step === 'engines'" host="wizard" />
-        <AsrConfigModule v-else-if="step === 'asr'" host="wizard" />
-        <LlmConfigModule v-else-if="step === 'llm'" host="wizard" />
+            <BaseEnginesModule v-else-if="step === 'engines'" key="engines" host="wizard" />
+            <AsrConfigModule v-else-if="step === 'asr'" key="asr" host="wizard" />
+            <LlmConfigModule v-else-if="step === 'llm'" key="llm" host="wizard" />
 
-        <!-- Step 5: summary -->
-        <div v-else class="space-y-3">
-          <ul class="space-y-2">
-            <li
-              v-for="item in summaryItems"
-              :key="item.dimension"
-              :data-testid="`wizard-summary-${item.dimension}`"
-              class="clarity-card px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-            >
-              <div class="min-w-0">
-                <p class="text-sm font-medium text-ink">
-                  {{ dimensionLabel[item.dimension] }}
-                </p>
-                <p
-                  class="text-xs text-ink-secondary mt-0.5 truncate"
-                  :data-testid="`wizard-summary-${item.dimension}-reason`"
+            <!-- Step 5: summary -->
+            <div v-else key="summary" class="space-y-3">
+              <ul class="space-y-2">
+                <li
+                  v-for="item in summaryItems"
+                  :key="item.dimension"
+                  :data-testid="`wizard-summary-${item.dimension}`"
+                  class="clarity-card px-4 py-3 flex flex-wrap items-center justify-between gap-3"
                 >
-                  {{ t(`readiness.reasons.${item.reason}`, item.params ?? {}) }}
-                </p>
-              </div>
-              <div class="flex items-center gap-2 shrink-0">
-                <span
-                  class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border"
-                  :class="READINESS_STATUS_TONE[item.status]"
-                >
-                  <Loader2 v-if="item.status === 'checking'" class="w-3 h-3 animate-spin" />
-                  <CheckCircle2 v-else-if="item.status === 'ready'" class="w-3 h-3" />
-                  <AlertCircle v-else class="w-3 h-3" />
-                  <span>{{ t(`readiness.status.${item.status}`) }}</span>
-                </span>
-                <button
-                  type="button"
-                  :data-testid="`wizard-summary-goto-${item.dimension}`"
-                  class="px-2.5 py-1.5 rounded-[8px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  @click="goToStep(item.dimension)"
-                >
-                  {{ t('readiness.gateAction') }}
-                </button>
-              </div>
-            </li>
-          </ul>
+                  <div class="min-w-0">
+                    <p class="text-sm font-medium text-ink">
+                      {{ dimensionLabel[item.dimension] }}
+                    </p>
+                    <p
+                      class="text-xs text-ink-secondary mt-0.5 truncate"
+                      :data-testid="`wizard-summary-${item.dimension}-reason`"
+                    >
+                      {{ t(`readiness.reasons.${item.reason}`, item.params ?? {}) }}
+                    </p>
+                  </div>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <span
+                      class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border"
+                      :class="[
+                        READINESS_STATUS_TONE[item.status],
+                        item.status === 'checking' ? 'animate-status-pulse' : '',
+                      ]"
+                    >
+                      <Loader2 v-if="item.status === 'checking'" class="w-3 h-3 animate-spin" />
+                      <CheckCircle2 v-else-if="item.status === 'ready'" class="w-3 h-3" />
+                      <AlertCircle v-else class="w-3 h-3" />
+                      <span>{{ t(`readiness.status.${item.status}`) }}</span>
+                    </span>
+                    <button
+                      type="button"
+                      :data-testid="`wizard-summary-goto-${item.dimension}`"
+                      class="px-2.5 py-1.5 rounded-[8px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                      @click="goToStep(item.dimension)"
+                    >
+                      {{ t('readiness.gateAction') }}
+                    </button>
+                  </div>
+                </li>
+              </ul>
 
-          <button
-            type="button"
-            data-testid="wizard-recheck-btn"
-            class="px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            @click="recheckAll"
-          >
-            {{ t('readiness.recheckAll') }}
-          </button>
+              <button
+                type="button"
+                data-testid="wizard-recheck-btn"
+                class="px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="recheckAll"
+              >
+                {{ t('readiness.recheckAll') }}
+              </button>
+            </div>
+          </Transition>
         </div>
       </div>
     </div>

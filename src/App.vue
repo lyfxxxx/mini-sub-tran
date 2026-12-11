@@ -62,48 +62,51 @@ onUnmounted(() => {
     <SidebarNav />
 
     <main class="flex-1 min-w-0 flex flex-col overflow-hidden">
-      <div
-        v-if="errorMessage"
-        data-testid="global-error-banner"
-        role="alert"
-        class="mx-6 mt-4 shrink-0 px-4 py-2.5 rounded-[12px] border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 flex items-start justify-between gap-3 text-xs"
-      >
-        <div class="flex items-start gap-2 min-w-0">
-          <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
-          <span data-testid="global-error-message" class="break-words leading-relaxed min-w-0">
-            {{ errorMessage }}
-          </span>
+      <Transition name="toast-slide">
+        <div
+          v-if="errorMessage"
+          data-testid="global-error-banner"
+          role="alert"
+          class="mx-6 mt-4 shrink-0 px-4 py-2.5 rounded-[12px] border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 flex items-start justify-between gap-3 text-xs"
+        >
+          <div class="flex items-start gap-2 min-w-0">
+            <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
+            <span data-testid="global-error-message" class="break-words leading-relaxed min-w-0">
+              {{ errorMessage }}
+            </span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              v-if="showEngineShortcut"
+              type="button"
+              data-testid="error-goto-models-btn"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-rose-500/35 bg-rose-500/10 font-medium hover:bg-rose-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="gotoModels"
+            >
+              <Settings2 class="w-3.5 h-3.5" />
+              <span>{{ t('common.gotoModels') }}</span>
+            </button>
+            <button
+              type="button"
+              :aria-label="t('common.dismiss')"
+              class="p-1 rounded-[8px] hover:bg-rose-500/15 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="appStore.clearError()"
+            >
+              <X class="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
-        <div class="flex items-center gap-2 shrink-0">
-          <button
-            v-if="showEngineShortcut"
-            type="button"
-            data-testid="error-goto-models-btn"
-            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-rose-500/35 bg-rose-500/10 font-medium hover:bg-rose-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            @click="gotoModels"
-          >
-            <Settings2 class="w-3.5 h-3.5" />
-            <span>{{ t('common.gotoModels') }}</span>
-          </button>
-          <button
-            type="button"
-            :aria-label="t('common.dismiss')"
-            class="p-1 rounded-[8px] hover:bg-rose-500/15 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            @click="appStore.clearError()"
-          >
-            <X class="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
+      </Transition>
 
-      <div v-if="noticeMessage" class="mx-6 mt-4 shrink-0" data-testid="global-notice">
-        <ToastBanner
-          :message="noticeMessage"
-          :tone="appStore.notice?.tone ?? 'info'"
-          :duration-ms="6000"
-          @close="appStore.dismissNotice()"
-        />
-      </div>
+      <!-- ToastBanner owns the slide transition; attrs land on the banner itself. -->
+      <ToastBanner
+        class="mx-6 mt-4 shrink-0"
+        data-testid="global-notice"
+        :message="noticeMessage"
+        :tone="appStore.notice?.tone ?? 'info'"
+        :duration-ms="6000"
+        @close="appStore.dismissNotice()"
+      />
 
       <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
         <NewTaskView v-if="appStore.activeView === 'new-task'" />

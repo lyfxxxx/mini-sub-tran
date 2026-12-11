@@ -67,6 +67,53 @@ async function requireTransitionMs(page: Page, selector: string): Promise<number
   return ms;
 }
 
+/** Parses a CSS `transition-duration` list into its max value in ms. */
+function parseDurationList(raw: string): number {
+  let max = 0;
+  for (const part of String(raw || '0s').split(',')) {
+    const value = part.trim();
+    if (value.endsWith('ms')) {
+      max = Math.max(max, Number.parseFloat(value));
+    } else if (value.endsWith('s')) {
+      max = Math.max(max, Number.parseFloat(value) * 1000);
+    }
+  }
+  return max;
+}
+
+/**
+ * Measures the transition duration the browser would apply to `selector` while `className`
+ * is present on its parent — no animation race, and it proves the shipped cascade.
+ */
+async function transitionMsWithClass(
+  page: Page,
+  selector: string,
+  className: string,
+): Promise<number> {
+  return page.evaluate(
+    ({ sel, cls }) => {
+      const el = document.querySelector<HTMLElement>(sel);
+      if (!el?.parentElement) {
+        return -1;
+      }
+      el.parentElement.classList.add(cls);
+      const raw = getComputedStyle(el).transitionDuration;
+      el.parentElement.classList.remove(cls);
+      let max = 0;
+      for (const part of raw.split(',')) {
+        const value = part.trim();
+        if (value.endsWith('ms')) {
+          max = Math.max(max, Number.parseFloat(value));
+        } else if (value.endsWith('s')) {
+          max = Math.max(max, Number.parseFloat(value) * 1000);
+        }
+      }
+      return max;
+    },
+    { sel: selector, cls: className },
+  );
+}
+
 async function fontVariantNumeric(page: Page, selector: string): Promise<string> {
   return page.evaluate(
     (sel) => {
@@ -224,6 +271,106 @@ test.describe('UX runtime gates', () => {
     const visibleIssues = await page.getByTestId('cue-row').count();
     expect(visibleIssues).toBeLessThanOrEqual(12);
     await expect(page.getByTestId('cue-issue-10')).toBeVisible();
+  });
+
+
+  test('ux_m_q5_modal_and_dock_motion_budgets_hold', async ({ page }) => {
+    await boot(page);
+    await openTaskDetail(page);
+
+    // --- 5 modals: panel spring must fit inside the 220ms budget ---
+    // A dock reset toast is the cheapest way to reach the dock without destructive actions.
+    const dockResizer = page.locator('.dock-resizer');
+    await expect(dockResizer).toBeVisible();
+    // `aside:first` would hit SidebarNav, so the dock is targeted by its own hook.
+    const dockAside = page.getByTestId('resizable-right-dock');
+    await expect(dockAside).toBeVisible();
+    // 1:1 drag: the inline width is never transitioned, so a pointermove lands immediately.
+    const asideProps = await dockAside.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return { property: style.transitionProperty, duration: style.transitionDuration };
+    });
+    expect(asideProps.property).not.toContain('width');
+    expect(parseDurationList(asideProps.duration)).toBe(0);
+
+    await dockResizer.dispatchEvent('pointerdown', { pointerId: 1, isPrimary: true, button: 0 });
+    await expect(dockAside).toHaveClass(/dock-no-motion/);
+    const whileResizing = await dockAside.evaluate((el) => ({
+      duration: getComputedStyle(el).transitionDuration,
+      animation: getComputedStyle(el).animationDuration,
+    }));
+    expect(parseDurationList(whileResizing.duration)).toBe(0);
+    expect(parseDurationList(whileResizing.animation)).toBe(0);
+    await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 })));
+    await expect(dockAside).not.toHaveClass(/dock-no-motion/);
+
+    // proofread-overwrite-modal needs a manual proofread edit, otherwise the rerun is silent.
+    await page.getByTestId('tab-proofread').click();
+    await expect(page.getByTestId('cue-target-1')).toBeVisible();
+    await page.getByTestId('cue-target-1').fill('Manual edit for the overwrite gate');
+    await page.getByTestId('save-proofread-btn').click();
+    await expect(page.getByTestId('proofread-saved-badge')).toBeVisible();
+
+    await page.getByTestId('tab-pipeline').click();
+    await expect(page.getByTestId('inspect-step-translate')).toBeVisible();
+    await page.getByTestId('inspect-step-translate').click();
+    await page.getByTestId('dock-rerun-step-btn').click();
+    const overwriteModal = page.getByTestId('proofread-overwrite-modal');
+    await expect(overwriteModal).toBeVisible();
+    const overwriteMs = await transitionMsWithClass(
+      page,
+      '[data-testid="proofread-overwrite-modal"]',
+      'modal-enter-active',
+    );
+    expect(overwriteMs, 'proofread-overwrite-modal panel spring').toBeGreaterThan(0);
+    expect(overwriteMs).toBeLessThanOrEqual(220);
+    // The mask itself must not exceed the budget either.
+    const maskMs = await page.evaluate(() => {
+      const mask = document.querySelector<HTMLElement>('[data-testid="proofread-overwrite-modal"]')
+        ?.parentElement;
+      if (!mask) return -1;
+      mask.classList.add('modal-enter-active');
+      const raw = getComputedStyle(mask).transitionDuration;
+      mask.classList.remove('modal-enter-active');
+      return raw;
+    });
+    expect(parseDurationList(String(maskMs))).toBeLessThanOrEqual(220);
+    await page.keyboard.press('Escape');
+    await expect(overwriteModal).toBeHidden();
+
+    // batch-export-modal: same panel spring budget.
+    await page.getByTestId('nav-new-task').click();
+    await page.getByTestId('media-file-input').setInputFiles([
+      { name: 'm_q5_a.mp4', mimeType: 'video/mp4', buffer: Buffer.from('mock-a') },
+      { name: 'm_q5_b.mp4', mimeType: 'video/mp4', buffer: Buffer.from('mock-b') },
+    ]);
+    await expect(page.getByTestId('selected-file-1')).toBeVisible();
+    await page.getByTestId('start-tasks-btn').click();
+    await expect(page.getByTestId('batch-cost-summary')).toBeVisible();
+    await page.getByTestId('batch-select-all-btn').click();
+    await page.getByTestId('batch-export-btn').click();
+    const batchModal = page.getByTestId('batch-export-modal');
+    await expect(batchModal).toBeVisible();
+    const batchMs = await transitionMsWithClass(
+      page,
+      '[data-testid="batch-export-modal"]',
+      'modal-enter-active',
+    );
+    expect(batchMs, 'batch-export-modal panel spring').toBeGreaterThan(0);
+    expect(batchMs).toBeLessThanOrEqual(220);
+    await page.keyboard.press('Escape');
+    await expect(batchModal).toBeHidden();
+
+    // --- Darkroom canvas must resize 1:1 while dragging too ---
+    await openTaskDetail(page);
+    await page.getByTestId('tab-style').click();
+    await expect(page.getByTestId('style-preview-stage')).toBeVisible();
+    const canvasMs = await page.getByTestId('style-preview-stage').evaluate((el) => {
+      const style = getComputedStyle(el);
+      return { property: style.transitionProperty, duration: style.transitionDuration };
+    });
+    expect(canvasMs.property).not.toContain('width');
+    expect(parseDurationList(canvasMs.duration)).toBe(0);
   });
 
   test('ux_g1_3_axe_wcag22aa_finds_no_critical_or_serious_violations', async ({ page }) => {

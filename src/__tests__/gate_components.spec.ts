@@ -1541,7 +1541,8 @@ describe('UI redesign Task 4: TargetLanguageSelector, NewTaskView, BatchView & S
 
     const toast = batchWrapper.findComponent(ToastBanner);
     expect(toast.exists()).toBe(true);
-    expect(toast.attributes('data-testid')).toBe('batch-export-notice');
+    // The banner (not the <Transition> root) owns the hook so it disappears with the toast.
+    expect(toast.find('[data-testid="batch-export-notice"]').exists()).toBe(true);
   });
 });
 
@@ -1611,10 +1612,15 @@ describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable &
     const costHeader = costHeaders[0];
     expect(costHeader.find('[data-testid="task-cache-hit-rate"]').exists()).toBe(true);
     const toggleBtn = costHeader.get('[data-testid="cost-breakdown-toggle"]');
-    expect(costHeader.find('[data-testid="cost-step-translate"]').exists()).toBe(false);
+    const breakdown = costHeader.get('.accordion-content');
+    // Collapsed: grid rows 0fr + inert, so nothing is reachable or announced.
+    expect(breakdown.attributes('data-open')).toBe('false');
+    expect(breakdown.attributes('inert')).toBeDefined();
 
     await toggleBtn.trigger('click');
     await nextTick();
+    expect(costHeader.get('.accordion-content').attributes('data-open')).toBe('true');
+    expect(costHeader.get('.accordion-content').attributes('inert')).toBeUndefined();
     expect(costHeader.find('[data-testid="cost-step-translate"]').exists()).toBe(true);
 
     const text = wrapper.text();
@@ -2971,5 +2977,518 @@ describe('Readiness review fixes: asset state, model switching and primary-butto
     // LLM-only fields must not appear on an ASR node.
     expect(wrapper.find('[data-testid="node-prompt-asr"]').exists()).toBe(false);
     wrapper.unmount();
+  });
+});
+
+describe('Motion system Task 3: shell, sidebar, and new-task micro-interactions', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('sidebar keeps config above history after a batch collapse and pulses only running dots', async () => {
+    const appStore = useAppStore();
+    appStore.history = [
+      {
+        id: 'run-1',
+        title: 'running.mp4',
+        status: 'running',
+        target_language: 'zh-CN',
+        source_language: 'en',
+        batch_id: 'batch-a',
+        batch_name: 'Batch A',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'done-1',
+        title: 'done.mp4',
+        status: 'completed',
+        target_language: 'zh-CN',
+        source_language: 'en',
+        batch_id: 'batch-a',
+        batch_name: 'Batch A',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const wrapper = mount(SidebarNav);
+
+    // Running status must use the restrained ambient pulse, not Tailwind's animate-pulse.
+    const runningDot = wrapper.get('[data-testid="history-task-run-1"] span.rounded-full');
+    expect(runningDot.classes()).toContain('animate-status-pulse');
+    expect(runningDot.classes()).not.toContain('animate-pulse');
+    const doneDot = wrapper.get('[data-testid="history-task-done-1"] span.rounded-full');
+    expect(doneDot.classes()).not.toContain('animate-status-pulse');
+
+    // The accordion exposes its state instead of ripping the subtree out.
+    const accordion = wrapper.get('.accordion-content');
+    expect(accordion.attributes('data-open')).toBe('true');
+    await wrapper.get('[data-testid="toggle-batch-batch-a"]').trigger('click');
+    expect(wrapper.get('.accordion-content').attributes('data-open')).toBe('false');
+    expect(wrapper.get('.accordion-content').attributes('data-open')).not.toBe(undefined);
+
+    // Collapsing history must never reorder the pinned configuration section.
+    const configSection = wrapper.get('[data-testid="nav-config-section"]').element;
+    const historySection = wrapper.get('[data-testid="nav-history-section"]').element;
+    expect(configSection.compareDocumentPosition(historySection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    wrapper.unmount();
+  });
+
+  it('sticky cost total is a single parseable text node rendered through NumericTick', async () => {
+    const mock = createMockApiClient();
+    setApiClient(mock);
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(NewTaskView);
+    await flushPromises();
+
+    const fileInput = wrapper.get('[data-testid="media-file-input"]');
+    const sampleFile = new File(['mock-video-bytes'], 'demo_lecture.mp4', { type: 'video/mp4' });
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [sampleFile],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
+    await flushPromises();
+
+    const total = wrapper.get('[data-testid="cost-total-range"]');
+    const el = total.element as HTMLElement;
+    expect(el.childNodes).toHaveLength(1);
+    expect(el.childNodes[0].nodeType).toBe(Node.TEXT_NODE);
+    expect(el.classList.contains('tabular-nums')).toBe(true);
+
+    const parsed = parseDisplayedCostRange(el.textContent ?? '');
+    expect(parsed.max).toBeGreaterThan(0);
+    expect(parsed.min).toBeGreaterThan(0);
+    wrapper.unmount();
+  });
+});
+
+describe('Motion system Task 4: detail stage, dock, pipeline choreography, zero-lag proofread', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('pipeline renders the SVG check path on completed steps and keeps the context meter contract', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(PipelineStepList);
+    await flushPromises();
+
+    await taskStore.handleNodeStatusEvent({
+      task_id: 'task-1',
+      node_id: 'asr',
+      step_index: 1,
+      status: 'completed',
+      progress: 1,
+      record: null,
+      error: null,
+    });
+    await nextTick();
+
+    const dot = wrapper.get('[data-testid="step-status-dot-asr"]');
+    expect(dot.attributes('data-checked')).toBe('true');
+    expect(dot.classes()).toContain('check-pop');
+    const checkPath = dot.get('svg .check-path');
+    // pathLength normalises the dash array so the stroke draws exactly once.
+    expect((checkPath.element as SVGPathElement).getAttribute('pathLength')).toBe('24');
+    // Stroke draw needs a hidden initial dash offset; the CSS class owns the transition.
+    expect(checkPath.classes()).toContain('check-path');
+
+    // Running steps must breathe with the restrained ambient pulse only.
+    await taskStore.handleNodeStatusEvent({
+      task_id: 'task-1',
+      node_id: 'translate',
+      step_index: 2,
+      status: 'running',
+      progress: 0.2,
+      record: null,
+      error: null,
+    });
+    await nextTick();
+    const runningDot = wrapper.get('[data-testid="step-status-dot-translate"] .rounded-full');
+    expect(runningDot.classes()).toContain('animate-status-pulse');
+
+    // 4-segment Context Meter + cache hit KPI survive the NumericTick migration.
+    expect(wrapper.findAll('[data-testid^="meter-seg-"]')).toHaveLength(4);
+    expect(wrapper.find('[data-testid="task-cache-hit-rate"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="task-cache-hit-rate"]').classes()).toContain('tabular-nums');
+    wrapper.unmount();
+  });
+
+  it('proofread rows and their four inline controls keep a 0s transition duration', async () => {
+    const taskStore = useTaskStore();
+    await taskStore.selectTask('task-1');
+
+    const cues = Array.from({ length: 40 }, (_, i) => ({
+      id: i + 1,
+      start_ms: i * 1000,
+      end_ms: i * 1000 + 800,
+      source_text: `Source ${i + 1}`,
+      target_text: `译文 ${i + 1}`,
+      words: null,
+    }));
+
+    const wrapper = mount(ProofreadTable, {
+      props: { cues, taskId: 'task-1', language: 'en', hasWordTimestamps: true, isManual: false },
+    });
+    await flushPromises();
+
+    const row = wrapper.get('[data-testid="cue-row"]');
+    const candidates = [
+      row.element,
+      ...row.element.querySelectorAll('[data-testid^="cue-start-"], [data-testid^="cue-end-"]'),
+      ...row.element.querySelectorAll('[data-testid^="cue-source-"], [data-testid^="cue-target-"]'),
+    ];
+    expect(candidates.length).toBeGreaterThanOrEqual(5);
+
+    for (const el of candidates) {
+      const classes = Array.from(el.classList).join(' ');
+      expect(classes, `row/control must not carry motion classes: ${classes}`).not.toMatch(
+        /\btransition(-|\[)|animate-|duration-/,
+      );
+      // No inline transition either.
+      expect((el as HTMLElement).style.transitionDuration).toBe('');
+    }
+    wrapper.unmount();
+  });
+});
+
+describe('Motion system Task 5: darkroom, batch, modular config, and settings polish', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('batch keeps a single visible accent CTA and grows a selection counter badge', async () => {
+    setApiClient(createMockApiClient());
+    const appStore = useAppStore();
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const preset = configStore.workflowPresets[1];
+    const created = await apiClient.createTasks(
+      [
+        {
+          source_media_path: '/mock/media/t5_clip.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: preset.id,
+            preset_name: preset.name,
+            nodes: cloneData(preset.nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'T5 Clip',
+        },
+      ],
+      'T5 Batch',
+      true,
+    );
+    await appStore.refreshHistory();
+    appStore.openBatch(created.batch_id!);
+
+    const wrapper = mount(BatchView);
+    await flushPromises();
+
+    // UI-Q9: one accent CTA per screen, badge or not.
+    expect(wrapper.findAll('.btn-accent')).toHaveLength(1);
+    expect(wrapper.find('[data-testid="batch-export-count"]').exists()).toBe(false);
+
+    await wrapper.get(`[data-testid="batch-select-${created.task_ids[0]}"]`).setValue(true);
+    await nextTick();
+
+    const badge = wrapper.get('[data-testid="batch-export-count"]');
+    expect(badge.text()).toBe('1');
+    expect(wrapper.findAll('.btn-accent')).toHaveLength(1);
+    wrapper.unmount();
+  });
+
+  it('style preview keeps the subtitle overlay transition-free and styles every native slider', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(StylePreviewPanel, {
+      props: { task: taskStore.activeTaskDetail!.task, cues: [] },
+    });
+    await flushPromises();
+
+    for (const testId of ['preview-primary-line', 'preview-secondary-line']) {
+      const node = wrapper.find(`[data-testid="${testId}"]`);
+      if (!node.exists()) {
+        continue;
+      }
+      const classes = Array.from(node.element.classList).join(' ');
+      expect(classes, `${testId} must stay 0s`).not.toMatch(
+        /\btransition(-|\[)|animate-|duration-/,
+      );
+    }
+
+    const ranges = wrapper.findAll('input[type="range"]');
+    expect(ranges.length).toBeGreaterThan(0);
+    for (const range of ranges) {
+      expect(range.classes()).toContain('range-native');
+    }
+    wrapper.unmount();
+  });
+
+  it('models tabs keep readiness dots and settings keeps the instant accent contract after the segmented migration', async () => {
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const models = mount(ModelsEnginesView);
+    await flushPromises();
+    const modelTabs = models.findAll('[role="tab"]');
+    expect(modelTabs).toHaveLength(3);
+    for (const tab of modelTabs) {
+      expect(tab.find('span.rounded-full').exists()).toBe(true);
+      expect(tab.classes()).toContain('whitespace-nowrap');
+    }
+    models.unmount();
+
+    const settings = mount(SettingsView);
+    await flushPromises();
+    const themeTabs = settings.findAll('[data-testid^="theme-mode-"]');
+    expect(themeTabs).toHaveLength(3);
+    expect(themeTabs.map((tab) => tab.attributes('role'))).toEqual(['tab', 'tab', 'tab']);
+    const activeTheme = themeTabs.find((tab) => tab.attributes('aria-selected') === 'true');
+    expect(activeTheme?.classes()).toContain('bg-surface');
+    expect(activeTheme?.classes()).toContain('shadow-tab');
+    expect(settings.get('[data-testid="save-settings-btn"]').classes()).toContain('btn-accent');
+    settings.unmount();
+  });
+});
+
+describe('Motion system review fixes: template integrity and layer choreography', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('style preview renders no stray tag fragments and keeps one frame node', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+    const cues = taskStore.activeProofreadDoc?.doc.cues ?? [];
+
+    const wrapper = mount(StylePreviewPanel, {
+      props: { task: taskStore.activeTaskDetail!.task, cues },
+    });
+    await flushPromises();
+
+    // A stray `>` after `:class="..."` used to leak a literal `/>` text node into the canvas.
+    expect(wrapper.text()).not.toContain('/>');
+    expect(wrapper.findAll('[data-testid="preview-frame-img"]')).toHaveLength(1);
+
+    // The overlay must sit above the z-[1] fading layer so subtitles are never covered.
+    const overlay = wrapper.find('[data-testid="preview-subtitle-overlay"]');
+    if (overlay.exists()) {
+      expect(overlay.classes()).toContain('z-[2]');
+    }
+    wrapper.unmount();
+  });
+
+  it('cross-fades the outgoing frame above the incoming one and tears it down after the fade', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+    const cues = taskStore.activeProofreadDoc?.doc.cues ?? [];
+    expect(cues.length).toBeGreaterThan(1);
+
+    const wrapper = mount(StylePreviewPanel, {
+      props: { task: taskStore.activeTaskDetail!.task, cues },
+    });
+    await flushPromises();
+
+    const firstSrc = wrapper.get('[data-testid="preview-frame-img"]').attributes('src');
+    await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+    await flushPromises();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const canvas = wrapper.get('[data-testid="style-preview-stage"]').element;
+    const fading = canvas.querySelectorAll('img.z-\\[1\\]');
+    expect(fading).toHaveLength(1);
+    // The outgoing layer must start opaque and fade out — never start at opacity-0.
+    expect(fading[0].className).toContain('opacity-0');
+    expect(fading[0].className).toContain('transition-opacity');
+    expect((fading[0] as HTMLElement).style.transitionDuration).toBe('160ms');
+    expect(wrapper.get('[data-testid="preview-frame-img"]').attributes('src')).not.toBe(firstSrc);
+
+    // ...and it must be gone once the fade plus its teardown delay elapsed.
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(wrapper.get('[data-testid="style-preview-stage"]').element.querySelectorAll('img.z-\\[1\\]'))
+      .toHaveLength(0);
+    wrapper.unmount();
+  });
+
+  it('batch rows render no stray `>` fragment', async () => {
+    setApiClient(createMockApiClient());
+    const appStore = useAppStore();
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const preset = configStore.workflowPresets[1];
+    const created = await apiClient.createTasks(
+      [
+        {
+          source_media_path: '/mock/media/tpl_clip.mp4',
+          media_probe: null,
+          selected_audio_track: 0,
+          source_language: 'en',
+          target_language: 'zh-CN',
+          global_context: null,
+          workflow_snapshot: {
+            preset_id: preset.id,
+            preset_name: preset.name,
+            nodes: cloneData(preset.nodes),
+          },
+          style_template_id: 'style-classic',
+          title: 'Template Clip',
+        },
+      ],
+      'Template Batch',
+      true,
+    );
+    await appStore.refreshHistory();
+    appStore.openBatch(created.batch_id!);
+
+    const wrapper = mount(BatchView);
+    await flushPromises();
+
+    const row = wrapper.get(`[data-testid="batch-row-${created.task_ids[0]}"]`);
+    expect(row.text()).not.toContain('>');
+    expect(row.text()).toContain('Template Clip');
+    wrapper.unmount();
+  });
+
+  it('dock reset toast centres through a flex wrapper instead of a transform', async () => {
+    const wrapper = mount(ResizableRightDock, {
+      props: { storageKey: 'dock-review-width', open: true, defaultWidth: 390 },
+      slots: { default: '<div />' },
+    });
+    await nextTick();
+
+    await wrapper.get('.dock-resizer').trigger('dblclick');
+    await flushPromises();
+
+    const toast = wrapper.get('[data-testid="dock-reset-width-toast"]');
+    expect(toast.classes()).not.toContain('-translate-x-1/2');
+    expect(toast.classes()).not.toContain('left-1/2');
+    // The wrapper owns the centring so `toast-slide` translateY is not contested.
+    // (`closest` skips VTU's transition stub, which wraps the node in tests.)
+    expect(toast.element.closest('.justify-center')).not.toBeNull();
+    wrapper.unmount();
+  });
+
+  it('models view never falls back to Tailwind animate-pulse', async () => {
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(ModelsEnginesView);
+    await flushPromises();
+    expect(wrapper.html()).not.toContain('animate-pulse');
+    wrapper.unmount();
+  });
+
+  it('global notice is the banner itself, with no extra slide wrapper', async () => {
+    const mock = setApiClient(createMockApiClient());
+    const appStore = useAppStore();
+    const configStore = useConfigStore();
+    await appStore.refreshHistory();
+    await configStore.bootstrapConfig();
+    void mock;
+
+    appStore.notice = { key: 'taskDetail.gpuFallbackToast', tone: 'warning' };
+    const wrapper = mount(App);
+    await flushPromises();
+
+    const notice = wrapper.get('[data-testid="global-notice"]');
+    // Attrs land on the banner node, so the hook and the status element are the same node.
+    expect(notice.attributes('role')).toBe('status');
+    expect(notice.classes()).toContain('mx-6');
+    wrapper.unmount();
+  });
+});
+
+describe('Motion system review fixes: frame teardown timing', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('arms the outgoing frame teardown only after the fade actually starts', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+    const cues = taskStore.activeProofreadDoc?.doc.cues ?? [];
+    expect(cues.length).toBeGreaterThan(1);
+
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const wrapper = mount(StylePreviewPanel, {
+        props: { task: taskStore.activeTaskDetail!.task, cues },
+      });
+      await flushPromises();
+
+      const canvas = wrapper.get('[data-testid="style-preview-stage"]').element;
+      const fadingCount = () => canvas.querySelectorAll('img.z-\\[1\\]').length;
+      const teardownArmed = () =>
+        timeoutSpy.mock.calls.some((call) => call[1] === 160);
+
+      await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+
+      // Wait for the swap: the outgoing layer is mounted but the fade has not started yet.
+      for (let i = 0; i < 40 && fadingCount() === 0; i += 1) {
+        await flushPromises();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(fadingCount(), 'outgoing layer must appear on the swap').toBe(1);
+
+      // A timer armed on the swap would already exist here and would tear the layer down
+      // ~1 frame before the 160ms fade is over.
+      expect(teardownArmed()).toBe(false);
+
+      // One animation frame later the fade starts and the teardown timer may be armed.
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      expect(teardownArmed()).toBe(true);
+      wrapper.unmount();
+    } finally {
+      timeoutSpy.mockRestore();
+    }
   });
 });

@@ -17,6 +17,20 @@ const REQUIRED_THEME_TOKENS = [
   '--shadow-tab',
 ];
 
+const REQUIRED_MOTION_TOKENS = [
+  '--dur-smooth',
+  '--dur-ambient',
+  '--ease-in-out-std',
+  '--ease-spring-snappy',
+  '--ease-spring-soft',
+  '--ease-spring-pop',
+  '--scale-press',
+];
+
+const LINEAR_SUPPORTS_RE =
+  /@supports\s*\(\s*transition-timing-function\s*:\s*linear\(\s*0(?:\.0+)?\s*,\s*1(?:\.0+)?\s*\)\s*\)/;
+const MOTION_IMPORT_RE = /(?:import|@import)\s*\(?\s*['"][^'"]*styles\/motion\.css['"]/;
+
 const TEXT_ARBITRARY_SIZE_RE = /(?:^|[\s"'`:])text-\[(\d+(?:\.\d+)?)(px|rem)\]/g;
 const TRANSITION_ALL_CLASS_RE = /(?:^|[\s"'`:])transition-all(?=$|[\s"'`;,])/;
 const TRANSITION_ALL_CSS_RE = /\btransition\s*:\s*all\b/i;
@@ -212,6 +226,55 @@ function checkThemeCss(resolvedRoot, violations) {
   }
 }
 
+function checkMotionCss(resolvedRoot, violations) {
+  const motionRelPath = 'src/styles/motion.css';
+  const motionFullPath = path.join(resolvedRoot, 'src', 'styles', 'motion.css');
+
+  if (!fs.existsSync(motionFullPath) || !fs.statSync(motionFullPath).isFile()) {
+    violations.push({
+      rule: 'M-Q1',
+      file: motionRelPath,
+      line: 1,
+      message: 'Missing src/styles/motion.css (physical linear() spring layer)',
+    });
+  } else {
+    const content = fs.readFileSync(motionFullPath, 'utf8');
+
+    for (const token of REQUIRED_MOTION_TOKENS) {
+      const tokenRe = new RegExp(`${token}\\s*:`);
+      if (!tokenRe.test(content)) {
+        violations.push({
+          rule: 'M-Q1',
+          file: motionRelPath,
+          line: 1,
+          message: `Missing required motion token ${token} in src/styles/motion.css`,
+        });
+      }
+    }
+
+    if (!LINEAR_SUPPORTS_RE.test(content)) {
+      violations.push({
+        rule: 'M-Q1',
+        file: motionRelPath,
+        line: 1,
+        message:
+          'Missing @supports (transition-timing-function: linear(0, 1)) progressive spring block',
+      });
+    }
+  }
+
+  const mainRelPath = 'src/main.ts';
+  const mainFullPath = path.join(resolvedRoot, 'src', 'main.ts');
+  if (!fs.existsSync(mainFullPath) || !MOTION_IMPORT_RE.test(fs.readFileSync(mainFullPath, 'utf8'))) {
+    violations.push({
+      rule: 'M-Q1',
+      file: mainRelPath,
+      line: 1,
+      message: 'src/main.ts must import @/styles/motion.css after @/styles/theme.css',
+    });
+  }
+}
+
 function normalizeRootDir(rootDir) {
   const raw = String(rootDir ?? process.cwd());
   const direct = path.resolve(raw);
@@ -230,6 +293,7 @@ export function runUiStandardsCheck(rootDir = process.cwd()) {
   const violations = [];
 
   checkThemeCss(resolvedRoot, violations);
+  checkMotionCss(resolvedRoot, violations);
 
   const srcDir = path.join(resolvedRoot, 'src');
   const allSrcFiles = collectFiles(srcDir)

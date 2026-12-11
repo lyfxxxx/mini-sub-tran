@@ -10,6 +10,7 @@ import {
 } from 'lucide-vue-next';
 import { CoreClientError } from '@/api/client';
 import PipelineStepList from '@/components/PipelineStepList.vue';
+import SegmentedControl from '@/components/SegmentedControl.vue';
 import ProofreadTable from '@/components/ProofreadTable.vue';
 import StylePreviewPanel from '@/components/StylePreviewPanel.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
@@ -38,10 +39,10 @@ const pipelineDockOpen = ref(true);
 const styleDockOpen = ref(true);
 let pipelineExposed: PipelineExposedApi | null = null;
 
-const tabs = computed<Array<{ id: DetailTab; label: string }>>(() => [
-  { id: 'pipeline', label: t('taskDetail.tabs.pipeline') },
-  { id: 'proofread', label: t('taskDetail.tabs.proofread') },
-  { id: 'style', label: t('taskDetail.tabs.styleExport') },
+const tabs = computed<Array<{ id: DetailTab; label: string; testId: string }>>(() => [
+  { id: 'pipeline', label: t('taskDetail.tabs.pipeline'), testId: 'tab-pipeline' },
+  { id: 'proofread', label: t('taskDetail.tabs.proofread'), testId: 'tab-proofread' },
+  { id: 'style', label: t('taskDetail.tabs.styleExport'), testId: 'tab-style' },
 ]);
 
 function registerPipelineRef(el: unknown): void {
@@ -215,28 +216,14 @@ async function handleResume(allowOverwrite = false): Promise<void> {
         </template>
 
         <template #actions>
-          <div
-            role="tablist"
-            class="inline-flex p-1 rounded-[10px] bg-surface-muted border border-hairline gap-0.5 shrink-0"
-          >
-            <button
-              v-for="tab in tabs"
-              :key="tab.id"
-              type="button"
-              role="tab"
-              :data-testid="`tab-${tab.id}`"
-              :aria-selected="activeTab === tab.id"
-              class="px-2.5 xl:px-3 py-1 rounded-[8px] text-[13px] whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              :class="
-                activeTab === tab.id
-                  ? 'bg-surface text-ink shadow-tab font-semibold'
-                  : 'text-ink-muted hover:text-ink font-medium'
-              "
-              @click="activeTab = tab.id"
-            >
-              {{ tab.label }}
-            </button>
-          </div>
+          <SegmentedControl
+            :model-value="activeTab"
+            :options="tabs"
+            :aria-label="t('taskDetail.tabs.pipeline')"
+            size="sm"
+            class="shrink-0 border border-hairline"
+            @update:model-value="(id) => (activeTab = id as DetailTab)"
+          />
 
           <button
             v-if="task.status === 'running'"
@@ -288,6 +275,8 @@ async function handleResume(allowOverwrite = false): Promise<void> {
 
       <!-- Tab Content -->
       <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <!-- Opacity-only stage fade: never a transform, so stages cannot shift layout. -->
+        <Transition name="stage-fade" mode="out-in">
         <KeepAlive :max="3">
           <PipelineStepList
             v-if="activeTab === 'pipeline'"
@@ -316,9 +305,11 @@ async function handleResume(allowOverwrite = false): Promise<void> {
             v-model:dock-open="styleDockOpen"
           />
         </KeepAlive>
+        </Transition>
       </div>
 
       <!-- Header Resume Proofread Overwrite Confirmation Modal -->
+      <Transition name="modal">
       <div
         v-if="resumeConfirmOpen"
         class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
@@ -364,6 +355,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
           </div>
         </div>
       </div>
+      </Transition>
     </template>
   </div>
 </template>

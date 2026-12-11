@@ -374,6 +374,7 @@
     "exportProgress": "合成進捗 {percent}%",
     "templateSaved": "スタイルテンプレートを保存しました",
     "precisePreviewActive": "libass 精密フレームプレビュー",
+    "holdToCompareLive": "長押しでリアルタイム層と比較",
     "liveOverlayActive": "リアルタイムオーバーレイプレビュー",
     "noPreviewCue": "プレビュー可能な字幕がありません",
     "alignmentOptions": {

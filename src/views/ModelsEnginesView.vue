@@ -3,6 +3,7 @@ import { computed, watch } from 'vue';
 import AsrConfigModule from '@/components/config-modules/AsrConfigModule.vue';
 import BaseEnginesModule from '@/components/config-modules/BaseEnginesModule.vue';
 import LlmConfigModule from '@/components/config-modules/LlmConfigModule.vue';
+import SegmentedControl from '@/components/SegmentedControl.vue';
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore, type ModelsTab } from '@/stores/useAppStore';
@@ -36,12 +37,22 @@ watch(
 /** Semantic dot per dimension; never a solid `var(--accent)` fill (UI-Q5). */
 const DOT_CLASSES: Record<ReadinessStatus, string> = {
   ready: 'bg-emerald-500',
-  checking: 'bg-sky-500 animate-pulse',
+  checking: 'bg-sky-500 animate-status-pulse',
   unverified: 'bg-amber-500',
   failed: 'bg-rose-500',
   missing: 'bg-amber-500',
   optional: 'bg-ink-muted',
 };
+
+/** SegmentedControl options: readiness dot colour rides along per tab. */
+const segmentedOptions = computed(() =>
+  modelTabs.map((tab) => ({
+    id: tab.id,
+    label: t(tab.labelKey),
+    testId: tab.testId,
+    dotClass: dotClassByTab.value[tab.id],
+  })),
+);
 
 const dotClassByTab = computed<Record<ModelsTab, string>>(() => ({
   engines: DOT_CLASSES[configStore.readiness.engines.status],
@@ -56,34 +67,13 @@ const dotClassByTab = computed<Record<ModelsTab, string>>(() => ({
 
     <div class="fluid-scroll flex-1 min-h-0 bg-app">
       <div class="stage-inner py-5 space-y-5">
-        <div
-          role="tablist"
+        <SegmentedControl
+          :model-value="activeTab"
+          :options="segmentedOptions"
           :aria-label="t('models.title')"
-          class="inline-flex flex-wrap gap-1 p-1 rounded-[12px] bg-surface-muted border border-hairline max-w-full"
-        >
-          <button
-            v-for="tab in modelTabs"
-            :key="tab.id"
-            type="button"
-            role="tab"
-            :data-testid="tab.testId"
-            :aria-selected="activeTab === tab.id"
-            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[9px] text-xs transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            :class="
-              activeTab === tab.id
-                ? 'bg-surface shadow-tab text-ink font-semibold'
-                : 'text-ink-secondary hover:text-ink font-medium'
-            "
-            @click="activeTab = tab.id"
-          >
-            <span
-              class="w-1.5 h-1.5 rounded-full shrink-0"
-              :class="dotClassByTab[tab.id]"
-              aria-hidden="true"
-            />
-            <span>{{ t(tab.labelKey) }}</span>
-          </button>
-        </div>
+          class="border border-hairline max-w-full flex-wrap"
+          @update:model-value="(id) => (activeTab = id as ModelsTab)"
+        />
 
         <BaseEnginesModule v-if="activeTab === 'engines'" host="workbench" />
         <AsrConfigModule v-else-if="activeTab === 'asr'" host="workbench" />

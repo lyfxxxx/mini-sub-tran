@@ -560,8 +560,9 @@ const whisperPath = computed(() => configStore.engineStatus?.whisper_bin_path ??
           <div v-if="whisperBinDownload && !whisperReady" class="space-y-1">
             <div class="h-1.5 rounded-full bg-surface-muted overflow-hidden">
               <div
-                class="h-full bg-accent transition-[width] duration-fast ease-out-expo"
-                :style="{ width: `${percentOf(whisperBinAsset)}%` }"
+                class="h-full w-full bg-accent progress-track-scale"
+                :class="percentOf(whisperBinAsset) < 100 ? 'progress-shimmer' : ''"
+                :style="{ transform: `scaleX(${percentOf(whisperBinAsset) / 100})` }"
               />
             </div>
             <p class="text-xs text-ink-secondary tabular-nums">
@@ -658,8 +659,9 @@ const whisperPath = computed(() => configStore.engineStatus?.whisper_bin_path ??
               >
                 <div class="h-1.5 rounded-full bg-surface-muted overflow-hidden">
                   <div
-                    class="h-full bg-accent transition-[width] duration-fast ease-out-expo"
-                    :style="{ width: `${percentOf(asset)}%` }"
+                    class="h-full w-full bg-accent progress-track-scale"
+                    :class="percentOf(asset) < 100 ? 'progress-shimmer' : ''"
+                    :style="{ transform: `scaleX(${percentOf(asset) / 100})` }"
                   />
                 </div>
                 <p class="text-xs text-ink-secondary tabular-nums">

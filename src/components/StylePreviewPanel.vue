@@ -4,6 +4,7 @@ import {
   BookmarkPlus,
   Download,
   Image as ImageIcon,
+  Layers,
   RefreshCw,
   Sparkles,
 } from 'lucide-vue-next';
@@ -213,6 +214,7 @@ onActivated(() => {
 onBeforeUnmount(() => {
   stageResizeObserver?.disconnect();
   stageResizeObserver = null;
+  teardownPreviousFrame();
 });
 
 /** Real source resolution with width-only / height-only fallbacks and a safe default. */
@@ -463,8 +465,56 @@ const displayedFrameUrl = computed(
   () => precisePreviewUrl.value || rawFrameUrl.value || null,
 );
 
+/** Precise libass frames still allow a press-and-hold peek at the live CSS layer. */
+const holdCompareLive = ref(false);
+const preciseFrameActive = computed(() => Boolean(precisePreviewUrl.value));
+
+/**
+ * Outgoing frame keeps painting on top for exactly one fade so the opaque swap never
+ * exposes the dark canvas. `previousFrameFading` only flips after a paint, otherwise the
+ * browser would collapse `opacity-100 -> opacity-0` into a single style and skip the fade.
+ */
+const previousFrameUrl = ref<string | null>(null);
+const previousFrameFading = ref(false);
+/** Fade length doubles as the teardown delay: precise libass frames settle slower. */
+const previousFrameFadeMs = computed(() => (preciseFrameActive.value ? 200 : 160));
+let previousFrameTimer: ReturnType<typeof setTimeout> | null = null;
+let previousFrameRaf: number | null = null;
+
+function teardownPreviousFrame(): void {
+  if (previousFrameTimer !== null) {
+    clearTimeout(previousFrameTimer);
+    previousFrameTimer = null;
+  }
+  if (previousFrameRaf !== null) {
+    cancelAnimationFrame(previousFrameRaf);
+    previousFrameRaf = null;
+  }
+}
+
+watch(displayedFrameUrl, (next, prev) => {
+  if (!next || !prev || next === prev) {
+    return;
+  }
+  teardownPreviousFrame();
+  previousFrameUrl.value = prev;
+  previousFrameFading.value = false;
+  const fade = previousFrameFadeMs.value;
+  // The fade only starts on the next paint, so the teardown timer starts there too —
+  // anchoring it to the swap would remove the layer ~1 frame before it is finished.
+  previousFrameRaf = requestAnimationFrame(() => {
+    previousFrameRaf = null;
+    previousFrameFading.value = true;
+    previousFrameTimer = setTimeout(() => {
+      previousFrameTimer = null;
+      previousFrameUrl.value = null;
+      previousFrameFading.value = false;
+    }, fade);
+  });
+});
+
 const showLiveOverlay = computed(
-  () => !precisePreviewUrl.value && selectedCue.value !== null,
+  () => (!precisePreviewUrl.value || holdCompareLive.value) && selectedCue.value !== null,
 );
 
 async function loadRawFrame(): Promise<void> {
@@ -947,6 +997,33 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                     }}
                   </span>
                 </button>
+
+                <button
+                  v-if="preciseFrameActive"
+                  type="button"
+                  data-testid="hold-compare-live-btn"
+                  :aria-pressed="holdCompareLive"
+                  :aria-label="t('styleExport.holdToCompareLive')"
+                  :title="t('styleExport.holdToCompareLive')"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border text-xs font-medium interactive-press-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  :class="
+                    holdCompareLive
+                      ? 'border-accent bg-active-bg text-active-fg'
+                      : 'border-hairline bg-surface-muted text-ink hover:border-hairline-strong hover:bg-hover-bg'
+                  "
+                  @pointerdown="holdCompareLive = true"
+                  @pointerup="holdCompareLive = false"
+                  @pointerleave="holdCompareLive = false"
+                  @pointercancel="holdCompareLive = false"
+                  @keydown.enter.prevent="holdCompareLive = true"
+                  @keydown.space.prevent="holdCompareLive = true"
+                  @keyup.enter="holdCompareLive = false"
+                  @keyup.space="holdCompareLive = false"
+                  @blur="holdCompareLive = false"
+                >
+                  <Layers class="w-3.5 h-3.5" />
+                  <span class="hidden xl:inline">{{ t('styleExport.holdToCompareLive') }}</span>
+                </button>
               </div>
             </div>
 
@@ -1009,18 +1086,28 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                 class="relative overflow-hidden rounded-lg bg-[#0f172a] border border-black/20 shadow-md shrink-0 select-none"
                 :style="canvasStyle"
               >
+                <!-- Outgoing frame sits ABOVE the incoming one and fades out: an opaque swap flashes black. -->
+                <img
+                  v-if="previousFrameUrl"
+                  :src="previousFrameUrl"
+                  alt=""
+                  aria-hidden="true"
+                  class="absolute inset-0 z-[1] h-full w-full object-cover pointer-events-none transition-opacity ease-out-expo"
+                  :class="previousFrameFading ? 'opacity-0' : 'opacity-100'"
+                  :style="{ transitionDuration: `${previousFrameFadeMs}ms` }"
+                />
                 <img
                   v-if="displayedFrameUrl"
                   data-testid="preview-frame-img"
                   :src="displayedFrameUrl"
                   alt="Video Frame Preview"
-                  class="w-full h-full object-cover"
+                  class="absolute inset-0 w-full h-full object-cover"
                 />
 
                 <div
                   v-if="showLiveOverlay"
                   data-testid="preview-subtitle-overlay"
-                  class="absolute inset-0 flex flex-col pointer-events-none"
+                  class="absolute inset-0 z-[2] flex flex-col pointer-events-none"
                   :class="overlayAlignClass"
                   :style="overlayContainerStyle"
                 >
@@ -1080,7 +1167,7 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                 role="radio"
                 :aria-checked="selectedFormat === format"
                 :data-testid="EXPORT_FORMAT_TEST_IDS[format]"
-                class="min-w-0 rounded-[10px] border px-2.5 py-1.5 text-left transition-colors duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                class="min-w-0 rounded-[10px] border px-2.5 py-1.5 text-left interactive-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 :class="
                   selectedFormat === format
                     ? 'border-accent bg-active-bg text-active-fg'
@@ -1152,8 +1239,9 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
 
                 <div class="w-full h-1.5 rounded-full bg-surface overflow-hidden">
                   <div
-                    class="h-full bg-[var(--accent)] transition-[width] duration-normal ease-out-expo"
-                    :style="{ width: `${Math.min(100, Math.round(job.progress * 100))}%` }"
+                    class="h-full w-full bg-[var(--accent)] progress-track-scale"
+                    :class="job.progress < 1 ? 'progress-shimmer' : ''"
+                    :style="{ transform: `scaleX(${Math.min(1, job.progress)})` }"
                   />
                 </div>
 
@@ -1312,7 +1400,7 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                   type="range"
                   min="8"
                   max="160"
-                  class="w-full accent-[var(--accent)]"
+                  class="w-full range-native"
                 />
               </label>
 
@@ -1327,7 +1415,7 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                   type="range"
                   min="0"
                   max="32"
-                  class="w-full accent-[var(--accent)]"
+                  class="w-full range-native"
                 />
               </label>
             </div>
@@ -1392,7 +1480,7 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                   type="range"
                   :min="section.minFontSize"
                   :max="section.maxFontSize"
-                  class="w-full accent-[var(--accent)]"
+                  class="w-full range-native"
                 />
               </label>
 
@@ -1435,7 +1523,7 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                     min="0"
                     max="6"
                     step="0.2"
-                    class="w-full accent-[var(--accent)]"
+                    class="w-full range-native"
                   />
                 </label>
 
@@ -1451,7 +1539,7 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                     min="0"
                     max="6"
                     step="0.5"
-                    class="w-full accent-[var(--accent)]"
+                    class="w-full range-native"
                   />
                 </label>
               </div>
@@ -1489,7 +1577,7 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
                     min="0"
                     max="1"
                     step="0.05"
-                    class="w-full accent-[var(--accent)]"
+                    class="w-full range-native"
                     @input="onTrackBgOpacityInput(activeStyle[section.key])"
                   />
                 </label>

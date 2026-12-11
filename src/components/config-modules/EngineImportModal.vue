@@ -169,6 +169,7 @@ async function confirmImport(): Promise<void> {
 </script>
 
 <template>
+  <Transition name="modal">
   <div
     v-if="open"
     class="fixed inset-0 z-40 flex items-center justify-center bg-black/40 px-4"
@@ -289,4 +290,5 @@ async function confirmImport(): Promise<void> {
       </div>
     </div>
   </div>
+  </Transition>
 </template>

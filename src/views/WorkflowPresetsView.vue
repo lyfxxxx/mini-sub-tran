@@ -351,7 +351,7 @@ async function deleteCurrentPreset(): Promise<void> {
                 :key="preset.id"
                 type="button"
                 :data-testid="`preset-item-${preset.id}`"
-                class="min-w-0 rounded-[12px] border p-3 text-left transition-colors space-y-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                class="min-w-0 rounded-[12px] border p-3 text-left interactive-press space-y-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 :class="
                   draft?.id === preset.id
                     ? 'bg-active-bg text-active-fg border-accent'

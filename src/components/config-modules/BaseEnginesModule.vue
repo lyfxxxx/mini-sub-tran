@@ -244,8 +244,9 @@ async function refreshAll(): Promise<void> {
         <div v-if="ffmpegDownload && !ffmpegAsset.already_installed" class="space-y-1">
           <div class="h-1.5 rounded-full bg-surface-muted overflow-hidden" role="presentation">
             <div
-              class="h-full bg-accent transition-[width] duration-fast ease-out-expo"
-              :style="{ width: `${ffmpegPercent}%` }"
+              class="h-full w-full bg-accent progress-track-scale"
+              :class="ffmpegPercent < 100 ? 'progress-shimmer' : ''"
+              :style="{ transform: `scaleX(${ffmpegPercent / 100})` }"
             />
           </div>
           <p class="text-xs text-ink-secondary tabular-nums" data-testid="ffmpeg-download-phase">

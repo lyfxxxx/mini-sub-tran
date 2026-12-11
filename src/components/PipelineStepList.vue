@@ -29,6 +29,9 @@ import type {
 } from '@/bindings';
 import NodeParamsForm from '@/components/NodeParamsForm.vue';
 import ResizableRightDock from '@/components/ResizableRightDock.vue';
+import AccordionPanel from '@/components/AccordionPanel.vue';
+import NumericTick from '@/components/NumericTick.vue';
+import SegmentedControl from '@/components/SegmentedControl.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import { useEscapeToClose } from '@/composables/useEscapeToClose';
 import { useI18n } from '@/composables/useI18n';
@@ -73,6 +76,21 @@ const pendingRerunStepIndex = ref<number | null>(null);
 /** Header-owned single entry point for collapsing the step inspector dock. */
 const dockOpen = defineModel<boolean>('dockOpen', { default: true });
 const dockTab = ref<'run' | 'params'>('run');
+
+/** Segmented options for the docked inspector; the params tab stays disabled for un-parameterised steps. */
+const dockTabOptions = computed(() => [
+  {
+    id: 'run',
+    label: t('taskDetail.tabs.runInfo'),
+    testId: 'step-detail-tab-run',
+  },
+  {
+    id: 'params',
+    label: t('taskDetail.tabs.nodeParams'),
+    testId: 'step-detail-tab-params',
+    disabled: paramsTabDisabled.value,
+  },
+]);
 
 const presetModalOpen = ref(false);
 const newPresetName = ref('');
@@ -201,6 +219,56 @@ const totalCacheSavings = computed(() => {
     return [];
   }
   return costSummary.value.totals_by_currency.filter((amt) => amt.cache_savings > 0);
+});
+
+/** KPI strings are pre-flattened so `NumericTick` can keep the one-text-node contract. */
+const costTotalKpiText = computed(() => {
+  const summary = costSummary.value;
+  if (!summary) {
+    return '—';
+  }
+  if (summary.totals_by_currency.length > 0) {
+    return summary.totals_by_currency
+      .map((amt) => {
+        if (summary.stage === 'final' || amt.actual_spent > 0) {
+          const actual = formatCurrency(amt.actual_spent, amt.currency);
+          if (amt.estimated_max > 0) {
+            return `${actual} + ${formatCurrency(amt.estimated_min, amt.currency)}–${formatCurrency(amt.estimated_max, amt.currency)}`;
+          }
+          return actual;
+        }
+        return `${formatCurrency(amt.estimated_min, amt.currency)}–${formatCurrency(amt.estimated_max, amt.currency)}`;
+      })
+      .join(' + ');
+  }
+  if (summary.has_unconfigured_pricing) {
+    return t('cost.unconfigured');
+  }
+  return t('cost.localFree');
+});
+
+const tokenKpiText = computed(() => {
+  if (totalTokens.value > 0) {
+    const reasoning = costSummary.value?.total_usage.reasoning_tokens
+      ? ` (${t('cost.reasoningTokens', { count: formatTokenCount(costSummary.value.total_usage.reasoning_tokens) })})`
+      : '';
+    return `${formatTokenCount(totalTokens.value)}${reasoning}`;
+  }
+  if (estimatedTokens.value.max > 0) {
+    return t('cost.tokenRange', {
+      min: formatTokenCount(estimatedTokens.value.min),
+      max: formatTokenCount(estimatedTokens.value.max),
+    });
+  }
+  return '0';
+});
+
+const cacheHitKpiText = computed(() => {
+  const summary = costSummary.value;
+  if (!summary || summary.overall_cache_hit_rate === null) {
+    return '—';
+  }
+  return `${formatPercent(summary.overall_cache_hit_rate)}%`;
 });
 
 /* -------------------------------------------------------------------------
@@ -442,7 +510,7 @@ function statusDotClass(status: NodeStatus): string {
     return 'bg-emerald-500';
   }
   if (status === 'running') {
-    return 'bg-[var(--accent)]';
+    return 'bg-[var(--accent)] animate-status-pulse';
   }
   if (status === 'failed') {
     return 'bg-rose-500';
@@ -813,73 +881,35 @@ defineExpose({
                       {{ t('cost.unconfigured') }}
                     </span>
                   </div>
-                  <div class="text-xl font-semibold tabular-nums text-ink">
-                    <template v-if="costSummary && costSummary.totals_by_currency.length > 0">
-                      <span v-for="(amt, idx) in costSummary.totals_by_currency" :key="amt.currency">
-                        <span v-if="idx > 0"> + </span>
-                        <template v-if="costSummary.stage === 'final' || amt.actual_spent > 0">
-                          {{ formatCurrency(amt.actual_spent, amt.currency) }}
-                          <span v-if="amt.estimated_max > 0" class="text-xs font-normal text-ink-secondary">
-                            + {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
-                          </span>
-                        </template>
-                        <template v-else>
-                          {{ formatCurrency(amt.estimated_min, amt.currency) }}–{{ formatCurrency(amt.estimated_max, amt.currency) }}
-                        </template>
-                      </span>
-                    </template>
-                    <template v-else-if="costSummary?.has_unconfigured_pricing">
-                      {{ t('cost.unconfigured') }}
-                    </template>
-                    <template v-else-if="costSummary">
-                      {{ t('cost.localFree') }}
-                    </template>
-                    <template v-else>—</template>
-                  </div>
+                  <NumericTick
+                    data-testid="task-cost-total"
+                    :value="costTotalKpiText"
+                    class="block text-xl font-semibold tabular-nums text-ink"
+                  />
                 </div>
 
                 <div class="space-y-1">
                   <div class="text-xs text-ink-muted">{{ t('taskDetail.totalTokens') }}</div>
-                  <div class="text-xl font-semibold tabular-nums text-ink">
-                    <template v-if="totalTokens > 0">
-                      {{ formatTokenCount(totalTokens) }}
-                      <span
-                        v-if="costSummary?.total_usage.reasoning_tokens"
-                        class="text-xs font-normal text-ink-secondary ml-1"
-                      >
-                        ({{ t('cost.reasoningTokens', { count: formatTokenCount(costSummary.total_usage.reasoning_tokens) }) }})
-                      </span>
-                    </template>
-                    <template v-else-if="estimatedTokens.max > 0">
-                      {{
-                        t('cost.tokenRange', {
-                          min: formatTokenCount(estimatedTokens.min),
-                          max: formatTokenCount(estimatedTokens.max),
-                        })
-                      }}
-                    </template>
-                    <template v-else>0</template>
-                  </div>
+                  <NumericTick
+                    data-testid="task-total-tokens"
+                    :value="tokenKpiText"
+                    class="block text-xl font-semibold tabular-nums text-ink"
+                  />
                 </div>
 
                 <div class="space-y-1">
                   <div class="text-xs text-ink-muted">{{ t('taskDetail.cacheHitRate') }}</div>
                   <div class="flex flex-wrap items-baseline gap-2">
-                    <span
+                    <NumericTick
                       data-testid="task-cache-hit-rate"
+                      :value="cacheHitKpiText"
                       class="text-xl font-semibold tabular-nums"
                       :class="
                         costSummary && costSummary.overall_cache_hit_rate !== null
                           ? 'text-emerald-700 dark:text-emerald-300'
                           : 'text-ink-muted'
                       "
-                    >
-                      {{
-                        costSummary && costSummary.overall_cache_hit_rate !== null
-                          ? `${formatPercent(costSummary.overall_cache_hit_rate)}%`
-                          : '—'
-                      }}
-                    </span>
+                    />
 
                     <span
                       v-for="amt in totalCacheSavings"
@@ -926,7 +956,7 @@ defineExpose({
                     v-for="part in meterParts"
                     :key="part.key"
                     :data-testid="`meter-seg-${part.key}`"
-                    class="h-full transition-opacity duration-fast ease-out-expo"
+                    class="h-full transition-[width,opacity] duration-normal ease-out-expo"
                     :class="dimmedMeter(part.key) ? 'opacity-30' : 'opacity-100'"
                     :style="{
                       width: `${meterPercent(part.value)}%`,
@@ -965,10 +995,8 @@ defineExpose({
             </div>
 
             <!-- Per-step breakdown -->
-            <div
-              v-if="costSummary && costBreakdownExpanded && costSummary.steps.length > 0"
-              class="pt-3 border-t border-border-soft overflow-x-auto thin-scroll"
-            >
+            <AccordionPanel v-if="costSummary && costSummary.steps.length > 0" :open="costBreakdownExpanded">
+              <div class="pt-3 border-t border-border-soft overflow-x-auto thin-scroll">
               <table class="clarity-table tabular-nums">
                 <thead>
                   <tr>
@@ -1012,7 +1040,8 @@ defineExpose({
                   </tr>
                 </tbody>
               </table>
-            </div>
+              </div>
+            </AccordionPanel>
           </section>
 
           <ToastBanner :message="toastMessage" tone="success" @close="clearToast" />
@@ -1118,7 +1147,36 @@ defineExpose({
                     class="flex items-center gap-3 min-w-0 flex-1 basis-44 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-[8px]"
                     @click.stop="inspectStep(node.id)"
                   >
-                    <span class="w-2 h-2 rounded-full shrink-0" :class="statusDotClass(resolveDisplayStatus(node, idx))" aria-hidden="true" />
+                    <span
+                      v-if="resolveDisplayStatus(node, idx) === 'completed'"
+                      :data-testid="`step-status-dot-${node.id}`"
+                      data-checked="true"
+                      class="w-4 h-4 shrink-0 inline-flex items-center justify-center rounded-full bg-emerald-500 text-white check-pop"
+                      aria-hidden="true"
+                    >
+                      <svg
+                        class="w-3 h-3"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path class="check-path" pathLength="24" d="M3.5 8.4 6.6 11.4 12.5 4.8" />
+                      </svg>
+                    </span>
+                    <span
+                      v-else
+                      :data-testid="`step-status-dot-${node.id}`"
+                      class="w-4 h-4 shrink-0 inline-flex items-center justify-center"
+                      aria-hidden="true"
+                    >
+                      <span
+                        class="w-2 h-2 rounded-full"
+                        :class="statusDotClass(resolveDisplayStatus(node, idx))"
+                      />
+                    </span>
 
                     <div class="min-w-0 flex-1 space-y-0.5">
                       <div class="flex items-center gap-2 min-w-0">
@@ -1263,43 +1321,15 @@ defineExpose({
           <h3 class="text-sm font-semibold text-ink truncate" :title="dockTitle || undefined">
             {{ dockTitle || t('taskDetail.stepDetail.title') }}
           </h3>
-          <div
+          <SegmentedControl
             v-if="selectedNode"
-            role="tablist"
-            class="inline-flex p-0.5 rounded-[10px] bg-surface-muted border border-hairline gap-0.5 w-full"
-          >
-            <button
-              type="button"
-              role="tab"
-              data-testid="step-detail-tab-run"
-              :aria-selected="dockTab === 'run' || paramsTabDisabled"
-              class="flex-1 px-2 py-1 rounded-[8px] text-xs whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              :class="
-                dockTab === 'run' || paramsTabDisabled
-                  ? 'bg-surface text-ink shadow-tab font-semibold'
-                  : 'text-ink-muted hover:text-ink font-medium'
-              "
-              @click="dockTab = 'run'"
-            >
-              {{ t('taskDetail.tabs.runInfo') }}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              data-testid="step-detail-tab-params"
-              :aria-selected="dockTab === 'params' && !paramsTabDisabled"
-              :disabled="paramsTabDisabled"
-              class="flex-1 px-2 py-1 rounded-[8px] text-xs whitespace-nowrap transition-[background-color,color,box-shadow] duration-fast ease-out-expo focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-40 disabled:cursor-not-allowed"
-              :class="
-                dockTab === 'params' && !paramsTabDisabled
-                  ? 'bg-surface text-ink shadow-tab font-semibold'
-                  : 'text-ink-muted hover:text-ink font-medium'
-              "
-              @click="dockTab = 'params'"
-            >
-              {{ t('taskDetail.tabs.nodeParams') }}
-            </button>
-          </div>
+            :model-value="paramsTabDisabled ? 'run' : dockTab"
+            :options="dockTabOptions"
+            size="sm"
+            stretch
+            class="border border-hairline"
+            @update:model-value="(id) => (dockTab = id as 'run' | 'params')"
+          />
         </div>
       </template>
 
@@ -1560,6 +1590,7 @@ defineExpose({
     </ResizableRightDock>
 
     <!-- Proofread Overwrite Confirmation Modal -->
+    <Transition name="modal">
     <div
       v-if="pendingRerunStepIndex !== null"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
@@ -1606,8 +1637,10 @@ defineExpose({
         </div>
       </div>
     </div>
+    </Transition>
 
     <!-- Save Current Flow as Preset Modal -->
+    <Transition name="modal">
     <div
       v-if="presetModalOpen"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
@@ -1662,5 +1695,6 @@ defineExpose({
         </div>
       </div>
     </div>
+    </Transition>
   </div>
 </template>

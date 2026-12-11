@@ -80,25 +80,33 @@ defineExpose({
 </script>
 
 <template>
-  <template v-if="open">
-    <div
-      class="dock-resizer"
-      :class="dock.isResizing.value ? 'dragging' : ''"
-      role="separator"
-      aria-orientation="vertical"
-      :aria-label="resizerTitle"
-      :title="resizerTitle"
-      :aria-valuenow="dock.width.value"
-      :aria-valuemin="dock.minWidth"
-      :aria-valuemax="dock.maxWidth"
-      tabindex="0"
-      @pointerdown="dock.startResize"
-      @dblclick="handleReset"
-      @keydown="dock.handleKeydown"
-    />
+  <div
+    v-if="open"
+    class="dock-resizer"
+    :class="dock.isResizing.value ? 'dragging' : ''"
+    role="separator"
+    aria-orientation="vertical"
+    :aria-label="resizerTitle"
+    :title="resizerTitle"
+    :aria-valuenow="dock.width.value"
+    :aria-valuemin="dock.minWidth"
+    :aria-valuemax="dock.maxWidth"
+    tabindex="0"
+    @pointerdown="dock.startResize"
+    @dblclick="handleReset"
+    @keydown="dock.handleKeydown"
+  />
 
+  <!--
+    Panel open/close spring. The inline width is deliberately never transitioned:
+    drag-resize must stay 1:1, and `dock.isResizing` kills even the transform layer.
+  -->
+  <Transition name="dock-panel">
     <aside
+      v-if="open"
+      data-testid="resizable-right-dock"
       class="relative h-full shrink-0 bg-surface border-l border-hairline flex flex-col min-h-0 overflow-hidden"
+      :class="dock.isResizing.value ? 'dock-no-motion' : ''"
       :style="{ width: `${dock.width.value}px` }"
       :aria-label="resizerLabel || undefined"
     >
@@ -120,14 +128,19 @@ defineExpose({
         <slot name="footer" />
       </div>
 
-      <div
-        v-if="resetToastVisible"
-        role="status"
-        data-testid="dock-reset-width-toast"
-        class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-[8px] bg-ink text-app text-xs font-medium shadow-clarity"
-      >
-        {{ t('dock.resetWidthToast') }}
+      <!-- Flex wrapper owns centring so the slide transition's transform stays uncontested. -->
+      <div class="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+        <Transition name="toast-slide">
+          <div
+            v-if="resetToastVisible"
+            role="status"
+            data-testid="dock-reset-width-toast"
+            class="px-3 py-1.5 rounded-[8px] bg-ink text-app text-xs font-medium shadow-clarity"
+          >
+            {{ t('dock.resetWidthToast') }}
+          </div>
+        </Transition>
       </div>
     </aside>
-  </template>
+  </Transition>
 </template>

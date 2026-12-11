@@ -374,6 +374,7 @@
     "exportProgress": "合成進度 {percent}%",
     "templateSaved": "樣式範本已儲存",
     "precisePreviewActive": "libass 引擎精準影格預覽",
+    "holdToCompareLive": "按住對比即時層",
     "liveOverlayActive": "即時樣式疊加預覽",
     "noPreviewCue": "暫無可預覽字幕行",
     "alignmentOptions": {

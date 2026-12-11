@@ -1,0 +1,503 @@
+/* =========================================================================
+   Motion layer v2.0 — incremental physical spring tokens + shared primitives
+   -------------------------------------------------------------------------
+   Loaded after `theme.css` (see `src/main.ts`). Structural tokens
+   (`--dur-instant/fast/normal`, `--ease-out-expo`) stay owned by theme.css;
+   this file only adds increments so nothing is declared twice.
+
+   Hard rules:
+   - Overshooting `linear()` springs bind to `transform` ONLY. `opacity`
+     always uses `ease` / `--ease-out-expo` (samples > 1 would clamp and
+     visually stall).
+   - No catch-all transition shorthand; every declaration is property-explicit.
+   - `@media (prefers-reduced-motion: reduce)` in theme.css already clamps
+     every duration to 0.01ms, so this file never needs its own opt-out.
+   ========================================================================= */
+
+:root {
+  /* Incremental durations */
+  --dur-smooth: 300ms;
+  --dur-ambient: 1400ms;
+
+  /* Symmetric + cubic-bezier spring fallbacks (old WebKitGTK, jsdom) */
+  --ease-in-out-std: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-spring-snappy: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --ease-spring-soft: cubic-bezier(0.22, 1.18, 0.36, 1);
+  --ease-spring-pop: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  /* Displacement scale */
+  --shift-xs: 4px;
+  --shift-sm: 8px;
+  --shift-md: 16px;
+
+  /* Scale factors */
+  --scale-press: 0.97;
+  --scale-press-sm: 0.94;
+  --scale-pop: 1.04;
+}
+
+/* Progressive enhancement: off-line sampled damped-harmonic springs. */
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    /* k=420, c=30, m=0.8 (zeta=0.818, peak +1.14%) */
+    --ease-spring-snappy: linear(
+      0, 0.0921, 0.2807, 0.482, 0.6563, 0.7901, 0.8841, 0.945,
+      0.9812, 1.0005, 1.009, 1.0114, 1.0106, 1.0085, 1
+    );
+    /* k=280, c=26, m=1.0 (zeta=0.777, peak +2.04%) */
+    --ease-spring-soft: linear(
+      0, 0.0905, 0.2795, 0.4847, 0.6645, 0.8034, 0.9006, 0.9625,
+      0.9978, 1.0148, 1.0204, 1.0198, 1.0163, 1.0121, 1
+    );
+    /* k=500, c=24, m=0.8 (zeta=0.600, peak +9.21%) */
+    --ease-spring-pop: linear(
+      0, 0.1093, 0.344, 0.5992, 0.815, 0.967, 1.0547, 1.0908,
+      1.0921, 1.0746, 1.0505, 1.0276, 1.0099, 0.9985, 0.9927, 0.991, 1
+    );
+  }
+}
+
+/* =========================================================================
+   1. Press feedback
+   ========================================================================= */
+
+.interactive-press {
+  transition:
+    transform var(--dur-normal) var(--ease-spring-snappy),
+    background-color var(--dur-fast) var(--ease-out-expo),
+    border-color var(--dur-fast) var(--ease-out-expo),
+    color var(--dur-fast) var(--ease-out-expo),
+    box-shadow var(--dur-fast) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-out-expo);
+}
+
+.interactive-press:active:not(:disabled) {
+  transform: scale(var(--scale-press));
+  transition-duration: var(--dur-instant);
+  transition-timing-function: var(--ease-out-expo);
+}
+
+.interactive-press-sm {
+  transition:
+    transform var(--dur-normal) var(--ease-spring-snappy),
+    background-color var(--dur-fast) var(--ease-out-expo),
+    border-color var(--dur-fast) var(--ease-out-expo),
+    color var(--dur-fast) var(--ease-out-expo),
+    box-shadow var(--dur-fast) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-out-expo);
+}
+
+.interactive-press-sm:active:not(:disabled) {
+  transform: scale(var(--scale-press-sm));
+  transition-duration: var(--dur-instant);
+  transition-timing-function: var(--ease-out-expo);
+}
+
+/* =========================================================================
+   2. CSS Grid accordion (0fr -> 1fr) + chevron
+   ========================================================================= */
+
+.accordion-content {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--dur-normal) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-out-expo);
+}
+
+.accordion-content[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.accordion-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.chevron-rotate {
+  transition: transform var(--dur-fast) var(--ease-out-expo);
+}
+
+[data-open='true'] .chevron-rotate {
+  transform: rotate(90deg);
+}
+
+/* =========================================================================
+   3. Step completion check mark (SVG stroke draw)
+   ========================================================================= */
+
+/*
+ * The check mark is inserted with `v-if`, so a transition would never run on first paint.
+ * A keyframed stroke draw fires on insert, and `both` holds the hidden state during the
+ * 60ms stagger and the final state afterwards (reduced motion clamps it to 0.01ms).
+ */
+.check-path {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 24;
+}
+
+[data-checked='true'] .check-path {
+  stroke-dashoffset: 0;
+  animation: check-draw var(--dur-normal) var(--ease-out-expo) 60ms both;
+}
+
+@keyframes check-draw {
+  0% {
+    stroke-dashoffset: 24;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* =========================================================================
+   4. Running-state pulse (only while running / checking / importing)
+   ========================================================================= */
+
+.animate-status-pulse {
+  animation: status-pulse var(--dur-ambient) var(--ease-in-out-std) infinite;
+}
+
+@keyframes status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.82);
+  }
+}
+
+/* =========================================================================
+   5. GPU progress bars: scaleX() track + one-way shimmer
+   ========================================================================= */
+
+.progress-track-scale {
+  transform-origin: left center;
+  transition: transform var(--dur-normal) var(--ease-in-out-std);
+}
+
+.progress-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.progress-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.42) 50%,
+    transparent 100%
+  );
+  animation: progress-shimmer var(--dur-ambient) var(--ease-in-out-std) infinite;
+  pointer-events: none;
+}
+
+@keyframes progress-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+/* =========================================================================
+   6. Native range slider (keeps `.fill('84')` contract on <input type="range">)
+   ========================================================================= */
+
+.range-native {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 20px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.range-native::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background-color: var(--bg-surface-muted);
+  border: 1px solid var(--border-hairline);
+}
+
+.range-native::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -6px;
+  border-radius: 50%;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-tab);
+  transition:
+    transform var(--dur-fast) var(--ease-spring-snappy),
+    border-color var(--dur-fast) var(--ease-out-expo);
+}
+
+.range-native:hover::-webkit-slider-thumb {
+  border-color: var(--accent);
+}
+
+.range-native:active::-webkit-slider-thumb {
+  transform: scale(1.12);
+  border-color: var(--accent);
+}
+
+.range-native:focus-visible {
+  outline: none;
+}
+
+.range-native:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.range-native::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background-color: var(--bg-surface-muted);
+  border: 1px solid var(--border-hairline);
+}
+
+.range-native::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-tab);
+  transition:
+    transform var(--dur-fast) var(--ease-spring-snappy),
+    border-color var(--dur-fast) var(--ease-out-expo);
+}
+
+.range-native:hover::-moz-range-thumb {
+  border-color: var(--accent);
+}
+
+.range-native:active::-moz-range-thumb {
+  transform: scale(1.12);
+  border-color: var(--accent);
+}
+
+.range-native:focus-visible::-moz-range-thumb {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* =========================================================================
+   7. Numeric tick bump (single text node contract, transform + opacity only)
+   ========================================================================= */
+
+.numeric-tick-bump {
+  animation: numeric-tick-bump 160ms var(--ease-out-expo);
+}
+
+@keyframes numeric-tick-bump {
+  0% {
+    transform: translateY(var(--shift-xs));
+    opacity: 0.5;
+  }
+  100% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+/* =========================================================================
+   8. Vue <Transition> contracts
+   ========================================================================= */
+
+/* 8.1 modal — mask and panel share one 200ms budget (< M-Q5 220ms) so the panel spring
+   is never cut short; the mask previously ran 150ms and ended before the panel settled. */
+.modal-enter-active,
+.modal-leave-active {
+  transition: opacity 200ms var(--ease-out-expo);
+}
+
+.modal-enter-from,
+.modal-leave-to {
+  opacity: 0;
+}
+
+.modal-enter-active .clarity-panel,
+.modal-enter-active .clarity-card,
+.modal-leave-active .clarity-panel,
+.modal-leave-active .clarity-card {
+  transition:
+    transform 200ms var(--ease-spring-soft),
+    opacity var(--dur-fast) var(--ease-out-expo);
+}
+
+.modal-enter-from .clarity-panel,
+.modal-enter-from .clarity-card {
+  opacity: 0;
+  transform: scale(0.96) translateY(var(--shift-xs));
+}
+
+.modal-leave-to .clarity-panel,
+.modal-leave-to .clarity-card {
+  opacity: 0;
+  transform: scale(0.98);
+}
+
+/* 8.2 toast-slide */
+.toast-slide-enter-active {
+  transition:
+    transform var(--dur-normal) var(--ease-spring-soft),
+    opacity var(--dur-fast) var(--ease-out-expo);
+}
+
+.toast-slide-leave-active {
+  transition:
+    transform var(--dur-fast) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-out-expo);
+}
+
+.toast-slide-enter-from,
+.toast-slide-leave-to {
+  opacity: 0;
+  transform: translateY(calc(-1 * var(--shift-md)));
+}
+
+/* 8.3 badge-pop */
+.badge-pop-enter-active {
+  transition:
+    transform 260ms var(--ease-spring-pop),
+    opacity var(--dur-fast) var(--ease-out-expo);
+}
+
+.badge-pop-leave-active {
+  transition:
+    transform var(--dur-fast) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-out-expo);
+}
+
+.badge-pop-enter-from,
+.badge-pop-leave-to {
+  opacity: 0;
+  transform: scale(0.86);
+}
+
+/* 8.4 stage-fade — opacity ONLY, never transform (UX-G2 keeps stages in place) */
+.stage-fade-enter-active,
+.stage-fade-leave-active {
+  transition: opacity var(--dur-fast) var(--ease-out-expo);
+}
+
+.stage-fade-enter-from,
+.stage-fade-leave-to {
+  opacity: 0;
+}
+
+/* 8.5 dock-panel */
+.dock-panel-enter-active,
+.dock-panel-leave-active {
+  transition:
+    transform var(--dur-normal) var(--ease-spring-soft),
+    opacity var(--dur-normal) var(--ease-out-expo);
+}
+
+.dock-panel-enter-from,
+.dock-panel-leave-to {
+  opacity: 0;
+  transform: translateX(var(--shift-sm));
+}
+
+/* 1:1 drag following — every transition must die while resizing. */
+body.is-resizing .dock-panel-enter-active,
+body.is-resizing .dock-panel-leave-active,
+body.is-resizing .progress-track-scale {
+  transition-duration: 0ms;
+}
+
+/* 8.6 wizard-forward / wizard-back (180ms, outer container clips X) */
+.wizard-forward-enter-active,
+.wizard-back-enter-active {
+  transition:
+    transform 180ms var(--ease-out-expo),
+    opacity 180ms var(--ease-out-expo);
+}
+
+.wizard-forward-leave-active,
+.wizard-back-leave-active {
+  transition:
+    transform 100ms var(--ease-out-expo),
+    opacity 100ms var(--ease-out-expo);
+}
+
+.wizard-forward-enter-from {
+  opacity: 0;
+  transform: translateX(var(--shift-sm));
+}
+
+.wizard-forward-leave-to {
+  opacity: 0;
+  transform: translateX(calc(-1 * var(--shift-sm)));
+}
+
+.wizard-back-enter-from {
+  opacity: 0;
+  transform: translateX(calc(-1 * var(--shift-sm)));
+}
+
+.wizard-back-leave-to {
+  opacity: 0;
+  transform: translateX(var(--shift-sm));
+}
+
+/* 8.7 list-item */
+.list-item-enter-active,
+.list-item-leave-active {
+  transition:
+    transform var(--dur-normal) var(--ease-out-expo),
+    opacity var(--dur-normal) var(--ease-out-expo);
+}
+
+.list-item-leave-active {
+  transition-duration: var(--dur-fast);
+}
+
+.list-item-enter-from,
+.list-item-leave-to {
+  opacity: 0;
+  transform: translateY(var(--shift-xs));
+}
+
+/* Drag-resize guard: while the separator is held, every dock layer must be 1:1. */
+.dock-no-motion,
+.dock-no-motion * {
+  transition-duration: 0ms !important;
+  animation-duration: 0ms !important;
+}
+
+/* Completion pop: mounts only when a step flips to completed, so it runs once. */
+.check-pop {
+  animation: check-pop 260ms var(--ease-spring-pop);
+}
+
+/* Onboarding wizard step circles: plays once when the step flips to completed. */
+[data-completed='true'].step-complete-pop {
+  animation: check-pop 260ms var(--ease-spring-pop);
+}
+
+/* Two stages only: the spring curve itself supplies the single overshoot. */
+@keyframes check-pop {
+  0% {
+    transform: scale(0.82);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+

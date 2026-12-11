@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { ChevronDown, Globe, Network, Zap } from 'lucide-vue-next';
+import { ChevronRight, Globe, Network, Zap } from 'lucide-vue-next';
+import AccordionPanel from '@/components/AccordionPanel.vue';
 import { useI18n } from '@/composables/useI18n';
 import { useConfigStore } from '@/stores/useConfigStore';
 
@@ -157,24 +158,22 @@ async function commitDrafts(): Promise<void> {
         <button
           type="button"
           data-testid="download-channel-expand"
+          :data-open="expanded ? 'true' : 'false'"
           class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           :aria-expanded="expanded"
           @click="toggleExpanded"
         >
           <span>{{ t('models.downloadChannel.adjust') }}</span>
-          <ChevronDown
-            class="w-3 h-3 transition-transform"
-            :class="expanded ? 'rotate-180' : ''"
-          />
+          <ChevronRight class="w-3 h-3 chevron-rotate" />
         </button>
       </div>
     </div>
 
-    <div
-      v-if="expanded"
-      data-testid="download-channel-panel"
-      class="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-1"
-    >
+    <AccordionPanel :open="expanded">
+      <div
+        data-testid="download-channel-panel"
+        class="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-1"
+      >
       <label v-if="showsGithub" class="block min-w-0 space-y-1">
         <span class="text-xs font-medium text-ink-secondary">{{ t('models.githubMirror') }}</span>
         <input
@@ -216,6 +215,7 @@ async function commitDrafts(): Promise<void> {
           {{ t('models.proxyContext.sharedHint') }}
         </span>
       </label>
-    </div>
+      </div>
+    </AccordionPanel>
   </div>
 </template>

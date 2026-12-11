@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
-import { AlertCircle, CheckCircle2, Plus, Save, Trash2 } from 'lucide-vue-next';
+import { AlertCircle, CheckCircle2, Loader2, Plus, Save, Trash2 } from 'lucide-vue-next';
 import { CoreClientError } from '@/api/client';
 import type { Currency, LlmModelConfig, LlmProviderDto } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
@@ -638,10 +638,14 @@ const saveButtonClass = computed(() => props.host === 'workbench' && !skipMode.v
           type="button"
           data-testid="test-llm-btn"
           :disabled="isTesting"
-          class="px-3.5 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          class="relative px-3.5 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] interactive-press-sm"
           @click="testLlmConnection"
         >
-          {{ isTesting ? t('models.testing') : t('models.testConnection') }}
+          <!-- In-flight label stays in flow (transparent) so the button never resizes. -->
+          <span :class="isTesting ? 'invisible' : ''">
+            {{ isTesting ? t('models.testing') : t('models.testConnection') }}
+          </span>
+          <Loader2 v-if="isTesting" class="absolute inset-0 m-auto w-3.5 h-3.5 animate-spin" />
         </button>
 
         <button
