@@ -1612,10 +1612,15 @@ describe('UI redesign Task 5: TaskDetailView, PipelineStepList, ProofreadTable &
     const costHeader = costHeaders[0];
     expect(costHeader.find('[data-testid="task-cache-hit-rate"]').exists()).toBe(true);
     const toggleBtn = costHeader.get('[data-testid="cost-breakdown-toggle"]');
-    expect(costHeader.find('[data-testid="cost-step-translate"]').exists()).toBe(false);
+    const breakdown = costHeader.get('.accordion-content');
+    // Collapsed: grid rows 0fr + inert, so nothing is reachable or announced.
+    expect(breakdown.attributes('data-open')).toBe('false');
+    expect(breakdown.attributes('inert')).toBeDefined();
 
     await toggleBtn.trigger('click');
     await nextTick();
+    expect(costHeader.get('.accordion-content').attributes('data-open')).toBe('true');
+    expect(costHeader.get('.accordion-content').attributes('inert')).toBeUndefined();
     expect(costHeader.find('[data-testid="cost-step-translate"]').exists()).toBe(true);
 
     const text = wrapper.text();
@@ -3062,6 +3067,104 @@ describe('Motion system Task 3: shell, sidebar, and new-task micro-interactions'
     const parsed = parseDisplayedCostRange(el.textContent ?? '');
     expect(parsed.max).toBeGreaterThan(0);
     expect(parsed.min).toBeGreaterThan(0);
+    wrapper.unmount();
+  });
+});
+
+describe('Motion system Task 4: detail stage, dock, pipeline choreography, zero-lag proofread', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    resetApiClient();
+    useI18n().setUiLanguage('zh-CN');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.style.cssText = '';
+  });
+
+  it('pipeline renders the SVG check path on completed steps and keeps the context meter contract', async () => {
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    await taskStore.selectTask('task-1');
+
+    const wrapper = mount(PipelineStepList);
+    await flushPromises();
+
+    await taskStore.handleNodeStatusEvent({
+      task_id: 'task-1',
+      node_id: 'asr',
+      step_index: 1,
+      status: 'completed',
+      progress: 1,
+      record: null,
+      error: null,
+    });
+    await nextTick();
+
+    const dot = wrapper.get('[data-testid="step-status-dot-asr"]');
+    expect(dot.attributes('data-checked')).toBe('true');
+    expect(dot.classes()).toContain('check-pop');
+    const checkPath = dot.get('svg .check-path');
+    // pathLength normalises the dash array so the stroke draws exactly once.
+    expect((checkPath.element as SVGPathElement).getAttribute('pathLength')).toBe('24');
+    // Stroke draw needs a hidden initial dash offset; the CSS class owns the transition.
+    expect(checkPath.classes()).toContain('check-path');
+
+    // Running steps must breathe with the restrained ambient pulse only.
+    await taskStore.handleNodeStatusEvent({
+      task_id: 'task-1',
+      node_id: 'translate',
+      step_index: 2,
+      status: 'running',
+      progress: 0.2,
+      record: null,
+      error: null,
+    });
+    await nextTick();
+    const runningDot = wrapper.get('[data-testid="step-status-dot-translate"] .rounded-full');
+    expect(runningDot.classes()).toContain('animate-status-pulse');
+
+    // 4-segment Context Meter + cache hit KPI survive the NumericTick migration.
+    expect(wrapper.findAll('[data-testid^="meter-seg-"]')).toHaveLength(4);
+    expect(wrapper.find('[data-testid="task-cache-hit-rate"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="task-cache-hit-rate"]').classes()).toContain('tabular-nums');
+    wrapper.unmount();
+  });
+
+  it('proofread rows and their four inline controls keep a 0s transition duration', async () => {
+    const taskStore = useTaskStore();
+    await taskStore.selectTask('task-1');
+
+    const cues = Array.from({ length: 40 }, (_, i) => ({
+      id: i + 1,
+      start_ms: i * 1000,
+      end_ms: i * 1000 + 800,
+      source_text: `Source ${i + 1}`,
+      target_text: `译文 ${i + 1}`,
+      words: null,
+    }));
+
+    const wrapper = mount(ProofreadTable, {
+      props: { cues, taskId: 'task-1', language: 'en', hasWordTimestamps: true, isManual: false },
+    });
+    await flushPromises();
+
+    const row = wrapper.get('[data-testid="cue-row"]');
+    const candidates = [
+      row.element,
+      ...row.element.querySelectorAll('[data-testid^="cue-start-"], [data-testid^="cue-end-"]'),
+      ...row.element.querySelectorAll('[data-testid^="cue-source-"], [data-testid^="cue-target-"]'),
+    ];
+    expect(candidates.length).toBeGreaterThanOrEqual(5);
+
+    for (const el of candidates) {
+      const classes = Array.from(el.classList).join(' ');
+      expect(classes, `row/control must not carry motion classes: ${classes}`).not.toMatch(
+        /\btransition(-|\[)|animate-|duration-/,
+      );
+      // No inline transition either.
+      expect((el as HTMLElement).style.transitionDuration).toBe('');
+    }
     wrapper.unmount();
   });
 });

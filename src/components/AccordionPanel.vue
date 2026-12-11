@@ -11,7 +11,11 @@ withDefaults(
 </script>
 
 <template>
-  <div class="accordion-content" :data-open="open ? 'true' : 'false'">
+  <div
+    class="accordion-content"
+    :data-open="open ? 'true' : 'false'"
+    :inert="open ? undefined : true"
+  >
     <div class="accordion-inner">
       <template v-if="!unmountWhenClosed || open">
         <slot />

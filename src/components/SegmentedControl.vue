@@ -15,9 +15,12 @@ const props = withDefaults(
     options: SegmentedOption[];
     ariaLabel?: string;
     size?: 'sm' | 'md';
+    /** Stretch tabs to fill the container (docked inspector panels). */
+    stretch?: boolean;
   }>(),
   {
     size: 'md',
+    stretch: false,
   },
 );
 
@@ -33,6 +36,9 @@ function tabClasses(option: SegmentedOption): string[] {
     'disabled:cursor-not-allowed disabled:opacity-50',
     sizing,
   ];
+  if (props.stretch) {
+    base.unshift('flex-1');
+  }
   if (option.id === props.modelValue) {
     return [...base, 'bg-surface shadow-tab text-ink font-semibold'];
   }
@@ -51,7 +57,8 @@ function select(option: SegmentedOption): void {
   <div
     role="tablist"
     :aria-label="ariaLabel"
-    class="inline-flex items-center gap-0.5 rounded-control bg-surface-muted p-0.5"
+    class="items-center gap-0.5 rounded-control bg-surface-muted p-0.5"
+    :class="stretch ? 'flex w-full' : 'inline-flex'"
   >
     <button
       v-for="option in options"

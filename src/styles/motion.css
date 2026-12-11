@@ -441,3 +441,27 @@ body.is-resizing .progress-track-scale {
   opacity: 0;
   transform: translateY(var(--shift-xs));
 }
+
+/* Drag-resize guard: while the separator is held, every dock layer must be 1:1. */
+.dock-no-motion,
+.dock-no-motion * {
+  transition-duration: 0ms !important;
+  animation-duration: 0ms !important;
+}
+
+/* Completion pop: mounts only when a step flips to completed, so it runs once. */
+.check-pop {
+  animation: check-pop 260ms var(--ease-spring-pop);
+}
+
+@keyframes check-pop {
+  0% {
+    transform: scale(0.82);
+  }
+  60% {
+    transform: scale(1.04);
+  }
+  100% {
+    transform: scale(1);
+  }
+}

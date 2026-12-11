@@ -15,6 +15,7 @@ import {
   type Virtualizer,
 } from '@tanstack/vue-virtual';
 import { ArrowRight, GitMerge, Save, Search, Trash2 } from 'lucide-vue-next';
+import NumericTick from '@/components/NumericTick.vue';
 import { apiClient } from '@/api/client';
 import type { SubtitleCue, SubtitleDocument, SubtitleQualityReport } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
@@ -209,6 +210,11 @@ const issueCueIds = computed<number[]>(() => {
 
 /** Backend-parity count: distinct affected subtitle rows, exactly as `quality.rs` reports them. */
 const issueCount = computed(() => issueCueIds.value.length);
+
+/** Single-node label for `NumericTick`; `data-issue-count` keeps the numeric source of truth. */
+const qualitySummaryText = computed(() =>
+  t('proofread.qualitySummary', { count: issueCount.value }),
+);
 
 function issueFor(cueId: number): CueIssue | null {
   return cueIssues.value.get(cueId) ?? null;
@@ -712,13 +718,12 @@ onBeforeUnmount(() => {
             >
               {{ t('proofread.qualityPassed') }}
             </span>
-            <span
+            <NumericTick
               v-else-if="issueCount > 0"
               data-testid="proofread-quality-summary"
+              :value="qualitySummaryText"
               class="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 tabular-nums whitespace-nowrap"
-            >
-              {{ t('proofread.qualitySummary', { count: issueCount }) }}
-            </span>
+            />
 
             <span
               v-if="searchQuery.trim()"
@@ -742,13 +747,15 @@ onBeforeUnmount(() => {
               {{ t('proofread.unsavedChanges') }}
             </span>
 
-            <span
-              v-else-if="savedNotice"
-              data-testid="proofread-saved-badge"
-              class="text-xs text-emerald-600 dark:text-emerald-400 whitespace-nowrap"
-            >
-              {{ t('proofread.saved') }}
-            </span>
+            <Transition v-else name="badge-pop">
+              <span
+                v-if="savedNotice"
+                data-testid="proofread-saved-badge"
+                class="text-xs text-emerald-600 dark:text-emerald-400 whitespace-nowrap"
+              >
+                {{ t('proofread.saved') }}
+              </span>
+            </Transition>
           </div>
 
           <div class="flex flex-wrap items-center gap-2 shrink-0">
