@@ -69,6 +69,10 @@ const presets: Array<{
 
 const stepIndex = computed(() => STEPS.indexOf(step.value));
 const isLastStep = computed(() => step.value === 'summary');
+/** Step 3 gate: the mandatory ASR fallback must be ready before continuing. */
+const asrGateBlocksNext = computed(
+  () => step.value === 'asr' && readiness.value.asr.status !== 'ready',
+);
 const canGoBack = computed(() => stepIndex.value > 0 && !finishing.value);
 
 const readiness = computed(() => configStore.readiness);
@@ -128,6 +132,9 @@ function goToStep(dimension: 'engines' | 'asr' | 'llm'): void {
 }
 
 function next(): void {
+  if (asrGateBlocksNext.value) {
+    return;
+  }
   const idx = stepIndex.value;
   if (idx >= STEPS.length - 1) {
     void finish();
@@ -331,9 +338,11 @@ async function recheckAll(): Promise<void> {
 
         <button
           type="button"
-          :disabled="finishing"
+          :disabled="finishing || asrGateBlocksNext"
+          :aria-disabled="asrGateBlocksNext"
+          :title="asrGateBlocksNext ? t('asr.wizard.gateHint') : undefined"
           :data-testid="isLastStep ? 'wizard-finish-btn' : 'wizard-next-btn'"
-          class="btn-accent inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          class="btn-accent inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           @click="next"
         >
           <span>{{ isLastStep ? t('onboarding.finish') : t('onboarding.next') }}</span>

@@ -122,7 +122,7 @@ describe('Phase 3 Task 3 UI component gates', () => {
     expect(updatedRange.min).toBeLessThan(initialRange.min);
   });
 
-  it('gate 3: ModelsEnginesView blocks saving and displays timestamp error for text-only Cloud ASR (SenseVoiceSmall)', async () => {
+  it('gate 3: CloudAsrEditorModal blocks saving and shows the timestamp error for text-only ASR', async () => {
     const mock = createMockApiClient();
     const saveProviderSpy = vi.spyOn(mock, 'saveProvider');
     setApiClient(mock);
@@ -134,31 +134,34 @@ describe('Phase 3 Task 3 UI component gates', () => {
     await flushPromises();
 
     await wrapper.get('[data-testid="models-tab-asr"]').trigger('click');
-    await nextTick();
-    await wrapper.get('[data-testid="asr-mode-cloud"]').trigger('click');
     await flushPromises();
-    await wrapper.get('[data-testid="asr-provider-name"]').setValue('SiliconFlow SenseVoice');
+    await wrapper.get('[data-testid="open-add-cloud-asr-btn"]').trigger('click');
+    await flushPromises();
+
+    const modal = wrapper.get('[data-testid="cloud-asr-editor-modal"]');
+    expect(modal.attributes('role')).toBe('dialog');
+    expect(modal.attributes('aria-modal')).toBe('true');
+    expect(modal.attributes('aria-labelledby')).toBeTruthy();
+
+    await wrapper.get('[data-testid="cloud-asr-name"]').setValue('SiliconFlow SenseVoice');
     await wrapper
-      .get('[data-testid="asr-provider-base-url"]')
+      .get('[data-testid="cloud-asr-base-url"]')
       .setValue('https://api.siliconflow.cn/v1');
     await wrapper
-      .get('[data-testid="asr-provider-model"]')
+      .get('[data-testid="cloud-asr-model"]')
       .setValue('FunAudioLLM/SenseVoiceSmall');
-    await wrapper.get('[data-testid="asr-provider-api-key"]').setValue('sk-sensevoice-test');
+    await wrapper.get('[data-testid="cloud-asr-api-key"]').setValue('sk-sensevoice-test');
 
-    await wrapper.get('[data-testid="test-asr-btn"]').trigger('click');
+    await wrapper.get('[data-testid="cloud-asr-test-btn"]').trigger('click');
     await flushPromises();
 
-    const errorBanner = wrapper.get('[data-testid="asr-test-error"]');
-    expect(errorBanner.text()).toMatch(/时间戳|timestamp/i);
-
-    const saveBtn = wrapper.get('[data-testid="save-asr-btn"]');
+    expect(wrapper.get('[data-testid="cloud-asr-error"]').text()).toMatch(/时间戳|timestamp/i);
+    const saveBtn = wrapper.get('[data-testid="cloud-asr-save-btn"]');
     expect((saveBtn.element as HTMLButtonElement).disabled).toBe(true);
     await saveBtn.trigger('click');
     await flushPromises();
     expect(saveProviderSpy).not.toHaveBeenCalled();
   });
-
   it('gate 4: BatchView selects 2 ready tasks and submits hard_sub_mp4 batch export via queueExportJobs', async () => {
     const mock = createMockApiClient();
     const queueExportSpy = vi.spyOn(mock, 'queueExportJobs');
@@ -423,77 +426,44 @@ describe('Phase 3 Task 3 UI component gates', () => {
     expect(document.documentElement.style.getPropertyValue('--accent-fg')).toBe('#111827');
   });
 
-  it('regression 4: ModelsEnginesView ignores stale test failure after switching provider and hides default button on unsaved draft', async () => {
-    const base = createMockApiClient();
-    let rejectStaleTest!: (err: unknown) => void;
-    let callIdx = 0;
-    setApiClient({
-      ...base,
-      testProviderConnection: async (req) => {
-        callIdx++;
-        if (req.kind === 'asr' && callIdx === 1) {
-          return new Promise((_, rej) => {
-            rejectStaleTest = rej;
-          });
-        }
-        return base.testProviderConnection(req);
-      },
-    });
-
+  it('regression 4: reopening the cloud editor for another provider clears a stale probe error', async () => {
+    setApiClient(createMockApiClient());
     const configStore = useConfigStore();
     await configStore.loadAll();
 
     const wrapper = mount(ModelsEnginesView);
     await flushPromises();
-
-    await wrapper.get('[data-testid="models-tab-llm"]').trigger('click');
-    await flushPromises();
-
-    // New unsaved LLM provider must NOT display Set Global Default button
-    expect(wrapper.find('[data-testid="use-default-llm-btn"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="add-llm-provider-btn"]').trigger('click');
-    await flushPromises();
-    expect(wrapper.find('[data-testid="use-default-llm-btn"]').exists()).toBe(false);
-
-    // Switch to Cloud ASR, trigger slow failing test, then switch to a new provider before it rejects
     await wrapper.get('[data-testid="models-tab-asr"]').trigger('click');
-    await nextTick();
-    await wrapper.get('[data-testid="asr-mode-cloud"]').trigger('click');
-    await flushPromises();
-    await flushPromises();
-    await wrapper.get('[data-testid="test-asr-btn"]').trigger('click');
-    await wrapper.get('[data-testid="add-asr-provider-btn"]').trigger('click');
     await flushPromises();
 
-    rejectStaleTest(
-      new CoreClientError({
-        error_code: 'unsupported_asr_no_timestamps',
-        params: {},
-      }),
-    );
+    // First provider: a text-only endpoint fails the timestamp probe.
+    await wrapper.get('[data-testid="open-add-cloud-asr-btn"]').trigger('click');
     await flushPromises();
+    await wrapper.get('[data-testid="cloud-asr-name"]').setValue('SenseVoice');
+    await wrapper.get('[data-testid="cloud-asr-model"]').setValue('FunAudioLLM/SenseVoiceSmall');
+    await wrapper.get('[data-testid="cloud-asr-api-key"]').setValue('sk-stale');
+    await wrapper.get('[data-testid="cloud-asr-test-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="cloud-asr-error"]').exists()).toBe(true);
 
-    expect(wrapper.find('[data-testid="asr-test-error"]').exists()).toBe(false);
-    expect((wrapper.get('[data-testid="save-asr-btn"]').element as HTMLButtonElement).disabled).toBe(
-      true, // new blank name disables save due to empty name, not stale test failure
-    );
-    await wrapper.get('[data-testid="asr-provider-name"]').setValue('Valid New ASR');
-    expect((wrapper.get('[data-testid="save-asr-btn"]').element as HTMLButtonElement).disabled).toBe(
-      false,
-    );
+    // Closing and reopening for a fresh provider must not resurrect the previous error.
+    await wrapper.get('[data-testid="cloud-asr-editor-close"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="open-add-cloud-asr-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="cloud-asr-error"]').exists()).toBe(false);
+    // A blank draft cannot be saved until the required fields exist.
+    expect(
+      (wrapper.get('[data-testid="cloud-asr-save-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(true);
+    await wrapper.get('[data-testid="cloud-asr-name"]').setValue('Valid New ASR');
+    await wrapper.get('[data-testid="cloud-asr-api-key"]').setValue('sk-valid');
+    await flushPromises();
+    expect(
+      (wrapper.get('[data-testid="cloud-asr-save-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(false);
+    wrapper.unmount();
   });
-});
-
-describe('Phase 3 Task 4 UI component gates', () => {
-  beforeEach(() => {
-    setActivePinia(createPinia());
-    resetApiClient();
-    useI18n().setUiLanguage('zh-CN');
-    document.documentElement.removeAttribute('data-theme');
-    document.documentElement.classList.remove('dark');
-    document.documentElement.style.cssText = '';
-  });
-
   it('g3_3_proofread_virtual_scroll_bounds_dom_for_10k_cues', async () => {
     const cues = Array.from({ length: 10_000 }, (_, i) => ({
       id: i + 1,
@@ -1751,61 +1721,36 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     document.documentElement.style.cssText = '';
   });
 
-  it('ModelsEnginesView hides Set Active and renders empty-state guidance when asrProviders is empty, opening form on Add', async () => {
+  it('AsrConfigModule shows empty pool guidance and opens the cloud editor from Add', async () => {
     const base = createMockApiClient();
     const saveSettingsSpy = vi.spyOn(base, 'saveSettings');
     setApiClient({
       ...base,
       listProviders: async () => {
         const providers = await base.listProviders();
-        return {
-          ...providers,
-          asr_providers: [],
-        };
+        return { ...providers, asr_providers: [] };
       },
     });
 
     const configStore = useConfigStore();
     await configStore.loadAll();
+    await configStore.patchSettings({ configured_local_models: [] });
+    saveSettingsSpy.mockClear();
 
     const wrapper = mount(ModelsEnginesView);
     await flushPromises();
-
-    expect(wrapper.findComponent(WorkspaceHeader).exists()).toBe(true);
-    // Dependency order puts the engines tab first; the active tab must use a surface pill,
-    // never a solid accent fill (UI-Q5).
-    const activeTab = wrapper.get('[data-testid="models-tab-engines"]');
-    expect(activeTab.attributes('style') ?? '').not.toContain('var(--accent)');
-    expect(activeTab.classes()).toContain('bg-surface');
-    expect(activeTab.classes()).toContain('shadow-tab');
-    const llmTab = wrapper.get('[data-testid="models-tab-llm"]');
-    expect(llmTab.attributes('aria-selected')).toBe('false');
-
     await wrapper.get('[data-testid="models-tab-asr"]').trigger('click');
-    await nextTick();
-    await wrapper.get('[data-testid="asr-mode-cloud"]').trigger('click');
     await flushPromises();
-    await nextTick();
-    // Switching the ASR mode persists `active_asr_mode`; nothing else may write settings yet.
-    const savesAfterModeSwitch = saveSettingsSpy.mock.calls.length;
 
-    const setActiveLabel = useI18n().t('models.setActive');
-    const setActiveButtons = wrapper
-      .findAll('button')
-      .filter((btn) => btn.text().includes(setActiveLabel));
-    expect(setActiveButtons).toHaveLength(0);
-    expect(wrapper.find('[data-testid="set-active-asr-btn"]').exists()).toBe(false);
-    expect(wrapper.text()).toContain(useI18n().t('models.emptyAsrProviders'));
-    expect(wrapper.find('[data-testid="asr-provider-name"]').exists()).toBe(false);
-    expect(saveSettingsSpy.mock.calls.length).toBe(savesAfterModeSwitch);
+    expect(wrapper.find('[data-testid="configured-models-empty"]').exists()).toBe(true);
+    // Loading the card must never write settings on its own.
+    expect(saveSettingsSpy).not.toHaveBeenCalled();
 
-    await wrapper.get('[data-testid="add-asr-provider-btn"]').trigger('click');
-    await nextTick();
-
-    expect(wrapper.find('[data-testid="asr-provider-name"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="set-active-asr-btn"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="open-add-cloud-asr-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="cloud-asr-editor-modal"]').exists()).toBe(true);
+    wrapper.unmount();
   });
-
   it('ModelsEnginesView engines tab renders localized encoders, download channel bar and import entry without any Whisper items', async () => {
     const base = createMockApiClient();
     setApiClient({
@@ -2784,146 +2729,163 @@ describe('Readiness review fixes: asset state, model switching and primary-butto
     document.documentElement.style.cssText = '';
   });
 
-  it('AsrConfigModule distinguishes installed, active and switchable large-v3 quantizations', async () => {
+  it('AsrConfigModule renders the three cards, the fallback tag and the ja route row', async () => {
+    setApiClient(createMockApiClient());
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(AsrConfigModule, { props: { host: 'workbench' } });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="asr-readiness-pill"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="asr-card-engine"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="asr-card-models"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="asr-card-routing"]').exists()).toBe(true);
+
+    // The pool is rendered as single-layer rows with their binding badges.
+    expect(wrapper.find('[data-testid="configured-model-row-mock-medium"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="configured-model-row-mock-kotoba"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="model-fallback-tag"]').text()).toContain(
+      useI18n().t('asr.models.fallbackTag'),
+    );
+    expect(wrapper.find('[data-testid="asr-rule-row-ja"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="asr-autfo-pre-detect"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="asr-auto-pre-detect-switch"]').exists()).toBe(true);
+
+    // The module itself never competes for the single accent budget (the header owns it).
+    expect(wrapper.findAll('.btn-accent')).toHaveLength(0);
+    wrapper.unmount();
+  });
+
+  it('AsrConfigModule opens all five migration modals with dialog semantics', async () => {
+    setApiClient(createMockApiClient());
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(AsrConfigModule, { props: { host: 'workbench' } });
+    await flushPromises();
+
+    for (const [button, modal] of [
+      ['open-download-models-btn', 'download-whisper-models-modal'],
+      ['open-import-model-btn', 'import-local-model-modal'],
+      ['open-add-cloud-asr-btn', 'cloud-asr-editor-modal'],
+    ] as const) {
+      await wrapper.get(`[data-testid="${button}"]`).trigger('click');
+      await flushPromises();
+      const dialog = wrapper.get(`[data-testid="${modal}"]`);
+      expect(dialog.attributes('role')).toBe('dialog');
+      expect(dialog.attributes('aria-modal')).toBe('true');
+      expect(dialog.attributes('aria-labelledby')).toBeTruthy();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await flushPromises();
+      expect(wrapper.find(`[data-testid="${modal}"]`).exists()).toBe(false);
+    }
+
+    // Storage + delete modals come from the directory and row actions.
+    await wrapper.get('[data-testid="change-cli-dir-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="storage-dir-modal"]').attributes('role')).toBe('dialog');
+    await wrapper.get('[data-testid="storage-dir-cancel-btn"]').trigger('click');
+    await flushPromises();
+
+    await wrapper.get('[data-testid="delete-model-mock-kotoba"]').trigger('click');
+    await flushPromises();
+    const deleteModal = wrapper.get('[data-testid="delete-configured-model-modal"]');
+    expect(deleteModal.attributes('role')).toBe('dialog');
+    expect(wrapper.get('[data-testid="delete-model-bindings"]').text()).toContain('ja');
+    await wrapper.get('[data-testid="delete-model-cancel-btn"]').trigger('click');
+    await flushPromises();
+    wrapper.unmount();
+  });
+
+  it('AsrConfigModule writes the fallback, route and auto-probe settings', async () => {
+    const base = createMockApiClient();
+    const saveSpy = vi.spyOn(base, 'saveSettings');
+    setApiClient(base);
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(AsrConfigModule, { props: { host: 'workbench' } });
+    await flushPromises();
+
+    await wrapper.get('[data-testid="asr-fallback-select"]').setValue('local:mock-kotoba');
+    await flushPromises();
+    expect(saveSpy.mock.calls.at(-1)?.[0]?.asr_fallback_model_ref).toBe('local:mock-kotoba');
+
+    // Toggling the Japanese rule off keeps the row but disables it.
+    await wrapper.get('[data-testid="rule-enabled-ja"]').trigger('click');
+    await flushPromises();
+    expect(saveSpy.mock.calls.at(-1)?.[0]?.asr_language_routes?.ja?.enabled).toBe(false);
+
+    await wrapper.get('[data-testid="rule-model-select-ja"]').setValue('local:mock-base');
+    await flushPromises();
+    expect(saveSpy.mock.calls.at(-1)?.[0]?.asr_language_routes?.ja?.model_ref).toBe(
+      'local:mock-base',
+    );
+
+    await wrapper.get('[data-testid="asr-auto-pre-detect-switch"]').trigger('click');
+    await flushPromises();
+    expect(saveSpy.mock.calls.at(-1)?.[0]?.asr_auto_pre_detect).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('AsrConfigModule keeps local options disabled and cloud usable when whisper-cli is missing', async () => {
     const base = createMockApiClient();
     setApiClient({
       ...base,
-      getEngineStatus: async () => ({
-        ...(await base.getEngineStatus()),
-        whisper_model_path: '/mock/models/ggml-large-v3-q5_0.bin',
-        whisper_model_name: 'large-v3',
-      }),
-      listDownloadableAssets: async () => {
-        const catalog = await base.listDownloadableAssets();
-        return catalog.map((asset) => {
-          if (asset.kind !== 'whisper_model') {
-            return asset;
-          }
-          if (asset.id === 'ggml-large-v3-q5_0' || asset.id === 'ggml-large-v3') {
-            // Both quantizations are downloaded; only q5_0 is active.
-            return { ...asset, already_installed: true };
-          }
-          return { ...asset, already_installed: false };
-        });
+      getEngineStatus: async () => {
+        const status = await base.getEngineStatus();
+        return { ...status, whisper_bin_available: false, whisper_bin_path: null };
       },
     });
-
     const configStore = useConfigStore();
     await configStore.loadAll();
-    configStore.settings.active_asr_mode = 'local';
 
-    const wrapper = mount(AsrConfigModule);
+    const wrapper = mount(AsrConfigModule, { props: { host: 'workbench' } });
     await flushPromises();
 
-    // Active quantization shows the "in use" state and offers no switch button.
-    expect(wrapper.find('[data-testid="active-whisper-tier-large-v3"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="activate-whisper-tier-large-v3"]').exists()).toBe(false);
+    // Card one stays neutral: a muted "not installed" chip, no amber/rose global banner.
+    expect(wrapper.find('[data-testid="whisper-cli-missing-badge"]').exists()).toBe(true);
+    expect(wrapper.html()).not.toContain('bg-amber-500/15 border-amber-500/25');
 
-    // Switching the variant re-renders the fp16 row as installed-but-inactive with a switch action.
-    const fp16Toggle = wrapper
-      .findAll('button')
-      .find((btn) => btn.text().trim() === 'FP16');
-    expect(fp16Toggle).toBeTruthy();
-    await fp16Toggle!.trigger('click');
-    await flushPromises();
-    expect(wrapper.find('[data-testid="activate-whisper-tier-large-v3"]').exists()).toBe(true);
+    // Every local option is disabled, the cloud group stays selectable.
+    const options = wrapper.get('[data-testid="asr-fallback-select"]').findAll('option');
+    const localOption = options.find((option) => option.attributes('value') === 'local:mock-medium');
+    const cloudOption = options.find(
+      (option) => option.attributes('value') === 'cloud:groq-whisper',
+    );
+    expect(localOption?.attributes('disabled')).toBeDefined();
+    expect(cloudOption?.attributes('disabled')).toBeUndefined();
+
+    // The probe switch is disabled together with the engine.
+    expect(
+      (wrapper.get('[data-testid="asr-auto-pre-detect-switch"]').element as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
     wrapper.unmount();
   });
 
-  it('activating an installed model re-resolves by exact asset id instead of reusing the old path', async () => {
-    const base = createMockApiClient();
-    setApiClient({
-      ...base,
-      getEngineStatus: async () => ({
-        ...(await base.getEngineStatus()),
-        whisper_model_path: '/mock/models/ggml-medium-q5_0.bin',
-        whisper_model_name: 'medium',
-      }),
-      listDownloadableAssets: async () => {
-        const catalog = await base.listDownloadableAssets();
-        return catalog.map((asset) =>
-          asset.kind === 'whisper_model' ? { ...asset, already_installed: true } : asset,
-        );
-      },
-    });
-
-    const configStore = useConfigStore();
-    await configStore.loadAll();
-    const saveSpy = vi.spyOn(apiClient, 'saveSettings');
-
-    const wrapper = mount(AsrConfigModule);
-    await flushPromises();
-
-    await wrapper.get('[data-testid="activate-whisper-tier-base"]').trigger('click');
-    await flushPromises();
-
-    const saved = saveSpy.mock.calls.at(-1)?.[0];
-    expect(saved?.local_asr.model_name).toBe('ggml-base-q5_1');
-    expect(saved?.local_asr.model_path).toBeNull();
-    wrapper.unmount();
-  });
-
-  it('import source mode exposes a persistent local file picker button', async () => {
-    setApiClient(createMockApiClient());
-    const configStore = useConfigStore();
-    await configStore.loadAll();
-    configStore.settings.active_asr_mode = 'local';
-
-    const wrapper = mount(AsrConfigModule);
-    await flushPromises();
-
-    await wrapper.get('[data-testid="whisper-source-import"]').trigger('click');
-    await flushPromises();
-
-    // Selecting the tab must not force a modal open; the picker stays available explicitly.
-    expect(wrapper.find('[data-testid="engine-import-modal"]').exists()).toBe(false);
-    const pick = wrapper.get('[data-testid="pick-whisper-model-btn"]');
-    await pick.trigger('click');
-    await flushPromises();
-    expect(wrapper.find('[data-testid="engine-import-modal"]').exists()).toBe(true);
-    wrapper.unmount();
-  });
-
-  it('primary download/save buttons never mix btn-accent with secondary surface styling', async () => {
+  it('the storage modal is the single accent owner while it is open', async () => {
     setApiClient(createMockApiClient());
     const configStore = useConfigStore();
     await configStore.loadAll();
 
-    const engines = mount(BaseEnginesModule, { props: { host: 'workbench' } });
+    const wrapper = mount(AsrConfigModule, { props: { host: 'workbench' } });
     await flushPromises();
-    const downloadBtn = engines.get('[data-testid="download-ffmpeg-btn"]');
-    expect(downloadBtn.classes()).toContain('btn-accent');
-    expect(downloadBtn.classes()).not.toContain('bg-surface-muted');
-    // The size hint inside the accent button must not hardcode a muted ink colour.
-    expect(downloadBtn.html()).not.toContain('text-ink-muted');
-    engines.unmount();
+    await wrapper.get('[data-testid="change-cli-dir-btn"]').trigger('click');
+    await flushPromises();
 
-    const asr = mount(AsrConfigModule, { props: { host: 'workbench' } });
-    await flushPromises();
-    await asr.get('[data-testid="asr-mode-cloud"]').trigger('click');
-    await flushPromises();
-    const saveAsr = asr.get('[data-testid="save-asr-btn"]');
-    expect(saveAsr.classes()).toContain('btn-accent');
-    expect(saveAsr.classes()).not.toContain('border-hairline');
-    asr.unmount();
-
-    // In the wizard host the same button degrades to a secondary style, never both.
-    const wizardAsr = mount(AsrConfigModule, { props: { host: 'wizard' } });
-    await flushPromises();
-    await wizardAsr.get('[data-testid="asr-mode-cloud"]').trigger('click');
-    await flushPromises();
-    const wizardSave = wizardAsr.get('[data-testid="save-asr-btn"]');
-    expect(wizardSave.classes()).not.toContain('btn-accent');
-    expect(wizardSave.classes()).toContain('bg-surface-muted');
-    wizardAsr.unmount();
+    const apply = wrapper.get('[data-testid="storage-dir-apply-btn"]');
+    expect(apply.classes()).toContain('btn-accent');
+    expect(apply.classes()).not.toContain('border-hairline');
+    expect(wrapper.findAll('.btn-accent')).toHaveLength(1);
+    wrapper.unmount();
   });
 
-  it('NewTaskView surfaces a node-level ASR override in the pipeline preview subtitle', async () => {
+  it('NewTaskView surfaces the node-level ASR override lane in the pipeline preview', async () => {
     setApiClient(createMockApiClient());
     const configStore = useConfigStore();
     await configStore.loadAll();
-    // Global mode is local, but the selected preset pins the ASR step to cloud.
-    configStore.settings.active_asr_mode = 'local';
     configStore.settings.llm_skip_mode = true;
     configStore.workflowPresets = configStore.workflowPresets.map((preset) => {
       if (preset.id !== 'preset-default') {
@@ -2950,8 +2912,8 @@ describe('Readiness review fixes: asset state, model switching and primary-butto
     await flushPromises();
 
     const preview = wrapper.get('[data-testid="preview-node-asr"]');
-    expect(preview.text()).toContain(useI18n().t('newTask.asrCloudPaid'));
-    expect(preview.text()).not.toContain(useI18n().t('newTask.asrLocalFree'));
+    expect(preview.text()).toContain(useI18n().t('newTask.asrRouteNodeOverride'));
+    expect(preview.text()).toContain(configStore.asrProviders[0].name);
     wrapper.unmount();
   });
 

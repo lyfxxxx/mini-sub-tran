@@ -4,14 +4,18 @@ import {
   events,
   type AppSettings,
   type CacheStatsDto,
+  type ConfiguredLocalModel,
   type CoreErrorPayload,
   type CostUpdatedEvent,
   type CreateTaskRequest,
   type CreateTasksResponse,
+  type DirCheckDto,
   type DownloadableAssetDto,
   type DownloadAssetRequest,
   type DownloadProgressEvent,
   type EngineStatusDto,
+  type GgmlHeaderInfo,
+  type HardwareProfileDto,
   type ImportAssetResultDto,
   type NetworkRegionDto,
   type ExportFormat,
@@ -19,6 +23,7 @@ import {
   type MediaProbe,
   type NodeStatusEvent,
   type ProofreadDocDto,
+  type ProviderKind,
   type ProviderTestResult,
   type ProvidersDto,
   type QueueExportJobRequest,
@@ -73,7 +78,12 @@ export function unwrapResult<T>(res: Result<T, CoreErrorPayload>): T {
  */
 export interface ApiClient {
   probeFiles(paths: string[]): Promise<MediaProbe[]>;
-  estimateTaskCost(durationMs: number, snapshot: WorkflowSnapshot): Promise<TaskCostSummary>;
+  estimateTaskCost(
+    durationMs: number,
+    snapshot: WorkflowSnapshot,
+    /** `null`/omitted means AUTO: the estimate then prices the fallback model. */
+    sourceLanguage?: string | null,
+  ): Promise<TaskCostSummary>;
   createTasks(
     requests: CreateTaskRequest[],
     batchName: string | null,
@@ -117,15 +127,44 @@ export interface ApiClient {
   saveStyleTemplate(template: SubtitleStyleTemplate): Promise<null>;
   listProviders(): Promise<ProvidersDto>;
   saveProvider(request: SaveProviderRequest): Promise<null>;
+  /** Removes a provider plus its credential, fingerprint record and every ASR reference. */
+  deleteProvider(kind: ProviderKind, providerId: string): Promise<null>;
   testProviderConnection(request: TestProviderRequest): Promise<ProviderTestResult>;
   getSettings(): Promise<AppSettings>;
   saveSettings(settings: AppSettings): Promise<null>;
   getEngineStatus(): Promise<EngineStatusDto>;
   listDownloadableAssets(): Promise<DownloadableAssetDto[]>;
+  /** Silently refreshes the remote manifest (24 h TTL) and returns the catalog. */
+  refreshRemoteManifest(force: boolean): Promise<DownloadableAssetDto[]>;
   downloadAsset(request: DownloadAssetRequest): Promise<string>;
   pauseAssetDownload(assetId: string): Promise<boolean>;
   detectNetworkRegion(): Promise<NetworkRegionDto>;
   importLocalAsset(assetKind: string, sourcePath: string): Promise<ImportAssetResultDto>;
+  /** Cached CPU/RAM/GPU probe backing the model recommendation banner. */
+  getHardwareProfile(): Promise<HardwareProfileDto>;
+  /** Write-permission probe plus free space for a candidate download directory. */
+  validateStorageDir(dirPath: string): Promise<DirCheckDto>;
+  /** Switches the model (`model`) or engine (`cli`) download directory, optionally migrating. */
+  updateStorageDir(
+    target: string,
+    newDir: string,
+    migrateExisting: boolean,
+  ): Promise<EngineStatusDto>;
+  /** Parses the 48-byte GGML header of a user-selected `.bin` for the import preview. */
+  inspectGgmlModel(filePath: string): Promise<GgmlHeaderInfo>;
+  importLocalWhisperModel(
+    filePath: string,
+    displayName: string | null,
+  ): Promise<ConfiguredLocalModel>;
+  downloadCustomWhisperUrl(url: string, displayName: string | null): Promise<ConfiguredLocalModel>;
+  deleteConfiguredLocalModel(
+    modelId: string,
+    deleteSourceFile: boolean,
+  ): Promise<EngineStatusDto>;
+  downloadDedicatedProbe(): Promise<EngineStatusDto>;
+  deleteDedicatedProbe(): Promise<EngineStatusDto>;
+  /** Opens a whitelisted managed path in the OS file manager (never a `shell:*` call). */
+  revealInFileManager(path: string): Promise<null>;
   listSystemFonts(): Promise<SystemFont[]>;
   getCacheStats(): Promise<CacheStatsDto>;
   clearCache(taskId: string | null): Promise<CacheStatsDto>;
@@ -153,8 +192,8 @@ export function isMockRuntime(): boolean {
 export function createTauriApiClient(): ApiClient {
   return {
     probeFiles: async (paths) => unwrapResult(await commands.probeFiles(paths)),
-    estimateTaskCost: async (durationMs, snapshot) =>
-      unwrapResult(await commands.estimateTaskCost(durationMs, snapshot)),
+    estimateTaskCost: async (durationMs, snapshot, sourceLanguage) =>
+      unwrapResult(await commands.estimateTaskCost(durationMs, snapshot, sourceLanguage ?? null)),
     createTasks: async (requests, batchName, autoStart) =>
       unwrapResult(await commands.createTasks(requests, batchName, autoStart)),
     listHistory: async () => unwrapResult(await commands.listHistory()),
@@ -189,17 +228,36 @@ export function createTauriApiClient(): ApiClient {
       unwrapResult(await commands.saveStyleTemplate(template)),
     listProviders: async () => unwrapResult(await commands.listProviders()),
     saveProvider: async (request) => unwrapResult(await commands.saveProvider(request)),
+    deleteProvider: async (kind, providerId) =>
+      unwrapResult(await commands.deleteProvider(kind, providerId)),
     testProviderConnection: async (request) =>
       unwrapResult(await commands.testProviderConnection(request)),
     getSettings: async () => unwrapResult(await commands.getSettings()),
     saveSettings: async (settings) => unwrapResult(await commands.saveSettings(settings)),
     getEngineStatus: async () => unwrapResult(await commands.getEngineStatus()),
     listDownloadableAssets: async () => unwrapResult(await commands.listDownloadableAssets()),
+    refreshRemoteManifest: async (force) =>
+      unwrapResult(await commands.refreshRemoteManifest(force)),
     downloadAsset: async (request) => unwrapResult(await commands.downloadAsset(request)),
     pauseAssetDownload: async (assetId) => unwrapResult(await commands.pauseAssetDownload(assetId)),
     detectNetworkRegion: async () => unwrapResult(await commands.detectNetworkRegion()),
     importLocalAsset: async (assetKind, sourcePath) =>
       unwrapResult(await commands.importLocalAsset(assetKind, sourcePath)),
+    getHardwareProfile: async () => unwrapResult(await commands.getHardwareProfile()),
+    validateStorageDir: async (dirPath) => unwrapResult(await commands.validateStorageDir(dirPath)),
+    updateStorageDir: async (target, newDir, migrateExisting) =>
+      unwrapResult(await commands.updateStorageDir(target, newDir, migrateExisting)),
+    inspectGgmlModel: async (filePath) =>
+      unwrapResult(await commands.inspectGgmlModel(filePath)),
+    importLocalWhisperModel: async (filePath, displayName) =>
+      unwrapResult(await commands.importLocalWhisperModel(filePath, displayName)),
+    downloadCustomWhisperUrl: async (url, displayName) =>
+      unwrapResult(await commands.downloadCustomWhisperUrl(url, displayName)),
+    deleteConfiguredLocalModel: async (modelId, deleteSourceFile) =>
+      unwrapResult(await commands.deleteConfiguredLocalModel(modelId, deleteSourceFile)),
+    downloadDedicatedProbe: async () => unwrapResult(await commands.downloadDedicatedProbe()),
+    deleteDedicatedProbe: async () => unwrapResult(await commands.deleteDedicatedProbe()),
+    revealInFileManager: async (path) => unwrapResult(await commands.revealInFileManager(path)),
     listSystemFonts: async () => unwrapResult(await commands.listSystemFonts()),
     getCacheStats: async () => unwrapResult(await commands.getCacheStats()),
     clearCache: async (taskId) => unwrapResult(await commands.clearCache(taskId)),
@@ -240,7 +298,8 @@ export function resetApiClient(): ApiClient {
 
 export const apiClient: ApiClient = {
   probeFiles: (paths) => ensureClient().probeFiles(paths),
-  estimateTaskCost: (durationMs, snapshot) => ensureClient().estimateTaskCost(durationMs, snapshot),
+  estimateTaskCost: (durationMs, snapshot, sourceLanguage) =>
+    ensureClient().estimateTaskCost(durationMs, snapshot, sourceLanguage),
   createTasks: (requests, batchName, autoStart) =>
     ensureClient().createTasks(requests, batchName, autoStart),
   listHistory: () => ensureClient().listHistory(),
@@ -269,16 +328,32 @@ export const apiClient: ApiClient = {
   saveStyleTemplate: (template) => ensureClient().saveStyleTemplate(template),
   listProviders: () => ensureClient().listProviders(),
   saveProvider: (request) => ensureClient().saveProvider(request),
+  deleteProvider: (kind, providerId) => ensureClient().deleteProvider(kind, providerId),
   testProviderConnection: (request) => ensureClient().testProviderConnection(request),
   getSettings: () => ensureClient().getSettings(),
   saveSettings: (settings) => ensureClient().saveSettings(settings),
   getEngineStatus: () => ensureClient().getEngineStatus(),
   listDownloadableAssets: () => ensureClient().listDownloadableAssets(),
+  refreshRemoteManifest: (force) => ensureClient().refreshRemoteManifest(force),
   downloadAsset: (request) => ensureClient().downloadAsset(request),
   pauseAssetDownload: (assetId) => ensureClient().pauseAssetDownload(assetId),
   detectNetworkRegion: () => ensureClient().detectNetworkRegion(),
   importLocalAsset: (assetKind, sourcePath) =>
     ensureClient().importLocalAsset(assetKind, sourcePath),
+  getHardwareProfile: () => ensureClient().getHardwareProfile(),
+  validateStorageDir: (dirPath) => ensureClient().validateStorageDir(dirPath),
+  updateStorageDir: (target, newDir, migrateExisting) =>
+    ensureClient().updateStorageDir(target, newDir, migrateExisting),
+  inspectGgmlModel: (filePath) => ensureClient().inspectGgmlModel(filePath),
+  importLocalWhisperModel: (filePath, displayName) =>
+    ensureClient().importLocalWhisperModel(filePath, displayName),
+  downloadCustomWhisperUrl: (url, displayName) =>
+    ensureClient().downloadCustomWhisperUrl(url, displayName),
+  deleteConfiguredLocalModel: (modelId, deleteSourceFile) =>
+    ensureClient().deleteConfiguredLocalModel(modelId, deleteSourceFile),
+  downloadDedicatedProbe: () => ensureClient().downloadDedicatedProbe(),
+  deleteDedicatedProbe: () => ensureClient().deleteDedicatedProbe(),
+  revealInFileManager: (path) => ensureClient().revealInFileManager(path),
   listSystemFonts: () => ensureClient().listSystemFonts(),
   getCacheStats: () => ensureClient().getCacheStats(),
   clearCache: (taskId) => ensureClient().clearCache(taskId),

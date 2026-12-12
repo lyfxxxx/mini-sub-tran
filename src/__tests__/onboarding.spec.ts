@@ -35,6 +35,20 @@ async function bootstrap(scenario: MockScenario | undefined) {
   return { mock, appStore, configStore };
 }
 
+/**
+ * Drives Step 3 to a green state the way a user would: install whisper-cli, then download the
+ * recommended base model (which auto-binds the fallback and unlocks "Next").
+ */
+async function configureAsrInWizard(wrapper: Awaited<ReturnType<typeof mount>>): Promise<void> {
+  await wrapper.get('[data-testid="download-whisper-cli-btn"]').trigger('click');
+  await flushPromises();
+  await wrapper.get('[data-testid="wizard-download-models-tile"]').trigger('click');
+  await flushPromises();
+  await wrapper.get('[data-testid="download-models-btn-ggml-base-q5_1"]').trigger('click');
+  await flushPromises();
+  await flushPromises();
+}
+
 describe('first-run onboarding & returning-user behaviour', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
@@ -128,7 +142,7 @@ describe('first-run onboarding & returning-user behaviour', () => {
     expect(gate.find('[data-testid="media-dropzone"]').exists()).toBe(false);
   });
 
-  it('walks all five wizard steps and finishes into the new-task workspace', async () => {
+  it('walks all five wizard steps and only unlocks Step 3 once ASR is ready', async () => {
     const { appStore, configStore } = await bootstrap('fresh');
     const wrapper = mount(OnboardingWizard);
     await flushPromises();
@@ -144,7 +158,18 @@ describe('first-run onboarding & returning-user behaviour', () => {
 
     await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
     await flushPromises();
-    expect(wrapper.find('[data-testid="asr-mode-row"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="wizard-asr-branch-local"]').exists()).toBe(true);
+
+    // Gate: the mandatory fallback model is missing, so "Next" stays locked.
+    const nextBtn = wrapper.get('[data-testid="wizard-next-btn"]');
+    expect((nextBtn.element as HTMLButtonElement).disabled).toBe(true);
+    expect(wrapper.find('[data-testid="wizard-skip-btn"]').exists()).toBe(true);
+
+    await configureAsrInWizard(wrapper);
+    expect(configStore.readiness.asr.status).toBe('ready');
+    expect(
+      (wrapper.get('[data-testid="wizard-next-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(false);
 
     await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
     await flushPromises();
@@ -168,8 +193,13 @@ describe('first-run onboarding & returning-user behaviour', () => {
     const wrapper = mount(OnboardingWizard);
     await flushPromises();
 
-    // Walk to the summary step.
-    for (let i = 0; i < 4; i += 1) {
+    // Step 1 → 2 → 3, satisfy the mandatory ASR layer, then 4 → summary.
+    for (let i = 0; i < 2; i += 1) {
+      await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
+      await flushPromises();
+    }
+    await configureAsrInWizard(wrapper);
+    for (let i = 0; i < 2; i += 1) {
       await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
       await flushPromises();
     }
@@ -182,7 +212,7 @@ describe('first-run onboarding & returning-user behaviour', () => {
     // "Configure" on the ASR row returns to the ASR step instead of leaving the wizard.
     await wrapper.get('[data-testid="wizard-summary-goto-asr"]').trigger('click');
     await flushPromises();
-    expect(wrapper.find('[data-testid="asr-mode-row"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="wizard-asr-branch-local"]').exists()).toBe(true);
     expect(appStore.showOnboardingWizard).toBe(true);
     expect(appStore.activeView).toBe('new-task');
     wrapper.unmount();
@@ -238,7 +268,12 @@ describe('wizard motion: clipped step slides and immediate unmount', () => {
       true,
     );
 
-    for (let i = 0; i < 4; i += 1) {
+    for (let i = 0; i < 2; i += 1) {
+      await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
+      await flushPromises();
+    }
+    await configureAsrInWizard(wrapper);
+    for (let i = 0; i < 2; i += 1) {
       await wrapper.get('[data-testid="wizard-next-btn"]').trigger('click');
       await flushPromises();
     }

@@ -4,6 +4,7 @@ import { ChevronRight, Copy, RotateCcw } from 'lucide-vue-next';
 import type { AsrNodeConfig, PipelineNode } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
 import { useConfigStore } from '@/stores/useConfigStore';
+import { localModels } from '@/utils/readiness';
 
 const props = withDefaults(
   defineProps<{
@@ -60,18 +61,21 @@ const enabledAsrProviders = computed(() =>
 );
 
 /** GGML tiers that are actually present on disk can be pinned to this step. */
+/**
+ * Node overrides only offer models from the explicit pool whose file still exists.
+ *
+ * The catalog is a download list, not an inventory: offering an "installed" tier that the user
+ * deleted from the pool would silently pin a step to a missing engine.
+ */
 const readyWhisperModels = computed(() => {
-  const seen = new Set<string>();
-  return configStore.downloadCatalog
-    .filter((asset) => asset.kind === 'whisper_model' && asset.already_installed)
-    .filter((asset) => {
-      if (seen.has(asset.tier)) {
-        return false;
-      }
-      seen.add(asset.tier);
-      return true;
-    })
-    .map((asset) => ({ id: asset.id, tier: asset.tier, quantization: asset.quantization }));
+  const exists = configStore.engineStatus?.local_model_file_exists ?? {};
+  return localModels(configStore.settings)
+    .filter((model) => exists[model.id] !== false)
+    .map((model) => ({
+      id: model.id,
+      tier: model.official_tier ?? model.display_name,
+      quantization: model.quantization,
+    }));
 });
 
 function ensureAsrConfig(): AsrNodeConfig {

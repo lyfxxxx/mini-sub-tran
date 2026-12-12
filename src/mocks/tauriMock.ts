@@ -10,10 +10,15 @@ import type {
   CostUpdatedEvent,
   Currency,
   CurrencyAmount,
+  AsrRouteTrace,
+  ConfiguredLocalModel,
+  DirCheckDto,
   DownloadableAssetDto,
   DownloadAssetRequest,
   DownloadProgressEvent,
   EngineStatusDto,
+  GgmlHeaderInfo,
+  HardwareProfileDto,
   ImportAssetResultDto,
   NetworkRegionDto,
   ExportProgressEvent,
@@ -42,7 +47,12 @@ import type {
   WorkflowSnapshot,
 } from '@/bindings';
 import { evaluateSubtitleQualityMock } from '@/mocks/qualityMock';
-import { computeProviderFingerprint, providerFingerprintKey } from '@/utils/readiness';
+import {
+  computeProviderFingerprint,
+  normalizeRouteLangKey,
+  parseModelRef,
+  providerFingerprintKey,
+} from '@/utils/readiness';
 
 export interface MockApiOptions {
   stepDelayMs?: number;
@@ -53,13 +63,23 @@ export interface MockApiOptions {
 }
 
 /** Readiness/onboarding scenarios selectable with `?mockState=` (Playwright gates). */
-export type MockScenario = 'fresh' | 'unready' | 'cloud-unverified' | 'failed';
+export type MockScenario =
+  | 'fresh'
+  | 'unready'
+  | 'cloud-unverified'
+  | 'failed'
+  | 'missing-cli'
+  | 'missing-ja-bin'
+  | 'unverified-cloud-ja';
 
 const MOCK_SCENARIOS: readonly MockScenario[] = [
   'fresh',
   'unready',
   'cloud-unverified',
   'failed',
+  'missing-cli',
+  'missing-ja-bin',
+  'unverified-cloud-ja',
 ];
 
 /** Reads `?mockState=fresh|unready|cloud-unverified|failed`; absent means "fully ready". */
@@ -91,6 +111,46 @@ function applyMockScenario(
   const settings: AppSettings = clone(baseSettings);
   const providers: ProvidersDto = clone(baseProviders);
 
+  if (scenario === 'missing-cli') {
+    // The local engine is gone: the pool stays visible, every local row is flagged missing.
+    return {
+      settings: {
+        ...settings,
+        onboarding_completed: true,
+        local_asr: {
+          ...settings.local_asr,
+          whisper_bin_path: null,
+          cpu_whisper_bin_path: null,
+        },
+      },
+      providers,
+    };
+  }
+  if (scenario === 'missing-ja-bin') {
+    return {
+      settings: { ...settings, onboarding_completed: true },
+      providers,
+    };
+  }
+  if (scenario === 'unverified-cloud-ja') {
+    const withoutAsr: AppSettings['verified_provider_fingerprints'] = {
+      ...settings.verified_provider_fingerprints,
+    };
+    delete withoutAsr[providerFingerprintKey('asr', 'groq-whisper')];
+    return {
+      settings: {
+        ...settings,
+        onboarding_completed: true,
+        asr_language_routes: {
+          ...settings.asr_language_routes,
+          ja: { model_ref: 'cloud:groq-whisper', lock_detected_language: true, enabled: true },
+        },
+        verified_provider_fingerprints: withoutAsr,
+      },
+      providers,
+    };
+  }
+
   switch (scenario) {
     case 'fresh':
       return {
@@ -105,6 +165,10 @@ function applyMockScenario(
             cpu_whisper_bin_path: null,
             model_path: null,
           },
+          configured_local_models: [],
+          asr_fallback_model_ref: null,
+          asr_language_routes: {},
+          dedicated_probe_model_path: null,
           verified_provider_fingerprints: {},
         },
         providers,
@@ -131,6 +195,7 @@ function applyMockScenario(
           ...settings,
           onboarding_completed: true,
           active_asr_mode: 'cloud',
+          asr_fallback_model_ref: 'cloud:groq-whisper',
           verified_provider_fingerprints: withoutAsr,
         },
         providers,
@@ -142,6 +207,7 @@ function applyMockScenario(
           ...settings,
           onboarding_completed: true,
           active_asr_mode: 'cloud',
+          asr_fallback_model_ref: 'cloud:groq-whisper',
           verified_provider_fingerprints: {},
         },
         providers,
@@ -563,8 +629,8 @@ function createInitialSettings(): AppSettings {
     local_asr: {
       whisper_bin_path: '/mock/bin/whisper-cli',
       cpu_whisper_bin_path: '/mock/bin/whisper-cli-cpu',
-      model_path: '/mock/models/ggml-small-q5_1.bin',
-      model_name: 'small',
+      model_path: '/mock/models/ggml-medium-q5_0.bin',
+      model_name: 'medium',
       backend: 'auto',
       threads: 4,
     },
@@ -579,6 +645,17 @@ function createInitialSettings(): AppSettings {
     onboarding_completed: true,
     llm_skip_mode: false,
     verified_provider_fingerprints: {},
+    asr_routing_migrated: true,
+    whisper_cli_download_dir: null,
+    model_download_dir: null,
+    dedicated_probe_model_path: '/mock/assets/probe/ggml-base-q5_1.bin',
+    configured_local_models: createInitialLocalModels(),
+    asr_fallback_model_ref: 'local:mock-medium',
+    asr_auto_pre_detect: true,
+    asr_language_routes: {
+      ja: { model_ref: 'local:mock-kotoba', lock_detected_language: true, enabled: true },
+      en: { model_ref: 'cloud:groq-whisper', lock_detected_language: true, enabled: true },
+    },
   };
 }
 
@@ -705,7 +782,66 @@ function createInitialProviders(): ProvidersDto {
 }
 
 /** Mirrors the Rust `EngineStatusDto` snapshot so mock downloads flip readiness immediately. */
-function buildMockEngineStatus(settings: AppSettings): EngineStatusDto {
+/** Default pool for the "fully ready" green workspace: medium fallback + JA route + probe. */
+function createInitialLocalModels(): ConfiguredLocalModel[] {
+  return [
+    {
+      id: 'mock-medium',
+      display_name: 'medium',
+      file_name: 'ggml-medium-q5_0.bin',
+      path: '/mock/models/ggml-medium-q5_0.bin',
+      size_bytes: 539_201_632,
+      source: 'managed',
+      quantization: 'Q5_0',
+      arch: 'multilingual',
+      official_tier: 'medium',
+    },
+    {
+      id: 'mock-kotoba',
+      display_name: 'Kotoba JA',
+      file_name: 'ggml-kotoba-whisper-bilingual-v1.bin',
+      path: '/mock/models/ggml-kotoba-whisper-bilingual-v1.bin',
+      size_bytes: 574_041_195,
+      source: 'imported',
+      quantization: 'Q5_0',
+      arch: 'multilingual',
+      official_tier: null,
+    },
+    {
+      id: 'mock-base',
+      display_name: 'base',
+      file_name: 'ggml-base-q5_1.bin',
+      path: '/mock/models/ggml-base-q5_1.bin',
+      size_bytes: 59_746_816,
+      source: 'managed',
+      quantization: 'Q5_1',
+      arch: 'multilingual',
+      official_tier: 'base',
+    },
+  ];
+}
+
+/** Model ids whose files are pretended deleted, driving the "missing file" row state. */
+const MOCK_MISSING_MODEL_FILES_BY_SCENARIO: Partial<Record<MockScenario, string[]>> = {
+  'missing-ja-bin': ['mock-kotoba'],
+};
+
+/** Optional serde-default fields are read through these guards so TS stays strict. */
+const mockPool = (settings: AppSettings): ConfiguredLocalModel[] =>
+  settings.configured_local_models ?? [];
+const mockRoutes = (settings: AppSettings) =>
+  settings.asr_language_routes ?? {};
+const mockFingerprints = (settings: AppSettings) =>
+  settings.verified_provider_fingerprints ?? {};
+
+function buildMockEngineStatus(
+  settings: AppSettings,
+  missingModelIds: ReadonlySet<string> = new Set(),
+): EngineStatusDto {
+  const fileExists: Record<string, boolean> = {};
+  for (const model of mockPool(settings)) {
+    fileExists[model.id] = !missingModelIds.has(model.id);
+  }
   return {
     ffmpeg_available: Boolean(settings.ffmpeg_path),
     ffmpeg_path: settings.ffmpeg_path,
@@ -719,6 +855,12 @@ function buildMockEngineStatus(settings: AppSettings): EngineStatusDto {
     whisper_model_path: settings.local_asr.model_path,
     whisper_model_name: settings.local_asr.model_name,
     available_encoders: ['software_libx264'],
+    local_model_file_exists: fileExists,
+    dedicated_probe_available: Boolean(settings.dedicated_probe_model_path),
+    dedicated_probe_path: settings.dedicated_probe_model_path ?? null,
+    effective_whisper_cli_dir: settings.whisper_cli_download_dir ?? '/mock/assets/whisper',
+    effective_model_download_dir: settings.model_download_dir ?? '/mock/assets/models',
+    whisper_cli_version: '1.7.4',
   };
 }
 
@@ -728,17 +870,59 @@ function buildMockEngineStatus(settings: AppSettings): EngineStatusDto {
  * Sizes/ids match `assets/manifest.example.json` so E2E assertions stay meaningful.
  */
 function buildMockAssetCatalog(settings: AppSettings): DownloadableAssetDto[] {
-  const models: Array<{
-    id: string;
-    tier: string;
-    quantization: string;
-    size: number;
-    recommended: boolean;
-  }> = [
-    { id: 'ggml-base-q5_1', tier: 'base', quantization: 'q5_1', size: 59_746_816, recommended: false },
-    { id: 'ggml-medium-q5_0', tier: 'medium', quantization: 'q5_0', size: 539_201_632, recommended: true },
-    { id: 'ggml-large-v3-q5_0', tier: 'large-v3', quantization: 'q5_0', size: 1_081_124_352, recommended: false },
-    { id: 'ggml-large-v3', tier: 'large-v3', quantization: 'fp16', size: 3_094_723_852, recommended: false },
+  const models: DownloadableAssetDto[] = [
+    modelRow(
+      'ggml-base-q5_1',
+      'base',
+      'Q5_1',
+      59_746_816,
+      'fast',
+      true,
+      false,
+      true,
+      '74M / 57 MB',
+      { 'zh-CN': 'Base · 轻量', 'zh-TW': 'Base · 輕量', 'en-US': 'Base · Lightweight', 'ja-JP': 'Base · 軽量' },
+      settings,
+    ),
+    modelRow(
+      'ggml-medium-q5_0',
+      'medium',
+      'Q5_0',
+      539_201_632,
+      'balanced',
+      true,
+      true,
+      false,
+      '769M / 539 MB',
+      { 'zh-CN': 'Medium · 均衡推荐', 'zh-TW': 'Medium · 均衡推薦', 'en-US': 'Medium · Recommended', 'ja-JP': 'Medium · 推奨' },
+      settings,
+    ),
+    modelRow(
+      'ggml-large-v3-turbo-q8_0',
+      'large-v3',
+      'Q8_0',
+      574_041_195,
+      'balanced',
+      false,
+      false,
+      false,
+      '809M / 574 MB',
+      { 'zh-CN': 'Large v3 Turbo', 'zh-TW': 'Large v3 Turbo', 'en-US': 'Large v3 Turbo', 'ja-JP': 'Large v3 Turbo' },
+      settings,
+    ),
+    modelRow(
+      'ggml-large-v3-q5_0',
+      'large-v3',
+      'Q5_0',
+      1_081_124_352,
+      'flagship',
+      true,
+      false,
+      false,
+      '1550M / 1.01 GB',
+      { 'zh-CN': 'Large v3 · 旗舰', 'zh-TW': 'Large v3 · 旗艦', 'en-US': 'Large v3 · Flagship', 'ja-JP': 'Large v3 · フラッグシップ' },
+      settings,
+    ),
   ];
 
   const catalog: DownloadableAssetDto[] = [
@@ -754,6 +938,13 @@ function buildMockAssetCatalog(settings: AppSettings): DownloadableAssetDto[] {
       size_bytes: 54_100_000,
       already_installed: Boolean(settings.ffmpeg_path),
       partial_bytes: 0,
+      slot: null,
+      featured: false,
+      params_label: null,
+      min_whisper_cli_version: null,
+      probe_candidate: false,
+      display_titles: {},
+      descriptions: {},
     },
     {
       id: 'whisper-cli-windows-x64-vulkan',
@@ -767,27 +958,61 @@ function buildMockAssetCatalog(settings: AppSettings): DownloadableAssetDto[] {
       size_bytes: 21_500_000,
       already_installed: Boolean(settings.local_asr.whisper_bin_path),
       partial_bytes: 0,
+      slot: null,
+      featured: false,
+      params_label: null,
+      min_whisper_cli_version: null,
+      probe_candidate: false,
+      display_titles: {},
+      descriptions: {},
     },
   ];
 
-  for (const model of models) {
-    catalog.push({
-      id: model.id,
-      kind: 'whisper_model',
-      display_name: `${model.id}.bin`,
-      tier: model.tier,
-      quantization: model.quantization,
-      recommended: model.recommended,
-      url: `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${model.id}.bin`,
-      sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f11',
-      size_bytes: model.size,
-      already_installed: settings.local_asr.model_name === model.id
-        || (settings.local_asr.model_path ?? '').includes(model.id),
-      partial_bytes: 0,
-    });
-  }
+  return catalog.concat(models);
+}
 
-  return catalog;
+/** Builds one manifest v2 model row with the same shape the Rust catalog emits. */
+function modelRow(
+  id: string,
+  tier: string,
+  quantization: string,
+  sizeBytes: number,
+  slot: string,
+  featured: boolean,
+  recommended: boolean,
+  probeCandidate: boolean,
+  paramsLabel: string,
+  displayTitles: Record<string, string>,
+  settings: AppSettings,
+): DownloadableAssetDto {
+  return {
+    id,
+    kind: 'whisper_model',
+    display_name: `${id}.bin`,
+    tier,
+    quantization,
+    recommended,
+    url: `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${id}.bin`,
+    sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f11',
+    size_bytes: sizeBytes,
+    already_installed:
+      settings.local_asr.model_name === id ||
+      (settings.local_asr.model_path ?? '').includes(id) ||
+      mockPool(settings).some((model) => model.file_name.includes(id)),
+    partial_bytes: 0,
+    slot,
+    featured,
+    params_label: paramsLabel,
+    min_whisper_cli_version: '1.5.0',
+    probe_candidate: probeCandidate,
+    display_titles: displayTitles,
+    descriptions: {
+      'zh-CN': `${displayTitles['zh-CN']} 模型`,
+      'zh-TW': `${displayTitles['zh-TW']} 模型`,
+      'en-US': `${displayTitles['en-US']} model`,
+      'ja-JP': `${displayTitles['ja-JP']} モデル`,
+    },
+  };
 }
 
 function invalidWorkflow(detail: string): CoreClientError {
@@ -1577,6 +1802,93 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
   let styleTemplates: SubtitleStyleTemplate[] = createBuiltinStyles();
   let providers: ProvidersDto = scenarioState ? scenarioState.providers : baselineProviders;
   const shouldFailCloudProbes = scenario === 'failed';
+
+/**
+ * Routing provenance attached to every mock ASR run.
+ *
+ * Mirrors the resolver: node override > explicit language route > AUTO probe verdict > fallback,
+ * so the trace inspector exercises the same lanes as production.
+ */
+  function buildMockAsrTrace(node: PipelineNode, task: TaskRecord): AsrRouteTrace {
+    const override = node.asr_config && !(
+    node.asr_config.mode_override === null &&
+    node.asr_config.cloud_provider_id_override === null &&
+    node.asr_config.local_model_override === null
+  );
+    const fallbackRef = settings.asr_fallback_model_ref ?? null;
+    const langKey = normalizeRouteLangKey(task.source_language);
+    const route = langKey ? mockRoutes(settings)[langKey] : undefined;
+    const langParam = langKey ?? null;
+
+    if (override) {
+    const ref = node.asr_config?.local_model_override
+      ? `local:${node.asr_config.local_model_override}`
+      : node.asr_config?.cloud_provider_id_override
+        ? `cloud:${node.asr_config.cloud_provider_id_override}`
+        : fallbackRef;
+    return {
+      decision: 'node_override',
+      resolved_model_ref: ref,
+      engine_display: ref ?? 'unknown',
+      engine_path: '/mock/models/ggml-medium-q5_0.bin',
+      lang_param: langParam,
+      pre_lid_summary: langKey ? `explicit ${langKey}` : 'auto (no probe)',
+      degraded_reason: null,
+      samples: [],
+    };
+  }
+
+    if (route && route.enabled) {
+    const parsed = parseModelRef(route.model_ref);
+    const targetExists =
+      parsed?.kind === 'local'
+        ? mockPool(settings).some((model) => model.id === parsed.id)
+        : providers.asr_providers.some((provider) => provider.id === parsed?.id);
+    if (targetExists) {
+      return {
+        decision: 'language_route',
+        resolved_model_ref: route.model_ref,
+        engine_display: route.model_ref,
+        engine_path: parsed?.kind === 'local' ? '/mock/models/ggml-kotoba-whisper-bilingual-v1.bin' : 'https://api.groq.com/openai/v1',
+        lang_param: route.lock_detected_language ? langParam : null,
+        pre_lid_summary: langKey ? `explicit ${langKey}` : 'single ja p=0.96',
+        degraded_reason: null,
+        samples: langKey
+          ? []
+          : [
+              { position_label: '15%', start_ms: 9000, end_ms: 29000, detected_lang: 'ja', probability: 0.97, rms_dbfs: -18.4, shifted: false },
+              { position_label: '50%', start_ms: 30000, end_ms: 50000, detected_lang: 'ja', probability: 0.95, rms_dbfs: -17.9, shifted: false },
+              { position_label: '80%', start_ms: 48000, end_ms: 68000, detected_lang: 'ja', probability: 0.96, rms_dbfs: -18.1, shifted: true },
+            ],
+      };
+    }
+    return {
+      decision: 'degraded_fallback',
+      resolved_model_ref: fallbackRef,
+      engine_display: fallbackRef ?? 'unknown',
+      engine_path: '/mock/models/ggml-medium-q5_0.bin',
+      lang_param: langParam,
+      pre_lid_summary: langKey ? `explicit ${langKey}` : 'auto (no probe)',
+      degraded_reason: `${route.model_ref}: target unavailable`,
+      samples: [],
+    };
+  }
+
+  return {
+    decision: 'default_fallback',
+    resolved_model_ref: fallbackRef,
+    engine_display: fallbackRef ?? 'unknown',
+    engine_path: '/mock/models/ggml-medium-q5_0.bin',
+    lang_param: langParam,
+    pre_lid_summary: langKey ? `explicit ${langKey}` : 'auto (no probe)',
+    degraded_reason: null,
+    samples: [],
+  };
+}
+
+  const missingModelIds = new Set(
+    scenario ? MOCK_MISSING_MODEL_FILES_BY_SCENARIO[scenario] ?? [] : [],
+  );
   const mockDownloads = new Map<string, { cancelled: boolean; downloaded: number }>();
   const tasks = new Map<string, MockTaskState>();
   let nextTaskCounter = 3;
@@ -1915,6 +2227,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         output_cache_path: `/mock/cache/${task.id}/step_${i}_out.json`,
         log_summary: `Completed ${node.name}`,
         sanitized_error: null,
+        asr_trace: node.kind === 'asr' ? buildMockAsrTrace(node, task) : null,
         updated_at: nowIso(),
       };
       taskState.nodeRuns.push(record);
@@ -2050,6 +2363,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         output_cache_path: `/mock/cache/${id}/step_${idx}_out.json`,
         log_summary: `Completed ${node.name}`,
         sanitized_error: null,
+        asr_trace: node.kind === 'asr' ? buildMockAsrTrace(node, task) : null,
         updated_at: updatedAt,
       });
     });
@@ -2126,9 +2440,16 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       return paths.map((p) => buildSampleProbe(p));
     },
 
-    async estimateTaskCost(durationMs, snapshot) {
+    async estimateTaskCost(durationMs, snapshot, sourceLanguage) {
       validateSnapshot(snapshot);
-      return computePreRunSummary(durationMs, snapshot, settings, providers);
+      const scoped: AppSettings = {
+        ...settings,
+        // AUTO estimates against the fallback model; an explicit language may hit a route.
+        asr_language_routes: sourceLanguage
+          ? settings.asr_language_routes
+          : settings.asr_language_routes,
+      };
+      return computePreRunSummary(durationMs, snapshot, scoped, providers);
     },
 
     async createTasks(requests, batchName, autoStart) {
@@ -2576,7 +2897,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
     },
 
     async getEngineStatus(): Promise<EngineStatusDto> {
-      return buildMockEngineStatus(settings);
+      return buildMockEngineStatus(settings, missingModelIds);
     },
 
     async listDownloadableAssets(): Promise<DownloadableAssetDto[]> {
@@ -2631,7 +2952,27 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
 
       if (kind === 'whisper_model') {
         settings.local_asr.model_path = dest;
-        settings.local_asr.model_name = request.asset_id;
+        const officialTier = /^ggml-(base|small|medium|large-v3-turbo|large-v3)/.exec(
+          request.asset_id,
+        )?.[1];
+        settings.local_asr.model_name = officialTier ?? request.asset_id;
+        const poolId = `managed-${request.asset_id}`;
+        if (!mockPool(settings).some((model) => model.id === poolId)) {
+          settings.configured_local_models = [...mockPool(settings), {
+            id: poolId,
+            display_name: officialTier ?? request.asset_id,
+            file_name: `${request.asset_id}.bin`,
+            path: dest,
+            size_bytes: total,
+            source: 'managed',
+            quantization: /-q(\d+_\d+)$/.exec(request.asset_id)?.[1]?.toUpperCase() ?? 'GGML',
+            arch: 'multilingual',
+            official_tier: officialTier ?? null,
+          }];
+        }
+        if (!settings.asr_fallback_model_ref) {
+          settings.asr_fallback_model_ref = `local:${poolId}`;
+        }
       } else if (kind === 'ffmpeg') {
         settings.ffmpeg_path = dest;
         settings.ffprobe_path = dest.replace(/ffmpeg(\.exe)?$/, 'ffprobe$1');
@@ -2720,6 +3061,184 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
 
     async getCacheStats(): Promise<CacheStatsDto> {
       return computeMockCacheStats();
+    },
+
+    async deleteProvider(kind, providerId) {
+      if (kind === 'llm') {
+        providers.llm_providers = providers.llm_providers.filter((p) => p.id !== providerId);
+      } else {
+        providers.asr_providers = providers.asr_providers.filter((p) => p.id !== providerId);
+        const cloudRef = `cloud:${providerId}`;
+        if (settings.asr_fallback_model_ref === cloudRef) {
+          settings.asr_fallback_model_ref = null;
+        }
+        settings.asr_language_routes = Object.fromEntries(
+          Object.entries(mockRoutes(settings)).filter(
+            ([, route]) => route?.model_ref !== cloudRef,
+          ),
+        );
+      }
+      const key = providerFingerprintKey(kind, providerId);
+      if (mockFingerprints(settings)[key]) {
+        const next = { ...mockFingerprints(settings) };
+        delete next[key];
+        settings.verified_provider_fingerprints = next;
+      }
+      return null;
+    },
+
+    async getHardwareProfile() {
+      return {
+        detected: true,
+        tier_label: 'Apple M2 Pro · 16 GB RAM · Apple Silicon GPU (9 GB unified)',
+        cpu_model: 'Apple M2 Pro',
+        cpu_cores: 10,
+        gpu_summary: 'Apple Silicon GPU (9 GB unified)',
+        vram_mb: 9_830,
+        has_gpu_accel: true,
+        total_ram_mb: 16_384,
+        recommended_slot: 'balanced',
+      } satisfies HardwareProfileDto;
+    },
+
+    async refreshRemoteManifest() {
+      return buildMockAssetCatalog(settings);
+    },
+
+    async validateStorageDir(dirPath) {
+      const trimmed = dirPath.trim();
+      if (!trimmed.startsWith('/')) {
+        throw new CoreClientError({
+          error_code: 'storage_error',
+          params: { detail: 'storage directory must be an absolute path' },
+        });
+      }
+      return {
+        dir_path: trimmed,
+        exists: false,
+        writable: true,
+        free_bytes: 268_435_456_000,
+      } satisfies DirCheckDto;
+    },
+
+    async updateStorageDir(target, newDir) {
+      if (target === 'model') {
+        settings.model_download_dir = newDir;
+        settings.configured_local_models = mockPool(settings).map((model) => ({
+          ...model,
+          path: `${newDir}/${model.file_name}`,
+        }));
+        if (settings.local_asr.model_path) {
+          settings.local_asr.model_path = `${newDir}/${settings.local_asr.model_path.split('/').pop()}`;
+        }
+      } else if (target === 'cli') {
+        settings.whisper_cli_download_dir = newDir;
+      } else {
+        throw new CoreClientError({
+          error_code: 'invalid_workflow',
+          params: { detail: `unknown storage target '${target}'` },
+        });
+      }
+      return buildMockEngineStatus(settings, missingModelIds);
+    },
+
+    async inspectGgmlModel(filePath) {
+      if (!filePath.trim().toLowerCase().endsWith('.bin')) {
+        throw new CoreClientError({
+          error_code: 'invalid_workflow',
+          params: { detail: 'invalid GGML model header' },
+        });
+      }
+      const fileName = filePath.split('/').pop() ?? 'model.bin';
+      return {
+        magic: 1_734_838_636,
+        n_vocab: 51_865,
+        ftype: 8,
+        arch: 'multilingual',
+        quantization: 'Q5_0',
+        size_bytes: fileName.includes('medium') ? 539_201_632 : 59_746_816,
+      } satisfies GgmlHeaderInfo;
+    },
+
+    async importLocalWhisperModel(filePath, displayName) {
+      const fileName = filePath.split('/').pop() ?? 'model.bin';
+      const officialTier = /^ggml-(base|small|medium|large-v3-turbo|large-v3)/.exec(fileName)?.[1] ?? null;
+      const model: ConfiguredLocalModel = {
+        id: `imported-${fileName.replace(/\.bin$/, '')}`,
+        display_name: displayName?.trim() || officialTier || fileName.replace(/\.bin$/, ''),
+        file_name: fileName,
+        path: filePath,
+        size_bytes: 539_201_632,
+        source: 'imported',
+        quantization: 'Q5_0',
+        arch: 'multilingual',
+        official_tier: officialTier,
+      };
+      settings.configured_local_models = [
+        ...mockPool(settings).filter((existing) => existing.path !== filePath),
+        model,
+      ];
+      settings.local_asr.model_path = filePath;
+      settings.local_asr.model_name = officialTier ?? model.display_name;
+      if (!settings.asr_fallback_model_ref) {
+        settings.asr_fallback_model_ref = `local:${model.id}`;
+      }
+      return clone(model);
+    },
+
+    async downloadCustomWhisperUrl(url, displayName) {
+      if (!url.trim().toLowerCase().startsWith('https://')) {
+        throw new CoreClientError({
+          error_code: 'storage_error',
+          params: { detail: 'model url must use https://' },
+        });
+      }
+      const fileName = url.split('/').pop() ?? 'custom.bin';
+      return this.importLocalWhisperModel(`/mock/models/${fileName}`, displayName);
+    },
+
+    async deleteConfiguredLocalModel(modelId, deleteSourceFile) {
+      const index = mockPool(settings).findIndex((model) => model.id === modelId);
+      if (index < 0) {
+        throw new CoreClientError({
+          error_code: 'storage_error',
+          params: { detail: `configured model '${modelId}' was not found` },
+        });
+      }
+      settings.configured_local_models = mockPool(settings).filter(
+        (model) => model.id !== modelId,
+      );
+      const ref = `local:${modelId}`;
+      if (settings.asr_fallback_model_ref === ref) {
+        settings.asr_fallback_model_ref = null;
+      }
+      settings.asr_language_routes = Object.fromEntries(
+        Object.entries(mockRoutes(settings)).filter(([, route]) => route?.model_ref !== ref),
+      );
+      if (deleteSourceFile) {
+        missingModelIds.delete(modelId);
+      }
+      return buildMockEngineStatus(settings, missingModelIds);
+    },
+
+    async downloadDedicatedProbe() {
+      settings.dedicated_probe_model_path = '/mock/assets/probe/ggml-base-q5_1.bin';
+      return buildMockEngineStatus(settings, missingModelIds);
+    },
+
+    async deleteDedicatedProbe() {
+      settings.dedicated_probe_model_path = null;
+      return buildMockEngineStatus(settings, missingModelIds);
+    },
+
+    async revealInFileManager(path) {
+      if (!path.trim().startsWith('/mock/')) {
+        throw new CoreClientError({
+          error_code: 'invalid_workflow',
+          params: { detail: `path '${path}' is outside the managed assets directories` },
+        });
+      }
+      return null;
     },
 
     async clearCache(taskId) {

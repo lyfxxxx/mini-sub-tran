@@ -5,10 +5,14 @@ import type {
   AppSettings,
   AsrProviderDto,
   CacheStatsDto,
+  ConfiguredLocalModel,
+  DirCheckDto,
   DownloadableAssetDto,
   DownloadPhase,
   DownloadProgressEvent,
   EngineStatusDto,
+  GgmlHeaderInfo,
+  HardwareProfileDto,
   ImportAssetResultDto,
   LlmProviderDto,
   NetworkRegionDto,
@@ -26,8 +30,12 @@ import { useAppStore } from '@/stores/useAppStore';
 import {
   computeProviderFingerprint,
   evaluateReadiness,
+  fallbackModelRef,
+  languageRoutes,
+  localModels,
   normalizeBaseUrl,
   normalizeProxyUrl,
+  parseModelRef,
   providerFingerprintKey,
   type ReadinessSnapshot,
 } from '@/utils/readiness';
@@ -80,6 +88,14 @@ export function defaultSettingsFallback(): AppSettings {
     onboarding_completed: false,
     llm_skip_mode: false,
     verified_provider_fingerprints: {},
+    asr_routing_migrated: true,
+    whisper_cli_download_dir: null,
+    model_download_dir: null,
+    dedicated_probe_model_path: null,
+    configured_local_models: [],
+    asr_fallback_model_ref: null,
+    asr_auto_pre_detect: true,
+    asr_language_routes: {},
   };
 }
 
@@ -95,6 +111,7 @@ export const useConfigStore = defineStore('config', () => {
   const downloadCatalog = ref<DownloadableAssetDto[]>([]);
   const activeDownloads = ref<Record<string, DownloadState>>({});
   const networkRegion = ref<NetworkRegionDto | null>(null);
+  const hardwareProfile = ref<HardwareProfileDto | null>(null);
   const testingProviderIds = ref<Record<string, boolean>>({});
   const providerTestErrors = ref<Record<string, string>>({});
   const loading = ref(false);
@@ -189,6 +206,12 @@ export const useConfigStore = defineStore('config', () => {
     await loadProviders();
   }
 
+  /** Deletes a provider and reloads settings (its fallback/route references are cleaned backend-side). */
+  async function deleteProvider(kind: 'llm' | 'asr', providerId: string): Promise<void> {
+    await apiClient.deleteProvider(kind, providerId);
+    await Promise.all([loadProviders(), loadSettings()]);
+  }
+
   async function testProviderConnection(
     request: TestProviderRequest,
   ): Promise<ProviderTestResult> {
@@ -198,6 +221,124 @@ export const useConfigStore = defineStore('config', () => {
   async function refreshEngineStatus(): Promise<EngineStatusDto> {
     engineStatus.value = await apiClient.getEngineStatus();
     return engineStatus.value;
+  }
+
+  /** Loads (and caches) the CPU/RAM/GPU probe used for model recommendations. */
+  async function loadHardwareProfile(): Promise<HardwareProfileDto> {
+    if (hardwareProfile.value) {
+      return hardwareProfile.value;
+    }
+    hardwareProfile.value = await apiClient.getHardwareProfile();
+    return hardwareProfile.value;
+  }
+
+  /** Silently refreshes the remote manifest and returns the updated download catalog. */
+  async function refreshRemoteManifest(force = false): Promise<DownloadableAssetDto[]> {
+    downloadCatalog.value = await apiClient.refreshRemoteManifest(force);
+    return downloadCatalog.value;
+  }
+
+  async function validateStorageDir(dirPath: string): Promise<DirCheckDto> {
+    return apiClient.validateStorageDir(dirPath);
+  }
+
+  async function updateStorageDir(
+    target: 'model' | 'cli',
+    newDir: string,
+    migrateExisting: boolean,
+  ): Promise<EngineStatusDto> {
+    engineStatus.value = await apiClient.updateStorageDir(target, newDir, migrateExisting);
+    await loadSettings();
+    return engineStatus.value;
+  }
+
+  async function inspectGgmlModel(filePath: string): Promise<GgmlHeaderInfo> {
+    return apiClient.inspectGgmlModel(filePath);
+  }
+
+  /** Imports a `.bin` into the pool and refreshes settings + engine status. */
+  async function importLocalWhisperModel(
+    filePath: string,
+    displayName: string | null = null,
+  ): Promise<ConfiguredLocalModel> {
+    const model = await apiClient.importLocalWhisperModel(filePath, displayName);
+    await Promise.all([loadSettings(), refreshEngineStatus()]);
+    return model;
+  }
+
+  async function downloadCustomWhisperUrl(
+    url: string,
+    displayName: string | null = null,
+  ): Promise<ConfiguredLocalModel> {
+    const model = await apiClient.downloadCustomWhisperUrl(url, displayName);
+    await Promise.all([loadSettings(), refreshEngineStatus()]);
+    return model;
+  }
+
+  async function deleteConfiguredLocalModel(
+    modelId: string,
+    deleteSourceFile: boolean,
+  ): Promise<EngineStatusDto> {
+    engineStatus.value = await apiClient.deleteConfiguredLocalModel(modelId, deleteSourceFile);
+    await loadSettings();
+    return engineStatus.value;
+  }
+
+  async function downloadDedicatedProbe(): Promise<EngineStatusDto> {
+    engineStatus.value = await apiClient.downloadDedicatedProbe();
+    await loadSettings();
+    return engineStatus.value;
+  }
+
+  async function deleteDedicatedProbe(): Promise<EngineStatusDto> {
+    engineStatus.value = await apiClient.deleteDedicatedProbe();
+    await loadSettings();
+    return engineStatus.value;
+  }
+
+  async function revealInFileManager(path: string): Promise<void> {
+    await apiClient.revealInFileManager(path);
+  }
+
+  /** Sets/clears the mandatory fallback model reference. */
+  async function setAsrFallbackModelRef(modelRef: string | null): Promise<void> {
+    await patchSettings({ asr_fallback_model_ref: modelRef });
+  }
+
+  /** Creates/updates one language route (key is already normalized to `zh`/`ja`/…). */
+  async function upsertAsrLanguageRoute(
+    lang: string,
+    patch: Partial<{ model_ref: string; lock_detected_language: boolean; enabled: boolean }>,
+  ): Promise<void> {
+    const routes = { ...languageRoutes(settings.value) };
+    const current = routes[lang] ?? {
+      model_ref: '',
+      lock_detected_language: true,
+      enabled: true,
+    };
+    routes[lang] = { ...current, ...patch };
+    await patchSettings({ asr_language_routes: routes });
+  }
+
+  async function removeAsrLanguageRoute(lang: string): Promise<void> {
+    const routes = { ...languageRoutes(settings.value) };
+    delete routes[lang];
+    await patchSettings({ asr_language_routes: routes });
+  }
+
+  async function setAsrAutoPreDetect(enabled: boolean): Promise<void> {
+    await patchSettings({ asr_auto_pre_detect: enabled });
+  }
+
+  /** Clears the stored verification of one provider (used after editing credentials). */
+  async function clearProviderVerification(kind: 'asr' | 'llm', providerId: string): Promise<void> {
+    const key = providerFingerprintKey(kind, providerId);
+    const fingerprints = { ...(settings.value.verified_provider_fingerprints ?? {}) };
+    if (!fingerprints[key]) {
+      return;
+    }
+    delete fingerprints[key];
+    await patchSettings({ verified_provider_fingerprints: fingerprints });
   }
 
   async function loadDownloadCatalog(): Promise<DownloadableAssetDto[]> {
@@ -455,26 +596,38 @@ export const useConfigStore = defineStore('config', () => {
     return llmProviders.value.find((p) => p.id === providerId)?.api_key_fingerprint ?? null;
   }
 
-  /** Re-probes every configured cloud provider (gate card / summary "re-check all"). */
+  /** Re-probes every cloud ASR target the routing layer can actually reach. */
   async function verifyAllConfiguredCloud(): Promise<void> {
     const probes: Promise<unknown>[] = [];
 
-    if (settings.value.active_asr_mode === 'cloud' && settings.value.active_cloud_asr_id) {
-      const provider = asrProviders.value.find(
-        (p) => p.id === settings.value.active_cloud_asr_id,
-      );
-      if (provider?.has_api_key) {
-        probes.push(
-          testAndPersistProvider({
-            kind: 'asr',
-            provider_id: provider.id,
-            base_url: provider.base_url,
-            model: provider.model,
-            api_key: null,
-            supports_thinking: null,
-          }).catch(() => undefined),
-        );
+    // The fallback model plus every enabled language route: both can be billed.
+    const cloudIds = new Set<string>();
+    const fallback = parseModelRef(fallbackModelRef(settings.value));
+    if (fallback?.kind === 'cloud') {
+      cloudIds.add(fallback.id);
+    }
+    for (const route of Object.values(languageRoutes(settings.value))) {
+      const parsed = parseModelRef(route?.model_ref);
+      if (parsed?.kind === 'cloud') {
+        cloudIds.add(parsed.id);
       }
+    }
+
+    for (const id of cloudIds) {
+      const provider = asrProviders.value.find((p) => p.id === id && p.enabled);
+      if (!provider?.has_api_key) {
+        continue;
+      }
+      probes.push(
+        testAndPersistProvider({
+          kind: 'asr',
+          provider_id: provider.id,
+          base_url: provider.base_url,
+          model: provider.model,
+          api_key: null,
+          supports_thinking: null,
+        }).catch(() => undefined),
+      );
     }
 
     if (!settings.value.llm_skip_mode) {
@@ -555,6 +708,7 @@ export const useConfigStore = defineStore('config', () => {
       }
 
       void detectRegion();
+      void loadHardwareProfile().catch(() => undefined);
 
       const appStore = useAppStore();
       const state = readiness.value;
@@ -626,6 +780,7 @@ export const useConfigStore = defineStore('config', () => {
     downloadCatalog,
     activeDownloads,
     networkRegion,
+    hardwareProfile,
     testingProviderIds,
     providerTestErrors,
     loading,
@@ -642,11 +797,28 @@ export const useConfigStore = defineStore('config', () => {
     saveStyleTemplate,
     loadProviders,
     saveProvider,
+    deleteProvider,
     testProviderConnection,
     testAndPersistProvider,
     confirmProviderVerified,
     verifyAllConfiguredCloud,
     refreshEngineStatus,
+    loadHardwareProfile,
+    refreshRemoteManifest,
+    validateStorageDir,
+    updateStorageDir,
+    inspectGgmlModel,
+    importLocalWhisperModel,
+    downloadCustomWhisperUrl,
+    deleteConfiguredLocalModel,
+    downloadDedicatedProbe,
+    deleteDedicatedProbe,
+    revealInFileManager,
+    setAsrFallbackModelRef,
+    upsertAsrLanguageRoute,
+    removeAsrLanguageRoute,
+    setAsrAutoPreDetect,
+    clearProviderVerification,
     loadDownloadCatalog,
     startAssetDownload,
     pauseAssetDownload,

@@ -1,6 +1,8 @@
 import type {
   AppSettings,
+  AsrLanguageRoute,
   AsrProviderDto,
+  ConfiguredLocalModel,
   EngineStatusDto,
   LlmProviderDto,
   ProvidersDto,
@@ -139,16 +141,278 @@ function evaluateEngines(engineStatus: EngineStatusDto | null): ReadinessItem {
   };
 }
 
-function activeAsrProvider(
+/** Explicit local model pool (`configured_local_models` is serde-defaulted, hence optional). */
+export function localModels(settings: AppSettings): ConfiguredLocalModel[] {
+  return settings.configured_local_models ?? [];
+}
+
+/** Enabled/disabled per-language routes keyed by the normalized language key. */
+export function languageRoutes(settings: AppSettings): Record<string, AsrLanguageRoute> {
+  return (settings.asr_language_routes ?? {}) as Record<string, AsrLanguageRoute>;
+}
+
+/** Stored verification fingerprints (serde-defaulted). */
+export function verifiedFingerprints(
   settings: AppSettings,
-  asrProviders: AsrProviderDto[],
-): AsrProviderDto | null {
-  const enabled = asrProviders.filter((provider) => provider.enabled);
-  const activeId = settings.active_cloud_asr_id?.trim();
-  if (activeId) {
-    return enabled.find((provider) => provider.id === activeId) ?? null;
+): NonNullable<AppSettings['verified_provider_fingerprints']> {
+  return settings.verified_provider_fingerprints ?? {};
+}
+
+/** Mandatory fallback model reference (`local:<id>` | `cloud:<provider>`), or `null`. */
+export function fallbackModelRef(settings: AppSettings): string | null {
+  const raw = settings.asr_fallback_model_ref?.trim();
+  return raw ? raw : null;
+}
+
+export function autoPreDetectEnabled(settings: AppSettings): boolean {
+  return settings.asr_auto_pre_detect ?? true;
+}
+
+/** Parsed `"local:<id>"` / `"cloud:<provider_id>"` reference. */
+export interface ModelRef {
+  kind: 'local' | 'cloud';
+  id: string;
+}
+
+export function parseModelRef(ref: string | null | undefined): ModelRef | null {
+  const raw = (ref ?? '').trim();
+  if (!raw) {
+    return null;
   }
-  return enabled.length === 1 ? enabled[0] : null;
+  const separator = raw.indexOf(':');
+  if (separator <= 0) {
+    return null;
+  }
+  const kind = raw.slice(0, separator);
+  const id = raw.slice(separator + 1).trim();
+  if (!id || (kind !== 'local' && kind !== 'cloud')) {
+    return null;
+  }
+  return { kind, id };
+}
+
+/** Normalizes `zh-CN` → `zh`, `auto` → `null`, matching the Rust route keys. */
+export function normalizeRouteLangKey(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'auto') {
+    return null;
+  }
+  const base = trimmed.replace(/_/g, '-').split('-')[0].toLowerCase();
+  return base || null;
+}
+
+/** AUTO probe status for the "language probe" row. */
+export interface ProbeStatus {
+  /** `true` when an official lightweight multilingual model can act as the probe. */
+  available: boolean;
+  /** Reused official model id when the probe shares the model pool. */
+  reuseModelId: string | null;
+  /** Dedicated probe download path when no pool model qualifies. */
+  dedicatedPath: string | null;
+  /** `true` when `whisper-cli` is missing, so the probe cannot run at all. */
+  blockedByMissingCli: boolean;
+}
+
+export function getProbeStatus(
+  settings: AppSettings,
+  engineStatus: EngineStatusDto | null,
+): ProbeStatus {
+  const candidates = localModels(settings)
+    .filter(
+      (model) =>
+        model.arch === 'multilingual' &&
+        (model.official_tier === 'base' || model.official_tier === 'small') &&
+        (engineStatus?.local_model_file_exists?.[model.id] ?? true),
+    )
+    .sort((a, b) => a.size_bytes - b.size_bytes);
+  const blockedByMissingCli = !engineStatus?.whisper_bin_available;
+  if (blockedByMissingCli) {
+    return { available: false, reuseModelId: null, dedicatedPath: null, blockedByMissingCli };
+  }
+  if (candidates.length > 0) {
+    return {
+      available: true,
+      reuseModelId: candidates[0].id,
+      dedicatedPath: null,
+      blockedByMissingCli: false,
+    };
+  }
+  return {
+    available: Boolean(engineStatus?.dedicated_probe_available),
+    reuseModelId: null,
+    dedicatedPath: engineStatus?.dedicated_probe_path ?? null,
+    blockedByMissingCli: false,
+  };
+}
+
+/** Everything the model pool binds to a reference, used for delete warnings and row badges. */
+export interface ModelBindings {
+  fallbackModelRef: string | null;
+  routeLanguages: string[];
+}
+
+export function getModelBindings(settings: AppSettings, modelRef: string): ModelBindings {
+  const routeLanguages = Object.entries(languageRoutes(settings))
+    .filter(([, route]) => route?.model_ref === modelRef)
+    .map(([lang]) => lang);
+  return {
+    fallbackModelRef: fallbackModelRef(settings) === modelRef ? modelRef : null,
+    routeLanguages,
+  };
+}
+
+/** Health of one language rule: non-blocking, degrades to the fallback model at runtime. */
+export interface RuleHealth {
+  lang: string;
+  status: 'ok' | 'degraded';
+  reason?: string;
+}
+
+export function getRuleHealth(
+  settings: AppSettings,
+  providers: ProvidersDto,
+  engineStatus: EngineStatusDto | null,
+): RuleHealth[] {
+  const out: RuleHealth[] = [];
+  for (const [lang, route] of Object.entries(languageRoutes(settings))) {
+    if (!route || !route.enabled) {
+      continue;
+    }
+    const parsed = parseModelRef(route.model_ref);
+    if (!parsed) {
+      out.push({ lang, status: 'degraded', reason: 'invalidRef' });
+      continue;
+    }
+    if (parsed.kind === 'local') {
+      const model = localModels(settings).find((item) => item.id === parsed.id);
+      if (!model) {
+        out.push({ lang, status: 'degraded', reason: 'modelMissing' });
+        continue;
+      }
+      if (!engineStatus?.whisper_bin_available) {
+        out.push({ lang, status: 'degraded', reason: 'cliMissing' });
+        continue;
+      }
+      if (engineStatus?.local_model_file_exists?.[model.id] === false) {
+        out.push({ lang, status: 'degraded', reason: 'fileMissing' });
+        continue;
+      }
+      out.push({ lang, status: 'ok' });
+      continue;
+    }
+    const provider = providers.asr_providers.find((item) => item.id === parsed.id);
+    if (!provider || !provider.enabled) {
+      out.push({ lang, status: 'degraded', reason: 'providerMissing' });
+      continue;
+    }
+    out.push({ lang, status: 'ok' });
+  }
+  return out;
+}
+
+/** Three-layer routing preview for the ASR step subtitle and the routing card. */
+export interface AsrRoutePreview {
+  decision: 'nodeOverride' | 'languageRoute' | 'mixedFallback' | 'degradedFallback' | 'defaultFallback';
+  modelRef: string | null;
+  /** Forwarded `-l` value; `null` means AUTO. */
+  langParam: string | null;
+  engineLabel: string;
+  degradedReason?: string;
+}
+
+function modelLabel(
+  modelRef: ModelRef | null,
+  settings: AppSettings,
+  providers: ProvidersDto,
+): string {
+  if (!modelRef) {
+    return '';
+  }
+  if (modelRef.kind === 'local') {
+    const model = localModels(settings).find((item) => item.id === modelRef.id);
+    return model ? `whisper.cpp (${model.display_name})` : `whisper.cpp (${modelRef.id})`;
+  }
+  const provider = providers.asr_providers.find((item) => item.id === modelRef.id);
+  return provider ? `${provider.name} (${provider.model})` : modelRef.id;
+}
+
+/**
+ * Previews which engine an ASR step will use without running it.
+ *
+ * Mirrors the Rust resolver: a node override wins, an explicit language may hit a route, AUTO is
+ * shown as "probe pending" unless the caller already knows the detected language, and everything
+ * else falls back to the mandatory model.
+ */
+export function resolvePreviewAsrRoute(
+  settings: AppSettings,
+  providers: ProvidersDto,
+  engineStatus: EngineStatusDto | null,
+  sourceLanguage: string | null | undefined,
+  nodeOverrideRef?: string | null,
+): AsrRoutePreview {
+  const fallback = fallbackModelRef(settings);
+  const fallbackParsed = parseModelRef(fallback);
+
+  if (nodeOverrideRef?.trim()) {
+    const parsed = parseModelRef(nodeOverrideRef);
+    return {
+      decision: 'nodeOverride',
+      modelRef: nodeOverrideRef.trim(),
+      langParam: normalizeRouteLangKey(sourceLanguage),
+      engineLabel: modelLabel(parsed, settings, providers),
+    };
+  }
+
+  const lang = normalizeRouteLangKey(sourceLanguage);
+  if (lang) {
+    const route = languageRoutes(settings)[lang];
+    if (route && route.enabled) {
+      const parsed = parseModelRef(route.model_ref);
+      const health = getRuleHealth(settings, providers, engineStatus).find(
+        (item) => item.lang === lang,
+      );
+      if (health?.status === 'degraded') {
+        return {
+          decision: 'degradedFallback',
+          modelRef: fallback,
+          langParam: lang,
+          engineLabel: modelLabel(fallbackParsed, settings, providers),
+          degradedReason: health.reason,
+        };
+      }
+      return {
+        decision: 'languageRoute',
+        modelRef: route.model_ref,
+        // Mirror the Rust resolver: `lock_detected_language` only governs the AUTO Pre-LID
+        // lane, an explicitly declared language is always forwarded.
+        langParam: lang,
+        engineLabel: modelLabel(parsed, settings, providers),
+      };
+    }
+    return {
+      decision: 'defaultFallback',
+      modelRef: fallback,
+      langParam: lang,
+      engineLabel: modelLabel(fallbackParsed, settings, providers),
+    };
+  }
+
+  const probe = getProbeStatus(settings, engineStatus);
+  const hasRoutes = Object.values(languageRoutes(settings)).some((route) => route?.enabled);
+  if (autoPreDetectEnabled(settings) && hasRoutes && probe.available) {
+    return {
+      decision: 'mixedFallback',
+      modelRef: fallback,
+      langParam: null,
+      engineLabel: modelLabel(fallbackParsed, settings, providers),
+    };
+  }
+  return {
+    decision: 'defaultFallback',
+    modelRef: fallback,
+    langParam: null,
+    engineLabel: modelLabel(fallbackParsed, settings, providers),
+  };
 }
 
 function activeLlmProvider(
@@ -254,7 +518,7 @@ function evaluateCloudProvider(params: CloudReadinessParams): ReadinessItem {
     draftApiKey: '',
     proxyUrl: params.settings.proxy_url,
   });
-  const verified = params.settings.verified_provider_fingerprints?.[storageKey];
+  const verified = verifiedFingerprints(params.settings)[storageKey];
   if (verified && verified.fingerprint === fingerprint) {
     return {
       dimension,
@@ -296,32 +560,73 @@ export function evaluateReadiness(input: ReadinessInput): ReadinessSnapshot {
 
   const engines = evaluateEngines(engineStatus);
 
+  // `readiness.asr` is decided by the mandatory fallback model alone: a broken per-language rule
+  // must never block the whole workspace (it degrades at runtime instead).
+  const asrRef = fallbackModelRef(settings);
+  const asrParsed = parseModelRef(asrRef);
   let asr: ReadinessItem;
-  if (settings.active_asr_mode === 'local') {
-    const whisperReady = Boolean(engineStatus?.whisper_bin_available);
-    const modelReady = Boolean(engineStatus?.whisper_model_available);
-    asr =
-      whisperReady && modelReady
-        ? {
-            dimension: 'asr',
-            status: 'ready',
-            reason: 'asrLocalReady',
-            params: { model: engineStatus?.whisper_model_name ?? settings.local_asr.model_name },
-            targetTab: 'asr',
-          }
-        : {
-            dimension: 'asr',
-            status: 'missing',
-            reason: 'asrLocalMissing',
-            params: {
-              items: [!whisperReady ? 'whisper-cli' : null, !modelReady ? 'model' : null]
-                .filter(Boolean)
-                .join(', '),
-            },
-            targetTab: 'asr',
-          };
+  if (!asrRef) {
+    asr = {
+      dimension: 'asr',
+      status: 'missing',
+      reason: 'asrNoFallback',
+      targetTab: 'asr',
+    };
+  } else if (!asrParsed) {
+    asr = {
+      dimension: 'asr',
+      status: 'missing',
+      reason: 'asrInvalidRef',
+      params: { ref: asrRef },
+      targetTab: 'asr',
+    };
+  } else if (asrParsed.kind === 'local') {
+    const model = localModels(settings).find((item) => item.id === asrParsed.id);
+    if (!engineStatus) {
+      asr = {
+        dimension: 'asr',
+        status: 'checking',
+        reason: 'detecting',
+        targetTab: 'asr',
+      };
+    } else if (!model) {
+      asr = {
+        dimension: 'asr',
+        status: 'missing',
+        reason: 'asrFallbackUnavailable',
+        params: { ref: asrRef },
+        targetTab: 'asr',
+      };
+    } else if (!engineStatus.whisper_bin_available) {
+      asr = {
+        dimension: 'asr',
+        status: 'missing',
+        reason: 'asrMissingCli',
+        params: { model: model.display_name },
+        targetTab: 'asr',
+      };
+    } else if (engineStatus.local_model_file_exists?.[model.id] === false) {
+      asr = {
+        dimension: 'asr',
+        status: 'missing',
+        reason: 'asrModelFileMissing',
+        params: { model: model.display_name },
+        targetTab: 'asr',
+      };
+    } else {
+      asr = {
+        dimension: 'asr',
+        status: 'ready',
+        reason: 'asrLocalReady',
+        params: { model: model.display_name },
+        targetTab: 'asr',
+      };
+    }
   } else {
-    const provider = activeAsrProvider(settings, providers.asr_providers);
+    const provider =
+      providers.asr_providers.find(
+        (item) => item.id === asrParsed.id && item.enabled,
+      ) ?? null;
     asr = evaluateCloudProvider({
       dimension: 'asr',
       kind: 'asr',
