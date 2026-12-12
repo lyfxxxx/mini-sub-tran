@@ -1,6 +1,7 @@
+use crate::asr::normalize_route_lang_key;
 use crate::models::{
-    AsrNodeConfig, ExecutionStrategy, LlmNodeConfig, NodeKind, PipelineNode, TransformIoMode,
-    WorkflowSnapshot,
+    AppSettings, AsrNodeConfig, ExecutionStrategy, LlmNodeConfig, NodeKind, PipelineNode,
+    TransformIoMode, WorkflowSnapshot,
 };
 use crate::sha256_hex;
 
@@ -11,6 +12,28 @@ pub fn compute_node_config_hash(
     source_lang: Option<&str>,
     target_lang: &str,
     audio_track_index: usize,
+) -> String {
+    compute_node_config_hash_with_asr_routing(
+        node,
+        global_context,
+        source_lang,
+        target_lang,
+        audio_track_index,
+        None,
+    )
+}
+
+/// Same as [`compute_node_config_hash`] but folds the global ASR routing signature into the ASR key.
+///
+/// The five-argument variant stays byte-identical (used by the pure `compute_invalidated_from`), so
+/// only the runner opts in. Passing `None` reproduces the legacy digest exactly.
+pub fn compute_node_config_hash_with_asr_routing(
+    node: &PipelineNode,
+    global_context: Option<&str>,
+    source_lang: Option<&str>,
+    target_lang: &str,
+    audio_track_index: usize,
+    asr_routing_sig: Option<&str>,
 ) -> String {
     let mut payload = String::with_capacity(256);
     payload.push_str("v1|id=");
@@ -32,6 +55,12 @@ pub fn compute_node_config_hash(
             // A node-level ASR override changes the engine/model that produces the transcript, so
             // switching it must invalidate the cached step instead of reusing stale cues.
             append_asr_config(&mut payload, node.asr_config.as_ref());
+            // Only opt-in callers append the routing signature, keeping the legacy digest stable so
+            // an upgrade does not invalidate every cached transcript.
+            if let Some(sig) = asr_routing_sig {
+                payload.push_str("|asr_routing=");
+                append_len_prefixed(&mut payload, sig);
+            }
         }
         NodeKind::SmartSplit | NodeKind::LlmTransform => {
             payload.push_str("|target_lang=");
@@ -49,6 +78,93 @@ pub fn compute_node_config_hash(
     }
 
     sha256_hex(payload.as_bytes())
+}
+
+/// Computes the cache-key signature of the *global* ASR routing state for one step.
+///
+/// Rules (so unrelated edits never re-bill a cached transcript):
+/// - a non-noop node override owns the hash entirely → `None` (already covered by the node config);
+/// - explicit source language → fallback ref + that language's route only;
+/// - `AUTO` → fallback ref + `asr_auto_pre_detect` + every enabled route, order-independent.
+pub fn compute_asr_routing_signature(
+    settings: &AppSettings,
+    node_override: Option<&AsrNodeConfig>,
+    source_lang: Option<&str>,
+) -> Option<String> {
+    if node_override.is_some_and(|cfg| !cfg.is_noop()) {
+        return None;
+    }
+
+    let fallback = settings
+        .asr_fallback_model_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+
+    // Nothing configured means nothing to scope: keep the legacy digest so pre-routing caches stay
+    // valid (such a task fails fast at routing time anyway).
+    let has_enabled_route = settings
+        .asr_language_routes
+        .values()
+        .any(|route| route.enabled && !route.model_ref.trim().is_empty());
+    if fallback == "none" && !has_enabled_route {
+        return None;
+    }
+
+    let mut payload = String::with_capacity(128);
+    payload.push_str("routing|fallback=");
+    append_len_prefixed(&mut payload, fallback);
+
+    match normalize_route_lang_key(source_lang) {
+        Some(lang) => {
+            payload.push_str("|lang=");
+            append_len_prefixed(&mut payload, &lang);
+            payload.push_str("|route=");
+            match settings.asr_language_routes.get(&lang) {
+                Some(route) if route.enabled => {
+                    append_len_prefixed(&mut payload, route.model_ref.trim());
+                    payload.push('|');
+                    payload.push(if route.lock_detected_language {
+                        '1'
+                    } else {
+                        '0'
+                    });
+                }
+                _ => payload.push_str("none"),
+            }
+        }
+        None => {
+            payload.push_str("|auto=");
+            payload.push(if settings.asr_auto_pre_detect {
+                '1'
+            } else {
+                '0'
+            });
+            payload.push_str("|routes=");
+            let mut routes: Vec<(&String, &crate::models::AsrLanguageRoute)> = settings
+                .asr_language_routes
+                .iter()
+                .filter(|(_, route)| route.enabled)
+                .collect();
+            routes.sort_by(|a, b| a.0.cmp(b.0));
+            payload.push_str(&routes.len().to_string());
+            for (lang, route) in routes {
+                payload.push(';');
+                append_len_prefixed(&mut payload, lang);
+                payload.push(',');
+                append_len_prefixed(&mut payload, route.model_ref.trim());
+                payload.push(',');
+                payload.push(if route.lock_detected_language {
+                    '1'
+                } else {
+                    '0'
+                });
+            }
+        }
+    }
+
+    Some(sha256_hex(payload.as_bytes()))
 }
 
 /// Compares `old` and `new` snapshots in order and returns the earliest invalidated step index,
@@ -371,5 +487,131 @@ mod tests {
             local_model_override: None,
         });
         assert_eq!(compute_invalidated_from(&pinned, &switched, None), Some(1));
+    }
+
+    #[test]
+    fn asr_routing_signature_scopes_cache_invalidation() {
+        use crate::models::{AppSettings, AsrLanguageRoute, AsrMode};
+        use std::collections::BTreeMap;
+
+        let route = |model_ref: &str| AsrLanguageRoute {
+            model_ref: model_ref.to_string(),
+            lock_detected_language: true,
+            enabled: true,
+        };
+
+        let mut settings = AppSettings {
+            asr_fallback_model_ref: Some("local:medium-1".to_string()),
+            ..AppSettings::default()
+        };
+        settings.asr_language_routes = BTreeMap::from([("ja".to_string(), route("local:kotoba"))]);
+
+        // Explicit English ignores the Japanese route entirely.
+        let en = compute_asr_routing_signature(&settings, None, Some("en-US")).unwrap();
+        let mut ja_route_changed = settings.clone();
+        ja_route_changed
+            .asr_language_routes
+            .insert("ja".to_string(), route("cloud:groq"));
+        assert_eq!(
+            en,
+            compute_asr_routing_signature(&ja_route_changed, None, Some("en")).unwrap(),
+            "changing the ja route must not invalidate an explicit English transcript"
+        );
+
+        // Explicit Japanese does depend on that route.
+        let ja = compute_asr_routing_signature(&settings, None, Some("ja-JP")).unwrap();
+        assert_ne!(
+            ja,
+            compute_asr_routing_signature(&ja_route_changed, None, Some("ja")).unwrap()
+        );
+
+        // AUTO folds in every enabled route plus the pre-detect toggle.
+        let auto = compute_asr_routing_signature(&settings, None, None).unwrap();
+        let mut disabled_probe = settings.clone();
+        disabled_probe.asr_auto_pre_detect = false;
+        assert_ne!(
+            auto,
+            compute_asr_routing_signature(&disabled_probe, None, None).unwrap()
+        );
+
+        let mut no_routes = settings.clone();
+        no_routes.asr_language_routes.clear();
+        assert_ne!(
+            auto,
+            compute_asr_routing_signature(&no_routes, None, None).unwrap()
+        );
+
+        // Disabled routes never participate.
+        let mut disabled_route = settings.clone();
+        disabled_route
+            .asr_language_routes
+            .get_mut("ja")
+            .unwrap()
+            .enabled = false;
+        assert_ne!(
+            auto,
+            compute_asr_routing_signature(&disabled_route, None, None).unwrap()
+        );
+
+        // A node override owns the hash, so the global signature is dropped.
+        let override_cfg = AsrNodeConfig {
+            mode_override: Some(AsrMode::Cloud),
+            cloud_provider_id_override: Some("groq".to_string()),
+            local_model_override: None,
+        };
+        assert_eq!(
+            compute_asr_routing_signature(&settings, Some(&override_cfg), Some("ja")),
+            None
+        );
+        assert!(compute_asr_routing_signature(
+            &settings,
+            Some(&AsrNodeConfig::default()),
+            Some("ja")
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn routing_signature_is_appended_only_for_opt_in_hashes() {
+        use crate::models::{AppSettings, AsrLanguageRoute};
+        use std::collections::BTreeMap;
+
+        let mut settings = AppSettings {
+            asr_fallback_model_ref: Some("local:medium-1".to_string()),
+            ..AppSettings::default()
+        };
+        settings.asr_language_routes = BTreeMap::from([(
+            "ja".to_string(),
+            AsrLanguageRoute {
+                model_ref: "local:base-1".to_string(),
+                lock_detected_language: true,
+                enabled: true,
+            },
+        )]);
+        let sig = compute_asr_routing_signature(&settings, None, Some("ja")).unwrap();
+
+        let asr = PipelineNode::asr_default();
+        let legacy = compute_node_config_hash(&asr, None, Some("ja"), "zh-CN", 0);
+        assert_eq!(
+            legacy,
+            compute_node_config_hash_with_asr_routing(&asr, None, Some("ja"), "zh-CN", 0, None),
+            "the 5-arg digest must stay byte-identical for cached steps"
+        );
+        let routed = compute_node_config_hash_with_asr_routing(
+            &asr,
+            None,
+            Some("ja"),
+            "zh-CN",
+            0,
+            Some(&sig),
+        );
+        assert_ne!(legacy, routed);
+
+        // Non-ASR nodes are never affected by routing changes.
+        let extract = PipelineNode::extract_audio_default();
+        assert_eq!(
+            compute_node_config_hash(&extract, None, None, "", 0),
+            compute_node_config_hash_with_asr_routing(&extract, None, None, "", 0, Some(&sig))
+        );
     }
 }

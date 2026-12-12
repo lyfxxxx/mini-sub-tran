@@ -3,7 +3,7 @@ pub mod db;
 pub mod secrets;
 
 pub use cache::TaskCacheStore;
-pub use db::{AppDatabase, TaskHistoryItem};
+pub use db::{migrate_legacy_asr_settings_if_needed, AppDatabase, TaskHistoryItem};
 pub use secrets::{FileSecretStore, InMemorySecretStore, SecretStore};
 
 use crate::error::{sanitize_secret_text, CoreError, CoreResult};

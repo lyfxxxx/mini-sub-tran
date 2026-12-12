@@ -9,12 +9,56 @@ import { defaultSettingsFallback } from '@/stores/useConfigStore';
 import {
   computeProviderFingerprint,
   evaluateReadiness,
+  getProbeStatus,
+  getRuleHealth,
+  isCloudAsrProviderVerified,
   providerFingerprintKey,
+  resolvePreviewAsrRoute,
   type ReadinessInput,
 } from '@/utils/readiness';
 
+const LOCAL_MEDIUM = {
+  id: 'local-medium',
+  display_name: 'medium',
+  file_name: 'ggml-medium-q5_0.bin',
+  path: '/models/ggml-medium-q5_0.bin',
+  size_bytes: 539_201_632,
+  source: 'managed' as const,
+  quantization: 'Q5_0',
+  arch: 'multilingual' as const,
+  official_tier: 'medium',
+};
+
+const LOCAL_BASE = {
+  id: 'local-base',
+  display_name: 'base',
+  file_name: 'ggml-base-q5_1.bin',
+  path: '/models/ggml-base-q5_1.bin',
+  size_bytes: 59_746_816,
+  source: 'managed' as const,
+  quantization: 'Q5_1',
+  arch: 'multilingual' as const,
+  official_tier: 'base',
+};
+
+/**
+ * Default fixture is the fully-ready local workspace: the fallback model alone decides
+ * `readiness.asr`, so every other test only has to override the one thing it exercises.
+ */
 function settings(overrides: Partial<AppSettings> = {}): AppSettings {
-  return { ...defaultSettingsFallback(), ...overrides };
+  const base = defaultSettingsFallback();
+  return {
+    ...base,
+    local_asr: {
+      ...base.local_asr,
+      model_path: LOCAL_MEDIUM.path,
+      model_name: 'medium',
+    },
+    configured_local_models: [LOCAL_MEDIUM, LOCAL_BASE],
+    asr_fallback_model_ref: 'local:local-medium',
+    asr_language_routes: {},
+    ...overrides,
+  };
 }
 
 function engines(overrides: Partial<EngineStatusDto> = {}): EngineStatusDto {
@@ -31,8 +75,14 @@ function engines(overrides: Partial<EngineStatusDto> = {}): EngineStatusDto {
     whisper_model_path: '/models/ggml-medium-q5_0.bin',
     whisper_model_name: 'medium',
     available_encoders: ['software_libx264'],
+    local_model_file_exists: { 'local-medium': true, 'local-base': true },
+    dedicated_probe_available: true,
+    dedicated_probe_path: '/assets/probe/ggml-base-q5_1.bin',
+    effective_whisper_cli_dir: '/assets/whisper',
+    effective_model_download_dir: '/assets/models',
+    whisper_cli_version: '1.7.4',
     ...overrides,
-  };
+  } as EngineStatusDto;
 }
 
 function providers(overrides: Partial<ProvidersDto> = {}): ProvidersDto {
@@ -132,27 +182,136 @@ describe('readiness state machine (5+1)', () => {
     expect(snapshot.pendingCount).toBe(1);
   });
 
-  it('reports missing local whisper binary or model under local ASR mode', () => {
+  it('reports a missing local engine or fallback file without touching other pools', () => {
     const noBin = evaluateReadiness(
       input({ engineStatus: engines({ whisper_bin_available: false, whisper_bin_path: null }) }),
     );
     expect(noBin.asr.status).toBe('missing');
-    expect(noBin.asr.params?.items).toContain('whisper-cli');
+    expect(noBin.asr.reason).toBe('asrMissingCli');
+    expect(noBin.asr.params?.model).toBe('medium');
 
-    const noModel = evaluateReadiness(
+    const noFile = evaluateReadiness(
       input({
-        engineStatus: engines({ whisper_model_available: false, whisper_model_path: null }),
+        engineStatus: engines({
+          local_model_file_exists: { 'local-medium': false, 'local-base': true },
+        }),
       }),
     );
-    expect(noModel.asr.status).toBe('missing');
-    expect(noModel.asr.params?.items).toContain('model');
+    expect(noFile.asr.status).toBe('missing');
+    expect(noFile.asr.reason).toBe('asrModelFileMissing');
+    expect(noFile.asr.params?.model).toBe('medium');
+  });
+
+  it('requires a fallback model and rejects malformed or unbound references', () => {
+    expect(
+      evaluateReadiness(input({ settings: settings({ asr_fallback_model_ref: null }) })).asr,
+    ).toMatchObject({ status: 'missing', reason: 'asrNoFallback' });
+
+    expect(
+      evaluateReadiness(input({ settings: settings({ asr_fallback_model_ref: 'medium' }) })).asr,
+    ).toMatchObject({ status: 'missing', reason: 'asrInvalidRef' });
+
+    // The pool entry was deleted but the reference survived: readiness must stay red.
+    expect(
+      evaluateReadiness(input({ settings: settings({ configured_local_models: [] }) })).asr,
+    ).toMatchObject({ status: 'missing', reason: 'asrFallbackUnavailable' });
+  });
+
+  it('never lets a broken language rule block global readiness', () => {
+    const degraded = settings({
+      asr_language_routes: {
+        ja: { model_ref: 'local:ghost-model', lock_detected_language: true, enabled: true },
+      },
+    });
+    const snapshot = evaluateReadiness(
+      input({ settings: verifiedLlmSettings(degraded, providers()) }),
+    );
+    expect(snapshot.asr.status).toBe('ready');
+    expect(snapshot.allReady).toBe(true);
+
+    expect(getRuleHealth(degraded, providers(), engines())[0]).toMatchObject({
+      lang: 'ja',
+      status: 'degraded',
+      reason: 'modelMissing',
+    });
+    // A local rule also degrades when the engine is missing.
+    expect(
+      getRuleHealth(
+        settings({
+          asr_language_routes: {
+            ja: { model_ref: 'local:local-base', lock_detected_language: true, enabled: true },
+          },
+        }),
+        providers(),
+        engines({ whisper_bin_available: false }),
+      )[0],
+    ).toMatchObject({ status: 'degraded', reason: 'cliMissing' });
+  });
+
+  it('reuses an official model as the AUTO probe and only falls back to the dedicated probe', () => {
+    const reuse = getProbeStatus(settings(), engines());
+    expect(reuse).toMatchObject({ available: true, reuseModelId: 'local-base' });
+
+    const withoutOfficial = settings({ configured_local_models: [LOCAL_MEDIUM] });
+    expect(getProbeStatus(withoutOfficial, engines())).toMatchObject({
+      available: true,
+      reuseModelId: null,
+      dedicatedPath: '/assets/probe/ggml-base-q5_1.bin',
+    });
+
+    expect(
+      getProbeStatus(withoutOfficial, engines({ dedicated_probe_available: false })),
+    ).toMatchObject({ available: false });
+
+    expect(getProbeStatus(settings(), engines({ whisper_bin_available: false }))).toMatchObject({
+      available: false,
+      blockedByMissingCli: true,
+    });
+  });
+
+  it('previews the three routing layers without running anything', () => {
+    const routed = settings({
+      asr_language_routes: {
+        ja: { model_ref: 'local:local-base', lock_detected_language: true, enabled: true },
+      },
+    });
+    const preview = resolvePreviewAsrRoute(routed, providers(), engines(), 'ja-JP');
+    expect(preview).toMatchObject({
+      decision: 'languageRoute',
+      modelRef: 'local:local-base',
+      langParam: 'ja',
+    });
+
+    const degraded = resolvePreviewAsrRoute(
+      settings({
+        asr_language_routes: {
+          ja: { model_ref: 'local:ghost', lock_detected_language: true, enabled: true },
+        },
+      }),
+      providers(),
+      engines(),
+      'ja',
+    );
+    expect(degraded.decision).toBe('degradedFallback');
+    expect(degraded.modelRef).toBe('local:local-medium');
+
+    const fallback = resolvePreviewAsrRoute(settings(), providers(), engines(), null);
+    expect(fallback).toMatchObject({ decision: 'defaultFallback', langParam: null });
+
+    const override = resolvePreviewAsrRoute(
+      settings(),
+      providers(),
+      engines(),
+      'ja',
+      'cloud:groq',
+    );
+    expect(override).toMatchObject({ decision: 'nodeOverride', modelRef: 'cloud:groq' });
   });
 
   it('treats an untested cloud provider as unverified and a probed one as ready', () => {
     const dto = providers();
     const base = settings({
-      active_asr_mode: 'cloud',
-      active_cloud_asr_id: 'groq',
+      asr_fallback_model_ref: 'cloud:groq',
       default_llm_provider_id: 'openai',
     });
     const withLlm = verifiedLlmSettings(base, dto);
@@ -194,7 +353,7 @@ describe('readiness state machine (5+1)', () => {
   it('invalidates a saved verification as soon as the endpoint, model, key or proxy changes', () => {
     const dto = providers();
     const base = verifiedLlmSettings(
-      settings({ active_asr_mode: 'cloud', active_cloud_asr_id: 'groq' }),
+      settings({ asr_fallback_model_ref: 'cloud:groq' }),
       dto,
     );
     const verifiedAsr = {
@@ -243,7 +402,7 @@ describe('readiness state machine (5+1)', () => {
   it('surfaces failed probes and checking state with the amber/rose tones', () => {
     const dto = providers();
     const base = verifiedLlmSettings(
-      settings({ active_asr_mode: 'cloud', active_cloud_asr_id: 'groq' }),
+      settings({ asr_fallback_model_ref: 'cloud:groq' }),
       dto,
     );
     const key = providerFingerprintKey('asr', 'groq');
@@ -264,7 +423,7 @@ describe('readiness state machine (5+1)', () => {
 
   it('marks missing required cloud fields and missing providers as missing', () => {
     const dto = providers();
-    const base = settings({ active_asr_mode: 'cloud', active_cloud_asr_id: 'groq' });
+    const base = settings({ asr_fallback_model_ref: 'cloud:groq' });
 
     const noKey = evaluateReadiness(
       input({ settings: base, providers: providers({ asr_providers: [] }) }),
@@ -357,6 +516,40 @@ describe('readiness state machine (5+1)', () => {
     expect(snapshot.llm.reason).toBe('llmSkipped');
     expect(snapshot.allReady).toBe(true);
     expect(snapshot.pendingCount).toBe(0);
+  });
+
+  it('isCloudAsrProviderVerified judges each provider by its own fingerprint', () => {
+    const dto = providers();
+    const groq = dto.asr_providers[0];
+    // Fallback is the LOCAL model, yet the cloud provider used by a route can be verified.
+    const routed = verifiedLlmSettings(settings(), dto);
+    expect(isCloudAsrProviderVerified(routed, groq)).toBe(false);
+
+    const verified = {
+      ...routed,
+      verified_provider_fingerprints: {
+        ...routed.verified_provider_fingerprints,
+        [providerFingerprintKey('asr', groq.id)]: {
+          fingerprint: computeProviderFingerprint({
+            kind: 'asr',
+            providerId: groq.id,
+            baseUrl: groq.base_url,
+            model: groq.model,
+            apiKeyFingerprint: groq.api_key_fingerprint,
+            draftApiKey: '',
+            proxyUrl: null,
+          }),
+          verified_at: '2026-12-12T00:00:00Z',
+          timestamp_granularity: null,
+        } satisfies VerifiedProviderRecord,
+      },
+    };
+    expect(isCloudAsrProviderVerified(verified, groq)).toBe(true);
+
+    // Editing the proxy invalidates this provider only, without touching readiness.asr.
+    expect(
+      isCloudAsrProviderVerified({ ...verified, proxy_url: 'http://127.0.0.1:7890' }, groq),
+    ).toBe(false);
   });
 
   it('fingerprints are stable across whitespace/trailing slashes and change on drafts', () => {

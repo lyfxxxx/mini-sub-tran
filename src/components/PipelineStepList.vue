@@ -34,7 +34,7 @@ import NumericTick from '@/components/NumericTick.vue';
 import SegmentedControl from '@/components/SegmentedControl.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import { useEscapeToClose } from '@/composables/useEscapeToClose';
-import { useI18n } from '@/composables/useI18n';
+import { SUPPORTED_MAJOR_LANGUAGES, useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { useTaskStore, type LiveNodeState } from '@/stores/useTaskStore';
@@ -788,6 +788,60 @@ const activeStepDetail = computed(() =>
     : null,
 );
 const activeStepRecord = computed(() => activeStepDetail.value?.record ?? null);
+/** ASR routing provenance persisted with the node run (null for every other node kind). */
+const activeAsrTrace = computed(() => activeStepRecord.value?.asr_trace ?? null);
+const asrSamples = computed(() => activeAsrTrace.value?.samples ?? []);
+const asrRerunLang = ref('auto');
+
+// Keep the rerun language select in sync with the task being inspected, so switching tasks
+// never reruns with the previous task's pinned language.
+watch(
+  task,
+  (next) => {
+    asrRerunLang.value = next?.source_language ?? 'auto';
+  },
+  // Immediate: the dock may mount with a task whose language is already pinned.
+  { immediate: true },
+);
+
+const asrDecisionLabel = computed(() => {
+  const decision = activeAsrTrace.value?.decision;
+  return decision ? t(`taskDetail.asrTrace.decisions.${decision}`) : '';
+});
+
+/** Index of the ASR node, used by "switch language and rerun from ASR". */
+const asrStepIndex = computed(() =>
+  task.value ? task.value.workflow_snapshot.nodes.findIndex((node) => node.kind === 'asr') : -1,
+);
+
+const asrRerunLangOptions = computed(() => [
+  { id: 'auto', label: t('languages.auto') },
+  ...SUPPORTED_MAJOR_LANGUAGES.map((code) => ({ id: code, label: t(`languages.${code}`) })),
+]);
+
+/** Persists the chosen source language, then reruns from the ASR step (cascades downstream). */
+async function rerunFromAsrWithLanguage(): Promise<void> {
+  if (!task.value || asrStepIndex.value < 0 || rerunning.value || isRunning.value) {
+    return;
+  }
+  // 'auto' must be sent literally so the backend `clean_source_lang` clears the field; a null
+  // here would leave the stale language in place and pin the rerun to the old route.
+  const language = asrRerunLang.value === 'auto' ? 'auto' : asrRerunLang.value;
+  try {
+    await taskStore.updateTaskSnapshot({
+      task_id: task.value.id,
+      workflow_snapshot: task.value.workflow_snapshot,
+      source_language: language,
+      target_language: null,
+      global_context: null,
+      selected_audio_track: null,
+      style_template_id: null,
+    });
+    await handleRerunFromStep(asrStepIndex.value);
+  } catch (err) {
+    appStore.setError(err);
+  }
+}
 const activeStepUsage = computed(
   () => activeStepRecord.value?.usage ?? activeStepRecord.value?.cost_summary?.usage ?? null,
 );
@@ -1390,6 +1444,109 @@ defineExpose({
                 <div class="text-[13px] font-medium tabular-nums text-ink">{{ activeStepRecord.retries }}</div>
               </div>
             </div>
+
+            <!-- ASR routing provenance (two-layer decoupled routing) -->
+            <section
+              v-if="activeAsrTrace"
+              data-testid="asr-trace-panel"
+              class="space-y-2 px-3 py-2.5 rounded-[10px] border border-hairline bg-surface-muted/50"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-medium text-ink">{{ t('taskDetail.asrTrace.title') }}</span>
+                <span
+                  data-testid="asr-trace-decision"
+                  class="px-1.5 py-0.5 rounded-[6px] border border-sky-500/30 bg-sky-500/12 text-xs text-sky-700 dark:text-sky-300"
+                >
+                  {{ asrDecisionLabel }}
+                </span>
+              </div>
+              <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1 text-xs">
+                <div class="flex gap-1 min-w-0">
+                  <dt class="text-ink-muted shrink-0">{{ t('taskDetail.asrTrace.engine') }}</dt>
+                  <dd class="text-ink truncate" :title="activeAsrTrace.engine_path">
+                    {{ activeAsrTrace.engine_display }}
+                  </dd>
+                </div>
+                <div class="flex gap-1 min-w-0">
+                  <dt class="text-ink-muted shrink-0">{{ t('taskDetail.asrTrace.langParam') }}</dt>
+                  <dd class="text-ink tabular-nums">{{ activeAsrTrace.lang_param ?? 'auto' }}</dd>
+                </div>
+                <div class="flex gap-1 min-w-0 sm:col-span-2">
+                  <dt class="text-ink-muted shrink-0">{{ t('taskDetail.asrTrace.path') }}</dt>
+                  <dd class="text-ink font-mono break-all">{{ activeAsrTrace.engine_path }}</dd>
+                </div>
+                <div
+                  v-if="activeAsrTrace.resolved_model_ref"
+                  class="flex gap-1 min-w-0 sm:col-span-2"
+                >
+                  <dt class="text-ink-muted shrink-0">{{ t('taskDetail.asrTrace.modelRef') }}</dt>
+                  <dd class="text-ink font-mono break-all">{{ activeAsrTrace.resolved_model_ref }}</dd>
+                </div>
+              </dl>
+              <p class="text-xs text-ink-muted leading-relaxed">
+                {{ t('taskDetail.asrTrace.preLid') }}: {{ activeAsrTrace.pre_lid_summary }}
+              </p>
+              <p
+                v-if="activeAsrTrace.degraded_reason"
+                class="text-xs text-amber-700 dark:text-amber-300 leading-relaxed"
+              >
+                {{ t('taskDetail.asrTrace.degraded') }}: {{ activeAsrTrace.degraded_reason }}
+              </p>
+
+              <table
+                v-if="asrSamples.length > 0"
+                data-testid="asr-trace-samples-table"
+                class="w-full text-xs tabular-nums"
+              >
+                <thead class="text-ink-muted">
+                  <tr class="text-left">
+                    <th class="py-1 font-medium">{{ t('taskDetail.asrTrace.position') }}</th>
+                    <th class="py-1 font-medium">{{ t('taskDetail.asrTrace.range') }}</th>
+                    <th class="py-1 font-medium">{{ t('taskDetail.asrTrace.lang') }}</th>
+                    <th class="py-1 font-medium text-right">{{ t('taskDetail.asrTrace.probability') }}</th>
+                    <th class="py-1 font-medium text-right">{{ t('taskDetail.asrTrace.rms') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="sample in asrSamples"
+                    :key="`${sample.position_label}-${sample.start_ms}`"
+                    class="border-t border-soft"
+                  >
+                    <td class="py-1 text-ink">{{ sample.position_label }}</td>
+                    <td class="py-1 text-ink-secondary">
+                      {{ formatStepDuration(sample.start_ms) }}–{{ formatStepDuration(sample.end_ms) }}
+                      <span v-if="sample.shifted" class="text-ink-muted">· {{ t('taskDetail.asrTrace.shifted') }}</span>
+                    </td>
+                    <td class="py-1 text-ink">{{ sample.detected_lang || '—' }}</td>
+                    <td class="py-1 text-ink text-right">{{ sample.probability.toFixed(2) }}</td>
+                    <td class="py-1 text-ink-secondary text-right">{{ sample.rms_dbfs.toFixed(1) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <select
+                  v-model="asrRerunLang"
+                  data-testid="asr-rerun-lang-select"
+                  class="rounded-[8px] border border-hairline bg-surface px-2 py-1.5 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  :aria-label="t('taskDetail.asrTrace.rerunLang')"
+                >
+                  <option v-for="option in asrRerunLangOptions" :key="option.id" :value="option.id">
+                    {{ option.label }}
+                  </option>
+                </select>
+                <button
+                  type="button"
+                  data-testid="asr-rerun-btn"
+                  class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  :disabled="rerunning || isRunning"
+                  @click="rerunFromAsrWithLanguage"
+                >
+                  {{ t('taskDetail.asrTrace.rerun') }}
+                </button>
+              </div>
+            </section>
 
             <!-- Token & Prompt Cache Telemetry -->
             <div

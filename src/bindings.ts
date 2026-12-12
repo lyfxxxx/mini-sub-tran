@@ -19,9 +19,9 @@ async probeFiles(paths: string[]) : Promise<Result<MediaProbe[], CoreErrorPayloa
 /**
  * Computes Stage-1 pre-run token and currency cost estimates from duration and workflow snapshot.
  */
-async estimateTaskCost(durationMs: number, snapshot: WorkflowSnapshot) : Promise<Result<TaskCostSummary, CoreErrorPayload>> {
+async estimateTaskCost(durationMs: number, snapshot: WorkflowSnapshot, sourceLanguage: string | null) : Promise<Result<TaskCostSummary, CoreErrorPayload>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("estimate_task_cost", { durationMs, snapshot }) };
+    return { status: "ok", data: await TAURI_INVOKE("estimate_task_cost", { durationMs, snapshot, sourceLanguage }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -295,6 +295,18 @@ async saveSettings(settings: AppSettings) : Promise<Result<null, CoreErrorPayloa
 }
 },
 /**
+ * Deletes a provider, its stored credential, its verification fingerprint, and every ASR
+ * reference that pointed at it (fallback model and language routes alike).
+ */
+async deleteProvider(kind: ProviderKind, providerId: string) : Promise<Result<null, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_provider", { kind, providerId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Detects FFmpeg/ffprobe, local `whisper-cli`, Whisper model status, and H.264 encoders.
  */
 async getEngineStatus() : Promise<Result<EngineStatusDto, CoreErrorPayload>> {
@@ -394,6 +406,129 @@ async clearCache(taskId: string | null) : Promise<Result<CacheStatsDto, CoreErro
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Returns the cached hardware capability probe (CPU/RAM/GPU) used for model recommendations.
+ */
+async getHardwareProfile() : Promise<Result<HardwareProfileDto, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_hardware_profile") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Silently refreshes the remote `manifest.json` (24 h TTL, 3 s timeout) and returns the catalog.
+ * 
+ * A refresh failure is never surfaced: the cached or compiled-in catalog is returned instead.
+ */
+async refreshRemoteManifest(force: boolean) : Promise<Result<DownloadableAssetDto[], CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("refresh_remote_manifest", { force }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Checks write access with a zero-byte probe and reports the free space of the target volume.
+ */
+async validateStorageDir(dirPath: string) : Promise<Result<DirCheckDto, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("validate_storage_dir", { dirPath }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Switches the model or `whisper-cli` download directory, optionally migrating existing files.
+ */
+async updateStorageDir(target: string, newDir: string, migrateExisting: boolean) : Promise<Result<EngineStatusDto, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_storage_dir", { target, newDir, migrateExisting }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Reads the GGML 48-byte header of `file_path` for the import preview.
+ */
+async inspectGgmlModel(filePath: string) : Promise<Result<GgmlHeaderInfo, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("inspect_ggml_model", { filePath }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Imports a local `.bin` file into the explicit model pool after validating the GGML header.
+ */
+async importLocalWhisperModel(filePath: string, displayName: string | null) : Promise<Result<ConfiguredLocalModel, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("import_local_whisper_model", { filePath, displayName }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Downloads a `.bin` from a user-supplied URL and registers it after a GGML header check.
+ */
+async downloadCustomWhisperUrl(url: string, displayName: string | null) : Promise<Result<ConfiguredLocalModel, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("download_custom_whisper_url", { url, displayName }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Removes a model from the pool, optionally deleting the source file, and cleans references.
+ */
+async deleteConfiguredLocalModel(modelId: string, deleteSourceFile: boolean) : Promise<Result<EngineStatusDto, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_configured_local_model", { modelId, deleteSourceFile }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Downloads the manifest's `probe_candidate` model into `{assets}/probe` (never the model pool).
+ */
+async downloadDedicatedProbe() : Promise<Result<EngineStatusDto, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("download_dedicated_probe") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Deletes the dedicated probe file and clears its path.
+ */
+async deleteDedicatedProbe() : Promise<Result<EngineStatusDto, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_dedicated_probe") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Reveals a whitelisted path in the OS file manager without granting any `shell:*` capability.
+ */
+async revealInFileManager(path: string) : Promise<Result<null, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("reveal_in_file_manager", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -435,7 +570,47 @@ llm_skip_mode?: boolean;
 /**
  * Successful cloud connectivity probes keyed by `"asr:<id>"` / `"llm:<id>"`.
  */
-verified_provider_fingerprints?: Partial<{ [key in string]: VerifiedProviderRecord }> }
+verified_provider_fingerprints?: Partial<{ [key in string]: VerifiedProviderRecord }>; 
+/**
+ * `true` once the legacy `active_asr_mode` settings were folded into the routing model.
+ */
+asr_routing_migrated?: boolean; 
+/**
+ * Optional download directory for `whisper-cli`; empty means `{assets_dir}/whisper`.
+ */
+whisper_cli_download_dir?: string | null; 
+/**
+ * Optional download directory for GGML models; empty means `{assets_dir}/models`.
+ */
+model_download_dir?: string | null; 
+/**
+ * Dedicated AUTO language-probe model. Never mirrored into `configured_local_models`.
+ */
+dedicated_probe_model_path?: string | null; 
+/**
+ * Explicit local model pool; the only source for `local:<id>` references.
+ */
+configured_local_models?: ConfiguredLocalModel[]; 
+/**
+ * Mandatory fallback model (`"local:<id>"` | `"cloud:<provider_id>"`).
+ */
+asr_fallback_model_ref?: string | null; 
+/**
+ * Enables the 3-point AUTO pre-LID probe when enabled language routes exist.
+ */
+asr_auto_pre_detect?: boolean; 
+/**
+ * Optional per-language routes keyed by the normalized language key (`zh`, `ja`, …).
+ */
+asr_language_routes?: Partial<{ [key in string]: AsrLanguageRoute }> }
+/**
+ * One per-language ASR route pointing at a local model or a cloud provider.
+ */
+export type AsrLanguageRoute = { 
+/**
+ * `"local:<configured_model_id>"` or `"cloud:<provider_id>"`.
+ */
+model_ref: string; lock_detected_language?: boolean; enabled?: boolean }
 /**
  * Active ASR mode for new tasks.
  */
@@ -452,6 +627,46 @@ export type AsrProviderDto = { id: string; name: string; base_url: string; model
  * First 8 hex chars of `SHA-256(api_key)`; never the plaintext key itself.
  */
 api_key_fingerprint: string | null; max_file_size_bytes: number; price_per_minute: number | null; currency: Currency; enabled: boolean }
+/**
+ * Why the runner picked the engine it did for one ASR step.
+ */
+export type AsrRouteDecision = 
+/**
+ * A `PipelineNode::asr_config` override decided (never silently degraded).
+ */
+"node_override" | 
+/**
+ * An explicit or AUTO-detected language hit an enabled route.
+ */
+"language_route" | 
+/**
+ * AUTO detection produced `Mixed` / `Uncertain`: fall back to the fallback model.
+ */
+"mixed_fallback" | 
+/**
+ * A route matched but its target was unusable, so the fallback model took over.
+ */
+"degraded_fallback" | 
+/**
+ * No route applied; the mandatory fallback model ran.
+ */
+"default_fallback"
+/**
+ * Persisted ASR routing provenance attached to a node run.
+ */
+export type AsrRouteTrace = { decision: AsrRouteDecision; resolved_model_ref: string | null; 
+/**
+ * Friendly engine label (`whisper.cpp (medium)` / `Groq whisper-large-v3`).
+ */
+engine_display: string; 
+/**
+ * Local binary/index path or cloud endpoint URL.
+ */
+engine_path: string; 
+/**
+ * Language argument forwarded to the engine (`None` means AUTO).
+ */
+lang_param: string | null; pre_lid_summary: string; degraded_reason: string | null; samples?: PreLidSample[] }
 /**
  * Category of downloadable external binary or model asset.
  */
@@ -476,6 +691,14 @@ export type BilingualOrder = "target_top" | "source_top" | "target_only" | "sour
  * Task cache disk usage summary.
  */
 export type CacheStatsDto = { total_bytes: number; cache_dir: string; task_count: number }
+/**
+ * A local GGML model the user explicitly added to the model pool.
+ * 
+ * This list is the single source of truth for local models: directories are never scanned to
+ * resurrect a deleted entry, so removing a row here really removes it from the UI and from every
+ * fallback/route reference.
+ */
+export type ConfiguredLocalModel = { id: string; display_name: string; file_name: string; path: string; size_bytes: number; source: LocalModelSource; quantization: string; arch: WhisperModelArch; official_tier?: string | null }
 /**
  * Structured wire representation of `CoreError` for frontend i18n rendering.
  */
@@ -509,6 +732,14 @@ export type Currency = "usd" | "cny"
  */
 export type CurrencyAmount = { currency: Currency; estimated_min: number; estimated_max: number; actual_spent: number; cache_savings: number }
 /**
+ * Storage directory probe result for the "change download location" modal.
+ */
+export type DirCheckDto = { dir_path: string; exists: boolean; 
+/**
+ * `true` only after a real zero-byte probe file was written and removed.
+ */
+writable: boolean; free_bytes: number }
+/**
  * Request to download, verify and (when needed) extract an external binary or Whisper model.
  * 
  * `kind` / `url` / `sha256` may be omitted: the built-in catalog then supplies them for
@@ -534,7 +765,11 @@ tier: string; quantization: string | null; recommended: boolean; url: string; sh
 /**
  * Bytes already present in the `<dest>.part` file, so a restarted app can offer "resume".
  */
-partial_bytes: number }
+partial_bytes: number; 
+/**
+ * Manifest v2 recommendation bucket (`fast` / `balanced` / `flagship`); `None` for engines.
+ */
+slot: string | null; featured: boolean; params_label: string | null; min_whisper_cli_version: string | null; probe_candidate: boolean; display_titles: Partial<{ [key in string]: string }>; descriptions: Partial<{ [key in string]: string }> }
 /**
  * Duration outside the configured readable bounds (`< min_ms` or `> max_ms`).
  */
@@ -542,7 +777,13 @@ export type DurationViolation = { cue_id: number; duration_ms: number; min_ms: n
 /**
  * Availability status for external media/ASR binaries, Whisper models, and H.264 encoders.
  */
-export type EngineStatusDto = { ffmpeg_available: boolean; ffmpeg_path: string | null; ffprobe_available: boolean; ffprobe_path: string | null; whisper_bin_available: boolean; whisper_bin_path: string | null; cpu_whisper_bin_available: boolean; cpu_whisper_bin_path: string | null; whisper_model_available: boolean; whisper_model_path: string | null; whisper_model_name: string; available_encoders: HardwareEncoder[] }
+export type EngineStatusDto = { ffmpeg_available: boolean; ffmpeg_path: string | null; ffprobe_available: boolean; ffprobe_path: string | null; whisper_bin_available: boolean; whisper_bin_path: string | null; cpu_whisper_bin_available: boolean; cpu_whisper_bin_path: string | null; whisper_model_available: boolean; whisper_model_path: string | null; whisper_model_name: string; available_encoders: HardwareEncoder[]; 
+/**
+ * Runtime existence of every explicitly configured model, keyed by `ConfiguredLocalModel.id`.
+ * 
+ * Kept out of the persisted settings so a stale `true` can never survive a file deletion.
+ */
+local_model_file_exists: Partial<{ [key in string]: boolean }>; dedicated_probe_available: boolean; dedicated_probe_path: string | null; effective_whisper_cli_dir: string; effective_model_download_dir: string; whisper_cli_version: string | null }
 /**
  * Execution strategy for LLM transform nodes.
  */
@@ -560,9 +801,29 @@ export type ExportProgressEvent = { job_id: string; task_id: string; progress: n
  */
 export type ExportTargetKind = { kind: "subtitle_file"; format: ExportFormat; style_template_id: string | null; style_override: SubtitleStyleTemplate | null } | { kind: "video_synthesis"; mode: SynthesisMode; style_template_id: string | null; style_override: SubtitleStyleTemplate | null }
 /**
+ * Parsed 48-byte GGML header, used for import previews and download validation.
+ */
+export type GgmlHeaderInfo = { magic: number; n_vocab: number; ftype: number; arch: WhisperModelArch; quantization: string; size_bytes: number }
+/**
  * Supported H.264 video encoders ordered by hardware preference, plus test injection.
  */
 export type HardwareEncoder = "video_toolbox" | "nvenc" | "qsv" | "amf" | "vaapi" | "software_libx264" | { custom: string }
+/**
+ * Detected machine capability summary surfaced in the model download modal.
+ */
+export type HardwareProfileDto = { 
+/**
+ * `false` when even CPU/RAM probing failed; the UI then hides the recommendation banner.
+ */
+detected: boolean; 
+/**
+ * Human-readable one-liner hint (`CPU · RAM · GPU`).
+ */
+tier_label: string; cpu_model: string; cpu_cores: number; gpu_summary: string; vram_mb: number | null; has_gpu_accel: boolean; total_ram_mb: number; 
+/**
+ * Manifest `slot` recommended for this machine (`fast` / `balanced` / `flagship`).
+ */
+recommended_slot: string | null }
 /**
  * Result of importing a user-selected local binary or `.bin` model.
  */
@@ -604,6 +865,18 @@ export type LocalAsrBackend = "auto" | "cpu_only"
  */
 export type LocalAsrConfig = { whisper_bin_path: string | null; cpu_whisper_bin_path: string | null; model_path: string | null; model_name: string; backend: LocalAsrBackend; threads: number }
 /**
+ * Where an explicitly configured local GGML model came from.
+ */
+export type LocalModelSource = 
+/**
+ * Downloaded from the built-in manifest.
+ */
+"managed" | 
+/**
+ * Imported from a local `.bin` file or a direct URL.
+ */
+"imported"
+/**
  * `ffprobe` inspection result for an input video/audio file.
  */
 export type MediaProbe = { path: string; format_name: string; duration_ms: number; width: number; height: number; size_bytes: number; video_codec: string | null; audio_tracks: AudioTrackInfo[] }
@@ -635,7 +908,11 @@ export type NodeRunRecord = { task_id: string; node_id: string; node_name: strin
  * migration) and therefore reads back as `false` after an app restart. `#[serde(default)]`
  * keeps historical rows and JSON fixtures deserializing.
  */
-gpu_fallback_to_cpu?: boolean; updated_at: string }
+gpu_fallback_to_cpu?: boolean; 
+/**
+ * ASR routing provenance (decision, engine, forwarded language, Pre-LID samples).
+ */
+asr_trace?: AsrRouteTrace | null; updated_at: string }
 /**
  * Lifecycle state of an individual pipeline node execution.
  */
@@ -652,6 +929,26 @@ export type PipelineNode = { id: string; name: string; i18n_key: string | null; 
  * Node-level ASR engine override, only valid on `NodeKind::Asr`.
  */
 asr_config?: AsrNodeConfig | null }
+/**
+ * One probe window evaluated by the AUTO 3-point language detector.
+ */
+export type PreLidSample = { 
+/**
+ * Human-readable position label (`middle`, `15%`, `50%`, `80%`).
+ */
+position_label: string; start_ms: number; end_ms: number; 
+/**
+ * Language code reported by `whisper-cli -dl`.
+ */
+detected_lang: string; probability: number; 
+/**
+ * Loudness of the used window in dBFS; silence windows slide before probing.
+ */
+rms_dbfs: number; 
+/**
+ * `true` when the window had to slide to escape a silent gap.
+ */
+shifted: boolean }
 /**
  * Pricing precision/availability state for a pipeline step.
  */
@@ -792,6 +1089,10 @@ export type UpdateTaskSnapshotRequest = { task_id: string; workflow_snapshot: Wo
  * proxy URL, so editing any of them silently invalidates a previous successful probe.
  */
 export type VerifiedProviderRecord = { fingerprint: string; verified_at: string; timestamp_granularity?: TimestampGranularity | null }
+/**
+ * Language coverage of a GGML Whisper model, derived from the 48-byte header.
+ */
+export type WhisperModelArch = "multilingual" | "english_only" | "unknown"
 /**
  * Word-level timing metadata returned by ASR engines that support word timestamps.
  */

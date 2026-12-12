@@ -236,7 +236,7 @@ describe('M-Q1 motion.css contracts (review fixes)', () => {
   const motionCss = fs.readFileSync(
     path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'styles', 'motion.css'),
     'utf8',
-  );
+  ).replace(/\r\n/g, '\n');
 
   /** Extracts a rule block by its exact selector prefix, honouring nested braces. */
   function blockOf(selector: string): string {

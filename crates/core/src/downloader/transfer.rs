@@ -149,6 +149,119 @@ impl ResumableDownloader {
         on_progress(final_size, final_size);
         Ok(())
     }
+
+    /// Downloads `url` into `dest` via `<dest>.part` and validates the partial file with
+    /// `validator` before the atomic commit.
+    ///
+    /// This is the path for assets that have no published SHA-256 (user-supplied model URLs). The
+    /// validator (for example the GGML 48-byte header check) becomes the integrity gate: when it
+    /// rejects the payload the `.part` file is deleted so a corrupt download never reaches `dest`.
+    pub async fn download_with_validator<F>(
+        url: &str,
+        dest: &Path,
+        proxy: Option<&str>,
+        cancel: CancellationToken,
+        on_progress: impl Fn(u64, u64) + Send + Sync,
+        validator: F,
+    ) -> CoreResult<()>
+    where
+        F: Fn(&Path) -> CoreResult<()> + Send + Sync,
+    {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let parent = dest.parent().ok_or_else(|| {
+            CoreError::Storage(format!(
+                "destination path has no parent: {}",
+                dest.display()
+            ))
+        })?;
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let clean_proxy = proxy.map(str::trim).filter(|s| !s.is_empty());
+        let client = build_http_client(url, clean_proxy)?;
+        let part_path = part_path_for(dest);
+
+        let existing_len = match tokio::fs::metadata(&part_path).await {
+            Ok(meta) => meta.len(),
+            Err(err) if err.kind() == ErrorKind::NotFound => 0,
+            Err(err) => return Err(err.into()),
+        };
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let mut request = client.get(url);
+        if existing_len > 0 {
+            request = request.header(RANGE, format!("bytes={existing_len}-"));
+        }
+
+        let response = tokio::select! {
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = request.send() => res.map_err(|err| {
+                CoreError::Other(sanitize_download_error(
+                    &format!("download request failed: {}", format_error_chain(&err)),
+                    clean_proxy,
+                ))
+            })?,
+        };
+
+        let status = response.status();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && existing_len == 0 {
+            let _ = remove_part_if_exists(&part_path).await;
+            return Err(CoreError::Other(format!(
+                "server rejected a fresh download request for {url}"
+            )));
+        }
+
+        if status != StatusCode::RANGE_NOT_SATISFIABLE {
+            if !status.is_success() {
+                let _ = remove_part_if_exists(&part_path).await;
+                return Err(CoreError::Other(sanitize_download_error(
+                    &format!("download failed with HTTP status {status} for {url}"),
+                    clean_proxy,
+                )));
+            }
+            // A 416 with an existing `.part` means the staging file is already as long as the
+            // remote object: skip streaming and let the validator decide whether it is usable.
+            stream_response_to_part(
+                response,
+                &part_path,
+                existing_len,
+                clean_proxy,
+                &cancel,
+                &on_progress,
+            )
+            .await?;
+        }
+        if let Err(err) = validator(&part_path) {
+            let _ = remove_part_if_exists(&part_path).await;
+            return Err(err);
+        }
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let final_size = tokio::fs::metadata(&part_path)
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let part_clone = part_path.clone();
+        let dest_clone = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            replace_file_atomically(&part_clone, &dest_clone, false)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("atomic file commit failed: {err}")))??;
+
+        on_progress(final_size, final_size);
+        Ok(())
+    }
 }
 
 async fn stream_response_to_part(

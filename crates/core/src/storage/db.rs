@@ -294,6 +294,7 @@ impl AppDatabase {
         let cost_summary_json = to_opt_json(&record.cost_summary)?;
         let log_summary = record.log_summary.as_deref().map(sanitize_secret_text);
         let sanitized_error = record.sanitized_error.as_deref().map(sanitize_secret_text);
+        let asr_trace_json = to_opt_json(&record.asr_trace)?;
 
         let conn = self.lock_conn()?;
         conn.execute(
@@ -301,9 +302,9 @@ impl AppDatabase {
                  task_id, node_id, node_name, node_kind, status, model_used,
                  backend_used, config_hash, duration_ms, batches, retries,
                  usage_json, cost_summary_json, input_cache_path, output_cache_path,
-                 log_summary, sanitized_error, updated_at
+                 log_summary, sanitized_error, asr_trace_json, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(task_id, node_id) DO UPDATE SET
                  node_name = excluded.node_name,
                  node_kind = excluded.node_kind,
@@ -320,6 +321,7 @@ impl AppDatabase {
                  output_cache_path = excluded.output_cache_path,
                  log_summary = excluded.log_summary,
                  sanitized_error = excluded.sanitized_error,
+                 asr_trace_json = excluded.asr_trace_json,
                  updated_at = excluded.updated_at",
             params![
                 record.task_id,
@@ -339,6 +341,7 @@ impl AppDatabase {
                 record.output_cache_path,
                 log_summary,
                 sanitized_error,
+                asr_trace_json,
                 record.updated_at,
             ],
         )?;
@@ -352,7 +355,7 @@ impl AppDatabase {
             "SELECT task_id, node_id, node_name, node_kind, status, model_used,
                     backend_used, config_hash, duration_ms, batches, retries,
                     usage_json, cost_summary_json, input_cache_path, output_cache_path,
-                    log_summary, sanitized_error, updated_at
+                    log_summary, sanitized_error, asr_trace_json, updated_at
              FROM node_runs
              WHERE task_id = ?1
              ORDER BY rowid ASC",
@@ -710,6 +713,7 @@ fn init_schema_and_seed(conn: &mut Connection) -> CoreResult<()> {
              output_cache_path TEXT,
              log_summary TEXT,
              sanitized_error TEXT,
+             asr_trace_json TEXT,
              updated_at TEXT NOT NULL,
              PRIMARY KEY (task_id, node_id)
          );
@@ -769,9 +773,129 @@ fn init_schema_and_seed(conn: &mut Connection) -> CoreResult<()> {
     if current_version < 2 {
         tx.execute_batch("PRAGMA user_version = 2;")?;
     }
+    if current_version < 3 {
+        // v3 adds ASR routing provenance (`asr_trace_json`). `CREATE TABLE IF NOT EXISTS` never
+        // touches an existing table, so databases created by an older build need an explicit ALTER.
+        ensure_node_runs_asr_trace_column(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 3;")?;
+    }
 
     tx.commit()?;
     Ok(())
+}
+
+/// Idempotently adds `node_runs.asr_trace_json` for databases created before `user_version = 3`.
+fn ensure_node_runs_asr_trace_column(conn: &Connection) -> CoreResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node_runs);")?;
+    let columns: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|name| name == "asr_trace_json") {
+        conn.execute_batch("ALTER TABLE node_runs ADD COLUMN asr_trace_json TEXT;")?;
+    }
+    Ok(())
+}
+
+/// Folds the pre-routing ASR settings into the two-layer model exactly once.
+///
+/// Runs only while `asr_routing_migrated` is `false`, then flips the flag so a later restart can
+/// never re-import a model the user deleted (the historical "scan resurrects deleted models" bug).
+/// Returns `true` when settings changed and therefore need persisting.
+pub fn migrate_legacy_asr_settings_if_needed(
+    settings: &mut AppSettings,
+    assets_dir: &Path,
+) -> bool {
+    if settings.asr_routing_migrated {
+        return false;
+    }
+    settings.asr_routing_migrated = true;
+    let mut changed = true;
+
+    let migrated_model_id = register_legacy_local_model(settings, assets_dir);
+    if settings.asr_fallback_model_ref.is_none() {
+        settings.asr_fallback_model_ref = match settings.active_asr_mode {
+            crate::models::AsrMode::Local => migrated_model_id.map(|id| format!("local:{id}")),
+            crate::models::AsrMode::Cloud => settings
+                .active_cloud_asr_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("cloud:{id}")),
+        };
+        changed = true;
+    }
+
+    // `model_download_dir` stays unset so `effective_models_dir` keeps resolving to the managed
+    // layout lazily; writing it here would freeze old installs out of future default changes.
+    changed
+}
+
+const LEGACY_MIGRATED_MODEL_ID: &str = "local-migrated-1";
+
+/// Adds the legacy `local_asr.model_path` file to the explicit pool, tolerating stub/fine-tuned
+/// files that fail GGML header parsing (they are recorded as `unknown` instead of aborting).
+fn register_legacy_local_model(settings: &mut AppSettings, assets_dir: &Path) -> Option<String> {
+    let raw = settings
+        .local_asr
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())?;
+    let path = Path::new(raw);
+    if !path.is_file() {
+        return None;
+    }
+    if let Some(existing) = settings
+        .configured_local_models
+        .iter()
+        .find(|model| model.path == raw)
+    {
+        return Some(existing.id.clone());
+    }
+
+    let header = crate::asr::ggml::inspect_ggml_header(path).ok();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw)
+        .to_string();
+    let official_tier = crate::asr::ggml::infer_official_tier(&file_name);
+    let display_name = official_tier
+        .clone()
+        .unwrap_or_else(|| file_name.trim_end_matches(".bin").to_string());
+    // A GGML-header-less file still deserves a real size: fall back to the file system instead
+    // of registering a 0-byte entry the UI would render as broken.
+    let size_bytes = header
+        .as_ref()
+        .map(|h| h.size_bytes)
+        .or_else(|| std::fs::metadata(path).map(|m| m.len()).ok())
+        .unwrap_or(0);
+    // Managed downloads live under `<assets>/models`; anything else the user pointed at is an
+    // import and must never be touched by the managed-file lifecycle.
+    let source = if path.starts_with(assets_dir.join("models")) {
+        crate::models::LocalModelSource::Managed
+    } else {
+        crate::models::LocalModelSource::Imported
+    };
+    let model = crate::models::ConfiguredLocalModel {
+        id: LEGACY_MIGRATED_MODEL_ID.to_string(),
+        display_name,
+        file_name,
+        path: raw.to_string(),
+        size_bytes,
+        source,
+        quantization: header
+            .as_ref()
+            .map(|h| h.quantization.clone())
+            .unwrap_or_else(|| "GGML".to_string()),
+        arch: header
+            .as_ref()
+            .map(|h| h.arch)
+            .unwrap_or(crate::models::WhisperModelArch::Unknown),
+        official_tier,
+    };
+    settings.configured_local_models.push(model);
+    Some(LEGACY_MIGRATED_MODEL_ID.to_string())
 }
 
 /// Upgrades the stored `batch_size` of built-in presets from the v1 default (20) to 40.
@@ -953,7 +1077,8 @@ fn row_to_node_run_record(row: &Row<'_>) -> rusqlite::Result<CoreResult<NodeRunR
     let output_cache_path: Option<String> = row.get(14)?;
     let log_summary: Option<String> = row.get(15)?;
     let sanitized_error: Option<String> = row.get(16)?;
-    let updated_at: String = row.get(17)?;
+    let asr_trace_json: Option<String> = row.get(17)?;
+    let updated_at: String = row.get(18)?;
     Ok((|| {
         Ok(NodeRunRecord {
             task_id,
@@ -975,6 +1100,7 @@ fn row_to_node_run_record(row: &Row<'_>) -> rusqlite::Result<CoreResult<NodeRunR
             sanitized_error: sanitized_error.as_deref().map(sanitize_secret_text),
             // Runtime-only flag: not a node_run column, so persisted rows always read back false.
             gpu_fallback_to_cpu: false,
+            asr_trace: from_opt_json(asr_trace_json.as_deref())?,
             updated_at,
         })
     })())
@@ -1316,6 +1442,7 @@ mod tests {
             log_summary: Some("extracting".to_string()),
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: "2026-11-28T10:01:00Z".to_string(),
         };
         db.upsert_node_run(&nr1).unwrap();
@@ -1342,6 +1469,7 @@ mod tests {
             log_summary: None,
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: "2026-11-28T10:02:00Z".to_string(),
         };
         db.upsert_node_run(&nr2).unwrap();
@@ -1517,14 +1645,14 @@ mod tests {
     }
 
     #[test]
-    fn schema_initialization_sets_user_version_to_two_idempotently() {
+    fn schema_initialization_sets_user_version_to_three_idempotently() {
         let mem_db = AppDatabase::open_in_memory().unwrap();
         let mem_ver: i64 = mem_db
             .lock_conn()
             .unwrap()
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(mem_ver, 2);
+        assert_eq!(mem_ver, 3);
 
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("versioned.db");
@@ -1534,7 +1662,7 @@ mod tests {
             let file_ver: i64 = conn
                 .query_row("PRAGMA user_version;", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(file_ver, 2);
+            assert_eq!(file_ver, 3);
             conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         }
 
@@ -1544,7 +1672,167 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(reopened_ver, 2);
+        assert_eq!(reopened_ver, 3);
+    }
+
+    #[test]
+    fn v3_migration_adds_asr_trace_column_and_keeps_existing_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("v2.db");
+        {
+            let db = AppDatabase::open(&db_path).unwrap();
+            let preset = WorkflowPreset::builtin_presets()[1].clone();
+            let task = TaskRecord::new_from_preset("t-legacy", "a.mp4", &preset);
+            db.create_task(&task).unwrap();
+            let conn = db.lock_conn().unwrap();
+            // Rewind to the v2 shape: no `asr_trace_json`, `user_version = 2`.
+            conn.execute_batch(
+                "ALTER TABLE node_runs DROP COLUMN asr_trace_json;
+                 INSERT INTO node_runs (task_id, node_id, node_name, node_kind, status, updated_at)
+                 VALUES ('t-legacy', 'asr', 'ASR', 'asr', 'completed', '2026-12-01T00:00:00Z');
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        let reopened = AppDatabase::open(&db_path).unwrap();
+        let runs = reopened.list_node_runs("t-legacy").unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].node_id, "asr");
+        assert!(runs[0].asr_trace.is_none());
+
+        let version: i64 = reopened
+            .lock_conn()
+            .unwrap()
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+
+        // Idempotent: reopening an already-migrated database is a no-op.
+        drop(reopened);
+        let again = AppDatabase::open(&db_path).unwrap();
+        assert_eq!(again.list_node_runs("t-legacy").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn node_run_asr_trace_roundtrips_through_sqlite() {
+        let db = AppDatabase::open_in_memory().unwrap();
+        let preset = WorkflowPreset::builtin_presets()[1].clone();
+        let task = TaskRecord::new_from_preset("t-trace", "a.mp4", &preset);
+        db.create_task(&task).unwrap();
+
+        let trace = crate::models::AsrRouteTrace {
+            decision: crate::models::AsrRouteDecision::LanguageRoute,
+            resolved_model_ref: Some("local:kotoba-ja".to_string()),
+            engine_display: "whisper.cpp (kotoba)".to_string(),
+            engine_path: "/models/kotoba.bin".to_string(),
+            lang_param: Some("ja".to_string()),
+            pre_lid_summary: "single ja 0.96".to_string(),
+            degraded_reason: None,
+            samples: vec![crate::models::PreLidSample {
+                position_label: "middle".to_string(),
+                start_ms: 1_000,
+                end_ms: 21_000,
+                detected_lang: "ja".to_string(),
+                probability: 0.96,
+                rms_dbfs: -18.2,
+                shifted: false,
+            }],
+        };
+        let mut record = NodeRunRecord {
+            task_id: "t-trace".to_string(),
+            node_id: "asr".to_string(),
+            node_name: "ASR".to_string(),
+            node_kind: NodeKind::Asr,
+            status: NodeStatus::Completed,
+            model_used: Some("kotoba".to_string()),
+            backend_used: Some("vulkan".to_string()),
+            config_hash: Some("h".to_string()),
+            duration_ms: 1_234,
+            batches: 1,
+            retries: 0,
+            usage: None,
+            cost_summary: None,
+            input_cache_path: None,
+            output_cache_path: None,
+            log_summary: Some("backend=vulkan lang=ja".to_string()),
+            sanitized_error: None,
+            gpu_fallback_to_cpu: false,
+            asr_trace: Some(trace.clone()),
+            updated_at: "2026-12-12T10:00:00Z".to_string(),
+        };
+        db.upsert_node_run(&record).unwrap();
+        assert_eq!(
+            db.list_node_runs("t-trace").unwrap()[0].asr_trace,
+            Some(trace)
+        );
+
+        record.asr_trace = None;
+        db.upsert_node_run(&record).unwrap();
+        assert!(db.list_node_runs("t-trace").unwrap()[0].asr_trace.is_none());
+    }
+
+    #[test]
+    fn legacy_asr_migration_runs_once_and_never_resurrects_deleted_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets = tmp.path().join("assets");
+        let models = assets.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let model_path = models.join("ggml-medium-q5_0.bin");
+        std::fs::write(&model_path, b"stub-not-ggml").unwrap();
+
+        let mut settings = AppSettings {
+            active_asr_mode: crate::models::AsrMode::Local,
+            ..AppSettings::default()
+        };
+        settings.local_asr.model_path = Some(model_path.to_string_lossy().into_owned());
+
+        assert!(migrate_legacy_asr_settings_if_needed(
+            &mut settings,
+            &assets
+        ));
+        assert!(settings.asr_routing_migrated);
+        assert_eq!(settings.configured_local_models.len(), 1);
+        let migrated = &settings.configured_local_models[0];
+        assert_eq!(migrated.id, LEGACY_MIGRATED_MODEL_ID);
+        assert_eq!(migrated.official_tier.as_deref(), Some("medium"));
+        // A non-GGML stub file must not abort the migration.
+        assert_eq!(migrated.arch, crate::models::WhisperModelArch::Unknown);
+        assert_eq!(
+            settings.asr_fallback_model_ref.as_deref(),
+            Some("local:local-migrated-1")
+        );
+
+        // The user deletes the model, then restarts: nothing may come back.
+        settings.configured_local_models.clear();
+        settings.asr_fallback_model_ref = None;
+        assert!(!migrate_legacy_asr_settings_if_needed(
+            &mut settings,
+            &assets
+        ));
+        assert!(settings.configured_local_models.is_empty());
+        assert!(settings.asr_fallback_model_ref.is_none());
+    }
+
+    #[test]
+    fn legacy_asr_migration_maps_cloud_mode_and_ignores_missing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = AppSettings {
+            active_asr_mode: crate::models::AsrMode::Cloud,
+            active_cloud_asr_id: Some("groq".to_string()),
+            ..AppSettings::default()
+        };
+        settings.local_asr.model_path = Some("/nowhere/ggml-small.bin".to_string());
+
+        assert!(migrate_legacy_asr_settings_if_needed(
+            &mut settings,
+            tmp.path()
+        ));
+        assert!(settings.configured_local_models.is_empty());
+        assert_eq!(
+            settings.asr_fallback_model_ref.as_deref(),
+            Some("cloud:groq")
+        );
     }
 
     #[test]
@@ -1616,7 +1904,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     #[test]
@@ -1647,6 +1935,7 @@ mod tests {
             log_summary: None,
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: "2026-11-28T10:00:00Z".to_string(),
         };
 

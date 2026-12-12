@@ -317,6 +317,67 @@ pub(crate) fn save_provider_impl(
     }
 }
 
+/// Deletes a provider, its stored credential, its verification fingerprint, and every ASR
+/// reference that pointed at it (fallback model and language routes alike).
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_provider(
+    state: State<'_, AppState>,
+    kind: ProviderKind,
+    provider_id: String,
+) -> Result<(), CoreErrorPayload> {
+    delete_provider_impl(&state, kind, &provider_id).map_err(to_payload)
+}
+
+pub(crate) fn delete_provider_impl(
+    state: &AppState,
+    kind: ProviderKind,
+    provider_id: &str,
+) -> mini_sub_core::CoreResult<()> {
+    let id = provider_id.trim();
+    if id.is_empty() {
+        return Err(CoreError::Storage(
+            "provider_id cannot be empty".to_string(),
+        ));
+    }
+    let secret_ref = build_provider_secret_ref(kind, id)?;
+    let fingerprint_key = match kind {
+        ProviderKind::Llm => format!("llm:{id}"),
+        ProviderKind::Asr => format!("asr:{id}"),
+    };
+
+    match kind {
+        ProviderKind::Llm => state.db.delete_llm_provider(id)?,
+        ProviderKind::Asr => state.db.delete_asr_provider(id)?,
+    }
+    // The secret may already be gone; deleting it twice is harmless.
+    state.secrets.delete_secret(&secret_ref)?;
+
+    let mut settings = state.db.load_settings()?;
+    let mut changed = settings
+        .verified_provider_fingerprints
+        .remove(&fingerprint_key)
+        .is_some();
+
+    if matches!(kind, ProviderKind::Asr) {
+        let cloud_ref = format!("cloud:{id}");
+        if settings.asr_fallback_model_ref.as_deref() == Some(cloud_ref.as_str()) {
+            settings.asr_fallback_model_ref = None;
+            changed = true;
+        }
+        let before = settings.asr_language_routes.len();
+        settings
+            .asr_language_routes
+            .retain(|_, route| route.model_ref != cloud_ref);
+        changed |= settings.asr_language_routes.len() != before;
+    }
+
+    if changed {
+        state.db.save_settings(&settings)?;
+    }
+    Ok(())
+}
+
 /// Tests LLM or Cloud ASR connectivity; Cloud ASR endpoints without timestamps fail with `UnsupportedAsrNoTimestamps`.
 #[tauri::command]
 #[specta::specta]

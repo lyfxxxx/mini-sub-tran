@@ -42,6 +42,7 @@ import {
 import { probeFilesIsolated } from '@/utils/mediaProbe';
 import {
   READINESS_STATUS_TONE,
+  resolvePreviewAsrRoute,
   type ReadinessItem,
   type ReadinessStatus,
 } from '@/utils/readiness';
@@ -347,7 +348,11 @@ async function refreshCostEstimate(): Promise<void> {
     nodes: cloneData(editableNodes.value),
   };
   try {
-    const nextSummary = await apiClient.estimateTaskCost(totalDurationMs, snapshot);
+    const nextSummary = await apiClient.estimateTaskCost(
+      totalDurationMs,
+      snapshot,
+      sourceLanguage.value === 'auto' ? null : sourceLanguage.value,
+    );
     if (seq === estimateSeq) {
       costSummary.value = nextSummary;
     }
@@ -386,6 +391,8 @@ watch(
     () => configStore.settings,
     () => configStore.llmProviders,
     () => configStore.asrProviders,
+    // The source language scopes the ASR estimate (explicit language may hit a paid route).
+    sourceLanguage,
   ],
   () => {
     void refreshCostEstimate();
@@ -529,20 +536,43 @@ function nodeSubtitle(node: PipelineNode): string {
     return t(`presets.strategies.${node.llm_config.strategy}`);
   }
   if (node.kind === 'asr') {
-    // A node-level override changes what this step actually runs, so it must be visible here.
-    const overrideMode = node.asr_config?.mode_override;
-    if (overrideMode) {
-      return overrideMode === 'local'
-        ? t('newTask.asrLocalFree')
-        : t('newTask.asrCloudPaid');
-    }
-    return isLocalAsr.value ? t('newTask.asrLocalFree') : t('newTask.asrCloudPaid');
+    // Mirrors the resolver: node override > language route (explicit source language) > fallback.
+    const preview = asrRoutePreview.value;
+    const engine = preview.engineLabel || t('newTask.asrRouteUnset');
+    const lane =
+      preview.decision === 'nodeOverride'
+        ? t('newTask.asrRouteNodeOverride')
+        : preview.decision === 'languageRoute'
+          ? t('newTask.asrRouteLanguage', { lang: preview.langParam ?? 'auto' })
+          : preview.decision === 'degradedFallback'
+            ? t('newTask.asrRouteDegraded')
+            : preview.decision === 'mixedFallback'
+              ? t('newTask.asrRouteProbePending')
+              : t('newTask.asrRouteFallback');
+    return `${lane} · ${engine}`;
   }
   if (node.kind === 'extract_audio') {
     return selectedFiles.value[0]?.probe.format_name ?? '';
   }
   return '';
 }
+
+/** Routing preview shown under the ASR step (does not run anything). */
+const asrRoutePreview = computed(() => {
+  const asrNode = editableNodes.value.find((node) => node.kind === 'asr');
+  const overrideRef = asrNode?.asr_config?.local_model_override
+    ? `local:${asrNode.asr_config.local_model_override}`
+    : asrNode?.asr_config?.cloud_provider_id_override
+      ? `cloud:${asrNode.asr_config.cloud_provider_id_override}`
+      : null;
+  return resolvePreviewAsrRoute(
+    configStore.settings,
+    { llm_providers: configStore.llmProviders, asr_providers: configStore.asrProviders },
+    configStore.engineStatus,
+    sourceLanguage.value === 'auto' ? null : sourceLanguage.value,
+    overrideRef,
+  );
+});
 
 function formatStepCost(step: StepCostSummary): string {
   const state = step.price_state;

@@ -92,7 +92,62 @@ pub struct NodeRunRecord {
     /// keeps historical rows and JSON fixtures deserializing.
     #[serde(default)]
     pub gpu_fallback_to_cpu: bool,
+    /// ASR routing provenance (decision, engine, forwarded language, Pre-LID samples).
+    #[serde(default)]
+    pub asr_trace: Option<AsrRouteTrace>,
     pub updated_at: String,
+}
+
+/// One probe window evaluated by the AUTO 3-point language detector.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct PreLidSample {
+    /// Human-readable position label (`middle`, `15%`, `50%`, `80%`).
+    pub position_label: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// Language code reported by `whisper-cli -dl`.
+    pub detected_lang: String,
+    pub probability: f32,
+    /// Loudness of the used window in dBFS; silence windows slide before probing.
+    pub rms_dbfs: f32,
+    /// `true` when the window had to slide to escape a silent gap.
+    pub shifted: bool,
+}
+
+/// Why the runner picked the engine it did for one ASR step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum AsrRouteDecision {
+    /// A `PipelineNode::asr_config` override decided (never silently degraded).
+    NodeOverride,
+    /// An explicit or AUTO-detected language hit an enabled route.
+    LanguageRoute,
+    /// AUTO detection produced `Mixed` / `Uncertain`: fall back to the fallback model.
+    MixedFallback,
+    /// A route matched but its target was unusable, so the fallback model took over.
+    DegradedFallback,
+    /// No route applied; the mandatory fallback model ran.
+    DefaultFallback,
+}
+
+/// Persisted ASR routing provenance attached to a node run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AsrRouteTrace {
+    pub decision: AsrRouteDecision,
+    pub resolved_model_ref: Option<String>,
+    /// Friendly engine label (`whisper.cpp (medium)` / `Groq whisper-large-v3`).
+    pub engine_display: String,
+    /// Local binary/index path or cloud endpoint URL.
+    pub engine_path: String,
+    /// Language argument forwarded to the engine (`None` means AUTO).
+    pub lang_param: Option<String>,
+    pub pre_lid_summary: String,
+    pub degraded_reason: Option<String>,
+    #[serde(default)]
+    pub samples: Vec<PreLidSample>,
 }
 
 /// Batch grouping metadata for tasks created together.

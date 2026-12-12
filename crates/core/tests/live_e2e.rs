@@ -752,6 +752,7 @@ fn seed_asr_step_cache(
         log_summary: Some(format!("seeded cues={}", seed_doc.cues.len())),
         sanitized_error: None,
         gpu_fallback_to_cpu: false,
+        asr_trace: None,
         updated_at: Utc::now().to_rfc3339(),
     })
     .unwrap();
@@ -1641,6 +1642,7 @@ async fn live_e2e_real_llm_and_local_ffmpeg_full_pipeline() {
             log_summary: Some("track=0".to_string()),
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: Utc::now().to_rfc3339(),
         })
         .unwrap();

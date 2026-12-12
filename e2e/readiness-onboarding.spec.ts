@@ -4,9 +4,9 @@ import { expect, test, type Page } from '@playwright/test';
 const OVERFLOW_TOLERANCE_PX = 1;
 const BADGE_PENDING_RE = /pending|待配|待設定/;
 const BADGE_READY_RE = /^Ready$|^已就绪$|^已就緒$|^準備完了$/;
-const STATE_UNTESTED_RE = /Untested|待测试|待測試|未テスト/;
-const STATE_READY_RE = /^Ready$|^已就绪$|^已就緒$|^準備完了$/;
-const STATE_FAILED_RE = /Failed|测试失败|測試失敗|失敗/;
+const STATE_UNTESTED_RE = /not yet verified|Untested|尚未测试|尚未測試|待测试|待測試|未テスト/;
+const STATE_READY_RE = /^Ready$|verified \(|已通过测试|已通過測試|已就绪|已就緒|準備完了|テスト済み/;
+const STATE_FAILED_RE = /Failed|test failed|测试失败|測試失敗|失敗|失败/;
 const BADGE_FAILED_RE = /^Error$|^异常$|^異常$/;
 
 async function expectNoHorizontalOverflow(page: Page): Promise<void> {
@@ -52,12 +52,21 @@ test.describe('Readiness gate & first-run onboarding', () => {
     await expect(page.getByTestId('download-channel-bar')).toBeVisible();
     await expectNoAxeViolations(page, 'wizard-engines');
 
-    // Step 2 -> 3: engines -> ASR.
+    // Step 2 -> 3: engines -> ASR. The mandatory fallback gate keeps "Next" locked.
     await page.getByTestId('wizard-next-btn').click();
-    await expect(page.getByTestId('asr-mode-row')).toBeVisible();
-    await page.getByTestId('asr-mode-local').click();
-    await expect(page.getByTestId('whisper-tier-medium-q5_0')).toBeVisible();
+    await expect(page.getByTestId('wizard-asr-branch-local')).toBeVisible();
+    await expect(page.getByTestId('wizard-download-models-tile')).toBeVisible();
+    await expect(page.getByTestId('wizard-next-btn')).toBeDisabled();
+    await expect(page.getByTestId('wizard-skip-btn')).toBeEnabled();
     await expectNoAxeViolations(page, 'wizard-asr');
+
+    // Closed loop: install whisper-cli, download the recommended model, fallback auto-binds.
+    await page.getByTestId('download-whisper-cli-btn').click();
+    await page.getByTestId('wizard-download-models-tile').click();
+    await expect(page.getByTestId('download-whisper-models-modal')).toBeVisible();
+    await page.getByTestId('download-models-btn-ggml-base-q5_1').click();
+    await expect(page.getByTestId('download-whisper-models-modal')).toHaveCount(0);
+    await expect(page.getByTestId('wizard-next-btn')).toBeEnabled();
 
     // Step 3 -> 4: ASR -> LLM.
     await page.getByTestId('wizard-next-btn').click();
@@ -114,24 +123,22 @@ test.describe('Readiness gate & first-run onboarding', () => {
 
     await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_UNTESTED_RE);
 
-    // Editing endpoint and shared proxy invalidates the previous verification.
-    await page.getByTestId('asr-mode-cloud').click();
-    await page.getByTestId('asr-provider-proxy').fill('http://127.0.0.1:7890');
+    // Editing the shared proxy and endpoint through the modal invalidates the saved verification.
+    await page.getByTestId('edit-cloud-groq-whisper').click();
+    await page.getByTestId('cloud-asr-proxy').fill('http://127.0.0.1:7890');
     await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_UNTESTED_RE);
-    await page.getByTestId('asr-provider-base-url').fill('https://api.groq.com/openai/v2');
+    await page.getByTestId('cloud-asr-base-url').fill('https://api.groq.com/openai/v2');
     await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_UNTESTED_RE);
 
     // Testing an unsaved draft must NOT mark the stored provider ready.
-    await page.getByTestId('test-asr-btn').click();
-    await expect(page.getByTestId('asr-test-success')).toBeVisible();
+    await page.getByTestId('cloud-asr-test-btn').click();
+    await expect(page.getByTestId('cloud-asr-test-ok')).toBeVisible();
     await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_UNTESTED_RE);
-
-    // The saved provider is still the old endpoint, and the new proxy alone invalidates the LLM.
     await expect(page.getByTestId('sidebar-models-badge-label')).toHaveText(BADGE_PENDING_RE);
 
     // Saving the very same draft promotes the draft probe: no second round-trip needed.
-    await page.getByTestId('save-asr-btn').click();
-    await expect(page.getByTestId('asr-save-notice')).toBeVisible();
+    await page.getByTestId('cloud-asr-save-btn').click();
+    await expect(page.getByTestId('cloud-asr-editor-modal')).toHaveCount(0);
     await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_READY_RE);
 
     // Re-detect the LLM against the adopted proxy to reach a fully ready workspace.
@@ -147,17 +154,17 @@ test.describe('Readiness gate & first-run onboarding', () => {
     await page.goto('/?mockState=cloud-unverified');
     await page.getByTestId('nav-models').click();
     await page.getByTestId('models-tab-asr').click();
-    await page.getByTestId('asr-mode-cloud').click();
+    await page.getByTestId('edit-cloud-groq-whisper').click();
 
-    const urlField = page.getByTestId('asr-provider-base-url');
+    const urlField = page.getByTestId('cloud-asr-base-url');
     await urlField.fill('https://api.groq.com/openai/v2');
-    await page.getByTestId('test-asr-btn').click();
-    await expect(page.getByTestId('asr-test-success')).toBeVisible();
+    await page.getByTestId('cloud-asr-test-btn').click();
+    await expect(page.getByTestId('cloud-asr-test-ok')).toBeVisible();
 
     // Editing after the probe invalidates the remembered draft result.
     await urlField.fill('https://api.groq.com/openai/v3');
-    await page.getByTestId('save-asr-btn').click();
-    await expect(page.getByTestId('asr-save-notice')).toBeVisible();
+    await page.getByTestId('cloud-asr-save-btn').click();
+    await expect(page.getByTestId('cloud-asr-editor-modal')).toHaveCount(0);
     await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_UNTESTED_RE);
   });
 
@@ -165,17 +172,17 @@ test.describe('Readiness gate & first-run onboarding', () => {
     await page.goto('/?mockState=failed');
     await page.getByTestId('nav-models').click();
     await page.getByTestId('models-tab-asr').click();
-    await page.getByTestId('asr-mode-cloud').click();
+    await page.getByTestId('edit-cloud-groq-whisper').click();
 
-    await page.getByTestId('test-asr-btn').click();
-    await expect(page.getByTestId('asr-test-error')).toBeVisible();
+    await page.getByTestId('cloud-asr-test-btn').click();
+    await expect(page.getByTestId('cloud-asr-error')).toBeVisible();
     await expect(page.getByTestId('asr-readiness-pill')).toHaveText(STATE_FAILED_RE);
     await expect(page.getByTestId('sidebar-models-badge-label')).toHaveText(BADGE_FAILED_RE);
-    await expect(page.getByTestId('save-asr-btn')).toBeDisabled();
+    await expect(page.getByTestId('cloud-asr-save-btn')).toBeDisabled();
 
     // Retry keeps the form usable; the failure clears as soon as the draft is edited.
-    await page.getByTestId('asr-provider-name').fill('Groq Retry');
-    await expect(page.getByTestId('asr-test-error')).toHaveCount(0);
+    await page.getByTestId('cloud-asr-name').fill('Groq Retry');
+    await expect(page.getByTestId('cloud-asr-error')).toHaveCount(0);
   });
 
   test('workflow preset ASR node can pin a node-level override and save it', async ({ page }) => {

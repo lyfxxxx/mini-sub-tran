@@ -455,21 +455,24 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
         },
       },
       {
-        name: 'models-asr-cloud',
+        name: 'models-asr-pool',
         navigate: async () => {
           await page.getByTestId('nav-models').click();
           await page.getByTestId('models-tab-asr').click();
-          await page.getByTestId('asr-mode-cloud').click();
-          await expect(page.getByTestId('save-asr-btn')).toBeVisible();
+          await expect(page.getByTestId('asr-card-models')).toBeVisible();
+          await expect(page.getByTestId('open-add-cloud-asr-btn')).toBeVisible();
         },
       },
       {
-        name: 'models-asr-local',
+        name: 'models-asr-cloud-modal',
         navigate: async () => {
           await page.getByTestId('nav-models').click();
           await page.getByTestId('models-tab-asr').click();
-          await page.getByTestId('asr-mode-local').click();
-          await expect(page.getByTestId('download-whisper-cli-btn')).toBeVisible();
+          await page.getByTestId('open-add-cloud-asr-btn').click();
+          await expect(page.getByTestId('cloud-asr-editor-modal')).toBeVisible();
+          // Leave no overlay behind: the next view must stay clickable.
+          await page.getByTestId('cloud-asr-editor-close').click();
+          await expect(page.getByTestId('cloud-asr-editor-modal')).toHaveCount(0);
         },
       },
       {
