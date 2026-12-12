@@ -15,6 +15,7 @@ struct CliOptions {
     output_json_full: bool,
     print_progress: bool,
     vulkan_flag: bool,
+    detect_language: bool,
 }
 
 fn main() {
@@ -57,6 +58,11 @@ fn main() {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0);
+
+    if opts.detect_language {
+        emit_language_detection();
+        return;
+    }
 
     emit_progress_and_sleep(opts.print_progress, sleep_ms);
 
@@ -145,6 +151,9 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "-pp" | "--print-progress" => {
                 opts.print_progress = true;
             }
+            "-dl" | "--detect-language" => {
+                opts.detect_language = true;
+            }
             "--vulkan" => {
                 opts.vulkan_flag = true;
             }
@@ -183,6 +192,64 @@ fn should_fail_vulkan(argv0: &str, vulkan_flag: bool) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("vulkan"));
 
     vulkan_flag || argv0_is_vulkan || exe_is_vulkan || backend_env_is_vulkan
+}
+
+/// Emits the `whisper-cli -dl` stderr line and exits, mirroring the real binary's contract.
+///
+/// `FAKE_WHISPER_DL_SEQUENCE` is a comma-separated `lang:probability` list. When
+/// `FAKE_WHISPER_DL_STATE` names a writable file the call index is persisted there, so successive
+/// probe invocations walk the sequence (`ja:0.97,ja:0.95,ja:0.96`); without a state file the first
+/// entry is always reported.
+fn emit_language_detection() {
+    let sequence = env::var("FAKE_WHISPER_DL_SEQUENCE").unwrap_or_default();
+    let entries: Vec<(String, String)> = sequence
+        .split(',')
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (lang, prob) = trimmed.split_once(':').unwrap_or((trimmed, "0.99"));
+            let lang = lang.trim();
+            let prob = prob.trim();
+            if lang.is_empty() {
+                return None;
+            }
+            Some((lang.to_string(), prob.to_string()))
+        })
+        .collect();
+
+    let call_index = next_detection_call_index();
+    let (lang, prob) = if entries.is_empty() {
+        ("en".to_string(), "0.99".to_string())
+    } else {
+        entries[call_index % entries.len()].clone()
+    };
+
+    eprintln!("auto-detected language: {lang} (p = {prob})");
+    let _ = io::stderr().flush();
+}
+
+fn next_detection_call_index() -> usize {
+    let Ok(state_path) = env::var("FAKE_WHISPER_DL_STATE") else {
+        return 0;
+    };
+    let trimmed = state_path.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let path = Path::new(trimmed);
+    let current = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let _ = fs::write(path, (current + 1).to_string());
+    current
 }
 
 fn emit_progress_and_sleep(print_progress: bool, sleep_ms: u64) {

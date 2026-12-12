@@ -264,3 +264,119 @@ async fn downloader_handles_416_for_completed_and_stale_part_files() {
     assert_eq!(fs::read(&stale_dest).unwrap(), payload);
     assert_eq!(server.recorded_download_requests("/exact.bin").len(), 3);
 }
+
+#[tokio::test]
+async fn download_with_validator_commits_only_after_the_validator_accepts_the_partial_file() {
+    let server = MockHttpServer::start().await;
+    let mut payload = b"GGML".to_vec();
+    payload.extend(deterministic_payload(32 * 1024));
+    server.register_download("/custom.bin", payload.clone(), None);
+
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("models").join("custom.bin");
+    let part = temp.path().join("models").join("custom.bin.part");
+    let seen_part = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let seen_clone = Arc::clone(&seen_part);
+
+    ResumableDownloader::download_with_validator(
+        &server.url("/custom.bin"),
+        &dest,
+        None,
+        CancellationToken::new(),
+        |_, _| {},
+        move |candidate| {
+            // The validator must inspect the staging file, never the final destination.
+            seen_clone.lock().unwrap().push(candidate.exists());
+            assert_eq!(candidate.file_name().unwrap(), "custom.bin.part");
+            assert!(candidate.to_string_lossy().ends_with(".part"));
+            let bytes = fs::read(candidate).map_err(|err| CoreError::Storage(err.to_string()))?;
+            if bytes.starts_with(b"GGML") {
+                Ok(())
+            } else {
+                Err(CoreError::InvalidWorkflow(
+                    "invalid GGML model header: wrong magic number".to_string(),
+                ))
+            }
+        },
+    )
+    .await
+    .expect("magic-valid payload must commit");
+
+    assert_eq!(*seen_part.lock().unwrap(), vec![true]);
+    assert!(!part.exists(), ".part must be renamed away after commit");
+    assert_eq!(fs::read(&dest).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn download_with_validator_rolls_back_corrupt_payloads_and_keeps_destination_intact() {
+    let server = MockHttpServer::start().await;
+    server.register_download("/broken.bin", deterministic_payload(8 * 1024), None);
+
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("broken.bin");
+    let part = temp.path().join("broken.bin.part");
+    fs::write(&dest, b"previous-good-model").unwrap();
+
+    let err = ResumableDownloader::download_with_validator(
+        &server.url("/broken.bin"),
+        &dest,
+        None,
+        CancellationToken::new(),
+        |_, _| {},
+        |candidate| {
+            let bytes = fs::read(candidate).map_err(|e| CoreError::Storage(e.to_string()))?;
+            if bytes.starts_with(b"GGML") {
+                Ok(())
+            } else {
+                Err(CoreError::InvalidWorkflow(
+                    "invalid GGML model header: wrong magic number".to_string(),
+                ))
+            }
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(err, CoreError::InvalidWorkflow(_)));
+    assert!(
+        !part.exists(),
+        "rejected payload must delete the staging file"
+    );
+    assert_eq!(
+        fs::read(&dest).unwrap(),
+        b"previous-good-model",
+        "a failing validator must never overwrite the existing destination"
+    );
+}
+
+#[tokio::test]
+async fn download_with_validator_resumes_an_existing_partial_file() {
+    let server = MockHttpServer::start().await;
+    let mut payload = b"GGML".to_vec();
+    payload.extend(deterministic_payload(96 * 1024));
+    server.register_download("/resume.bin", payload.clone(), None);
+
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("resume.bin");
+    let part = temp.path().join("resume.bin.part");
+    fs::write(&part, &payload[..48 * 1024]).unwrap();
+
+    ResumableDownloader::download_with_validator(
+        &server.url("/resume.bin"),
+        &dest,
+        None,
+        CancellationToken::new(),
+        |_, _| {},
+        |_| Ok(()),
+    )
+    .await
+    .expect("resumable custom download must commit");
+
+    assert_eq!(fs::read(&dest).unwrap(), payload);
+    let requests = server.recorded_download_requests("/resume.bin");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].range_header.as_deref(),
+        Some(format!("bytes={}-", 48 * 1024).as_str())
+    );
+}

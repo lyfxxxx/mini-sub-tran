@@ -153,8 +153,90 @@ function verifyMirrorRewriting(assets) {
   return errors;
 }
 
-async function computeFileSha256Hex(filePath) {
-  return new Promise((resolve, reject) => {
+const MANIFEST_SLOTS = new Set(['fast', 'balanced', 'flagship']);
+const MANIFEST_LOCALES = ['zh-CN', 'zh-TW', 'en-US', 'ja-JP'];
+const VERSION_TRIPLET_RE = /^v?\d+\.\d+(?:\.\d+)?(?:[-+].*)?$/;
+
+/**
+ * Validates the optional manifest v2 recommendation fields.
+ *
+ * Everything is optional so a v1 manifest still passes, but whatever is present must be well typed:
+ * slots are constrained to the three recommendation buckets, localized maps must cover the four
+ * shipped locales, and `min_whisper_cli_version` must be a parsable triplet.
+ */
+export function verifyManifestV2Fields(entry, entryName) {
+  const errors = [];
+
+  if (entry.slot !== undefined && !MANIFEST_SLOTS.has(entry.slot)) {
+    errors.push(
+      `Asset '${entryName}' has invalid slot '${String(entry.slot)}' (expected fast, balanced, or flagship)`,
+    );
+  }
+  for (const flag of ['featured', 'recommended', 'probe_candidate']) {
+    if (entry[flag] !== undefined && typeof entry[flag] !== 'boolean') {
+      errors.push(`Asset '${entryName}' ${flag} must be a boolean`);
+    }
+  }
+  for (const text of ['quantization', 'params_label']) {
+    if (entry[text] !== undefined && !nonEmptyTrimmed(entry[text])) {
+      errors.push(`Asset '${entryName}' ${text} must be a non-empty string when present`);
+    }
+  }
+  if (
+    entry.min_whisper_cli_version !== undefined &&
+    (typeof entry.min_whisper_cli_version !== 'string' ||
+      !VERSION_TRIPLET_RE.test(entry.min_whisper_cli_version.trim()))
+  ) {
+    errors.push(
+      `Asset '${entryName}' min_whisper_cli_version must look like '1.7.0' (got '${String(entry.min_whisper_cli_version)}')`,
+    );
+  }
+
+  for (const mapName of ['display_titles', 'descriptions']) {
+    const map = entry[mapName];
+    if (map === undefined) {
+      continue;
+    }
+    if (!isPlainObject(map)) {
+      errors.push(`Asset '${entryName}' ${mapName} must be an object keyed by locale`);
+      continue;
+    }
+    for (const locale of MANIFEST_LOCALES) {
+      if (!nonEmptyTrimmed(map[locale])) {
+        errors.push(`Asset '${entryName}' ${mapName} is missing the '${locale}' entry`);
+      }
+    }
+    for (const key of Object.keys(map)) {
+      if (!MANIFEST_LOCALES.includes(key)) {
+        errors.push(`Asset '${entryName}' ${mapName} has unsupported locale '${key}'`);
+      }
+    }
+  }
+
+  if (entry.kind === 'whisper_model') {
+    // A v1 manifest carries no slot at all; only a partially-upgraded entry is suspicious.
+    if (entry.slot !== undefined && !MANIFEST_SLOTS.has(entry.slot)) {
+      errors.push(`Asset '${entryName}' whisper_model slot must be one of fast/balanced/flagship`);
+    }
+    if (entry.probe_candidate === true && entry.featured === false) {
+      errors.push(
+        `Asset '${entryName}' is a probe candidate but hidden (featured must not be false while it is the only probe)`,
+      );
+    }
+    if (entry.probe_candidate === true) {
+      const size = entry.size_bytes;
+      if (Number.isSafeInteger(size) && size > 200 * 1024 * 1024) {
+        errors.push(
+          `Asset '${entryName}' is too large to be an AUTO probe candidate (${size} bytes > 200 MB)`,
+        );
+      }
+    }
+  }
+
+  return errors;
+}
+
+async function computeFileSha256Hex(filePath) {  return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
     const stream = fs.createReadStream(filePath);
     stream.on('data', (chunk) => hash.update(chunk));
@@ -229,6 +311,8 @@ export async function verifyManifest(manifest, options = {}) {
         `Asset '${entryName}' size_bytes must be a positive integer (got ${String(entry.size_bytes)})`,
       );
     }
+
+    errors.push(...verifyManifestV2Fields(entry, entryName));
 
     if (
       id &&

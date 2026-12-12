@@ -123,6 +123,64 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Where an explicitly configured local GGML model came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum LocalModelSource {
+    /// Downloaded from the built-in manifest.
+    Managed,
+    /// Imported from a local `.bin` file or a direct URL.
+    Imported,
+}
+
+/// Language coverage of a GGML Whisper model, derived from the 48-byte header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum WhisperModelArch {
+    Multilingual,
+    EnglishOnly,
+    #[default]
+    Unknown,
+}
+
+/// A local GGML model the user explicitly added to the model pool.
+///
+/// This list is the single source of truth for local models: directories are never scanned to
+/// resurrect a deleted entry, so removing a row here really removes it from the UI and from every
+/// fallback/route reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ConfiguredLocalModel {
+    pub id: String,
+    pub display_name: String,
+    pub file_name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub source: LocalModelSource,
+    pub quantization: String,
+    pub arch: WhisperModelArch,
+    #[serde(default)]
+    pub official_tier: Option<String>,
+}
+
+/// One per-language ASR route pointing at a local model or a cloud provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AsrLanguageRoute {
+    /// `"local:<configured_model_id>"` or `"cloud:<provider_id>"`.
+    pub model_ref: String,
+    #[serde(default = "default_true")]
+    pub lock_detected_language: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Cloud connectivity verification record keyed by `"asr:<id>"` / `"llm:<id>"`.
 ///
 /// The `fingerprint` covers provider id, base URL, model, API-key fingerprint and the shared
@@ -168,6 +226,30 @@ pub struct AppSettings {
     /// Successful cloud connectivity probes keyed by `"asr:<id>"` / `"llm:<id>"`.
     #[serde(default)]
     pub verified_provider_fingerprints: BTreeMap<String, VerifiedProviderRecord>,
+    /// `true` once the legacy `active_asr_mode` settings were folded into the routing model.
+    #[serde(default)]
+    pub asr_routing_migrated: bool,
+    /// Optional download directory for `whisper-cli`; empty means `{assets_dir}/whisper`.
+    #[serde(default)]
+    pub whisper_cli_download_dir: Option<String>,
+    /// Optional download directory for GGML models; empty means `{assets_dir}/models`.
+    #[serde(default)]
+    pub model_download_dir: Option<String>,
+    /// Dedicated AUTO language-probe model. Never mirrored into `configured_local_models`.
+    #[serde(default)]
+    pub dedicated_probe_model_path: Option<String>,
+    /// Explicit local model pool; the only source for `local:<id>` references.
+    #[serde(default)]
+    pub configured_local_models: Vec<ConfiguredLocalModel>,
+    /// Mandatory fallback model (`"local:<id>"` | `"cloud:<provider_id>"`).
+    #[serde(default)]
+    pub asr_fallback_model_ref: Option<String>,
+    /// Enables the 3-point AUTO pre-LID probe when enabled language routes exist.
+    #[serde(default = "default_true")]
+    pub asr_auto_pre_detect: bool,
+    /// Optional per-language routes keyed by the normalized language key (`zh`, `ja`, …).
+    #[serde(default)]
+    pub asr_language_routes: BTreeMap<String, AsrLanguageRoute>,
 }
 
 impl Default for AppSettings {
@@ -195,6 +277,14 @@ impl Default for AppSettings {
             onboarding_completed: false,
             llm_skip_mode: false,
             verified_provider_fingerprints: BTreeMap::new(),
+            asr_routing_migrated: false,
+            whisper_cli_download_dir: None,
+            model_download_dir: None,
+            dedicated_probe_model_path: None,
+            configured_local_models: Vec::new(),
+            asr_fallback_model_ref: None,
+            asr_auto_pre_detect: true,
+            asr_language_routes: BTreeMap::new(),
         }
     }
 }

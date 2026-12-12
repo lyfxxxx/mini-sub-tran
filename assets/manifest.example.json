@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "2.0.0",
   "assets": [
     {
       "id": "whisper-cli-darwin-arm64-metal",
@@ -109,7 +109,26 @@
       "backend": "all",
       "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
       "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f11",
-      "size_bytes": 59746816
+      "size_bytes": 59746816,
+      "slot": "fast",
+      "featured": true,
+      "recommended": false,
+      "quantization": "Q5_1",
+      "params_label": "74M / 57 MB",
+      "min_whisper_cli_version": "1.5.0",
+      "probe_candidate": true,
+      "display_titles": {
+        "zh-CN": "Base · 轻量",
+        "zh-TW": "Base · 輕量",
+        "en-US": "Base · Lightweight",
+        "ja-JP": "Base · 軽量"
+      },
+      "descriptions": {
+        "zh-CN": "内存占用低，适合所有机型与 AUTO 语种预探测。",
+        "zh-TW": "記憶體佔用低，適合所有機型與 AUTO 語種預偵測。",
+        "en-US": "Low memory footprint, fine on any machine and the default AUTO probe.",
+        "ja-JP": "メモリ使用量が少なく、どの環境でも動作する AUTO 言語検出用の既定モデル。"
+      }
     },
     {
       "id": "ggml-large-v3-turbo-q8_0",
@@ -119,7 +138,26 @@
       "backend": "all",
       "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin",
       "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f12",
-      "size_bytes": 574041195
+      "size_bytes": 574041195,
+      "slot": "balanced",
+      "featured": false,
+      "recommended": false,
+      "quantization": "Q8_0",
+      "params_label": "809M / 574 MB",
+      "min_whisper_cli_version": "1.6.0",
+      "probe_candidate": false,
+      "display_titles": {
+        "zh-CN": "Large v3 Turbo · 均衡",
+        "zh-TW": "Large v3 Turbo · 均衡",
+        "en-US": "Large v3 Turbo · Balanced",
+        "ja-JP": "Large v3 Turbo · バランス"
+      },
+      "descriptions": {
+        "zh-CN": "速度与质量折中，中端显卡的备选方案。",
+        "zh-TW": "速度與品質折中，中階顯卡的備選方案。",
+        "en-US": "Speed/quality compromise for mid-range GPUs.",
+        "ja-JP": "速度と品質のバランス型。ミドルレンジ GPU 向けの選択肢。"
+      }
     },
     {
       "id": "ggml-medium-q5_0",
@@ -129,7 +167,26 @@
       "backend": "all",
       "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin",
       "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f13",
-      "size_bytes": 539201632
+      "size_bytes": 539201632,
+      "slot": "balanced",
+      "featured": true,
+      "recommended": true,
+      "quantization": "Q5_0",
+      "params_label": "769M / 539 MB",
+      "min_whisper_cli_version": "1.5.0",
+      "probe_candidate": false,
+      "display_titles": {
+        "zh-CN": "Medium · 均衡推荐",
+        "zh-TW": "Medium · 均衡推薦",
+        "en-US": "Medium · Recommended",
+        "ja-JP": "Medium · 推奨"
+      },
+      "descriptions": {
+        "zh-CN": "多语种质量与显存占用的最佳平衡，默认推荐。",
+        "zh-TW": "多語系品質與顯存佔用的最佳平衡，預設推薦。",
+        "en-US": "Best balance of multilingual quality and VRAM use; the default pick.",
+        "ja-JP": "多言語の品質と VRAM 使用量のバランスが最良。既定の推奨モデル。"
+      }
     },
     {
       "id": "ggml-large-v3-q5_0",
@@ -139,7 +196,26 @@
       "backend": "all",
       "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
       "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f14",
-      "size_bytes": 1081124352
+      "size_bytes": 1081124352,
+      "slot": "flagship",
+      "featured": true,
+      "recommended": false,
+      "quantization": "Q5_0",
+      "params_label": "1550M / 1.01 GB",
+      "min_whisper_cli_version": "1.6.0",
+      "probe_candidate": false,
+      "display_titles": {
+        "zh-CN": "Large v3 · 旗舰 (Q5_0)",
+        "zh-TW": "Large v3 · 旗艦 (Q5_0)",
+        "en-US": "Large v3 · Flagship (Q5_0)",
+        "ja-JP": "Large v3 · フラッグシップ (Q5_0)"
+      },
+      "descriptions": {
+        "zh-CN": "最高识别质量，显存友好的量化版本，适合 8 GB 以上显卡。",
+        "zh-TW": "最高辨識品質，顯存友善的量化版本，適合 8 GB 以上顯卡。",
+        "en-US": "Highest accuracy with a VRAM-friendly quantization for 8 GB+ GPUs.",
+        "ja-JP": "最高精度。VRAM 8 GB 以上の GPU 向けの量子化モデル。"
+      }
     },
     {
       "id": "ggml-large-v3",
@@ -149,7 +225,26 @@
       "backend": "all",
       "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",
       "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f15",
-      "size_bytes": 3094723852
+      "size_bytes": 3094723852,
+      "slot": "flagship",
+      "featured": true,
+      "recommended": false,
+      "quantization": "FP16",
+      "params_label": "1550M / 2.88 GB",
+      "min_whisper_cli_version": "1.6.0",
+      "probe_candidate": false,
+      "display_titles": {
+        "zh-CN": "Large v3 · 旗舰 (FP16)",
+        "zh-TW": "Large v3 · 旗艦 (FP16)",
+        "en-US": "Large v3 · Flagship (FP16)",
+        "ja-JP": "Large v3 · フラッグシップ (FP16)"
+      },
+      "descriptions": {
+        "zh-CN": "全精度版本，需要 12 GB 以上显存。",
+        "zh-TW": "全精度版本，需要 12 GB 以上顯存。",
+        "en-US": "Full-precision build; needs 12 GB+ of VRAM.",
+        "ja-JP": "非圧縮の最高精度版。VRAM 12 GB 以上が必要。"
+      }
     }
   ]
 }

@@ -1,5 +1,8 @@
-use super::hash::compute_node_config_hash;
-use crate::asr::{resolve_asr_for_node, AsrEngine, AsrOutput, CloudAsrClient, LocalWhisperEngine};
+use super::hash::{compute_asr_routing_signature, compute_node_config_hash_with_asr_routing};
+use crate::asr::{
+    normalize_route_lang_key, resolve_asr_for_step, run_multi_point_pre_lid, select_probe_model,
+    AsrEngine, AsrOutput, CloudAsrClient, LocalWhisperEngine,
+};
 use crate::cost::{
     aggregate_task_cost, compute_actual_asr_step_cost, compute_actual_step_cost,
     estimate_pre_run_with_context, refine_post_asr_with_context, AsrPricingMode, EstimateContext,
@@ -405,12 +408,18 @@ impl PipelineRunner {
             }
 
             let node = task.workflow_snapshot.nodes[step_index].clone();
-            let config_hash = compute_node_config_hash(
+            let routing_sig = compute_asr_routing_signature(
+                settings,
+                node.asr_config.as_ref(),
+                task.source_language.as_deref(),
+            );
+            let config_hash = compute_node_config_hash_with_asr_routing(
                 &node,
                 task.global_context.as_deref(),
                 task.source_language.as_deref(),
                 &task.target_language,
                 task.selected_audio_track,
+                routing_sig.as_deref(),
             );
 
             if !node.enabled {
@@ -567,15 +576,22 @@ impl PipelineRunner {
         }
 
         let existing_runs = self.db.list_node_runs(task_id)?;
+        let settings = self.db.load_settings()?;
         let mut first_mismatch = None;
 
         for (idx, node) in task.workflow_snapshot.nodes.iter().enumerate() {
-            let expected_hash = compute_node_config_hash(
+            let routing_sig = compute_asr_routing_signature(
+                &settings,
+                node.asr_config.as_ref(),
+                task.source_language.as_deref(),
+            );
+            let expected_hash = compute_node_config_hash_with_asr_routing(
                 node,
                 task.global_context.as_deref(),
                 task.source_language.as_deref(),
                 &task.target_language,
                 task.selected_audio_track,
+                routing_sig.as_deref(),
             );
             if !self.is_cached_step_valid(task_id, node, existing_runs.get(idx), &expected_hash)? {
                 first_mismatch = Some(idx);
@@ -903,6 +919,7 @@ impl PipelineRunner {
             log_summary: Some(format!("track={}", task.selected_audio_track)),
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -924,24 +941,12 @@ impl PipelineRunner {
         wav_path: &Path,
         settings: &AppSettings,
         asr_providers: &[AsrProviderConfig],
-        pricing_ctx: &PricingContext,
+        _pricing_ctx: &PricingContext,
         cancel: &CancellationToken,
         emit: &EventSink,
     ) -> CoreResult<(SubtitleDocument, PathBuf, StepCostSummary)> {
-        // Node-level `asr_config` (local model / cloud provider override) wins over globals so a
-        // template can pin one step to a specific engine without rewriting user settings.
-        let selection = resolve_asr_for_node(
-            settings,
-            asr_providers,
-            node.asr_config.as_ref(),
-            self.assets_dir.as_deref(),
-        )?;
-        let sem = match selection.mode {
-            AsrMode::Local => &self.local_whisper_sem,
-            AsrMode::Cloud => &self.cloud_task_sem,
-        };
-        let _permit = acquire_cancellable_permit(sem, cancel).await?;
-
+        // Surface the node as started before the probe: the UI must show progress while the
+        // (possibly seconds-long) language detection runs.
         let started = Instant::now();
         let running = build_running_record(&task.id, node, &config_hash, None, None);
         self.db.upsert_node_run(&running)?;
@@ -950,6 +955,60 @@ impl PipelineRunner {
             node_id: node.id.clone(),
             step_index,
         });
+
+        // AUTO pre-LID runs inside its own scope: the single local-Whisper permit is acquired and
+        // dropped there, *before* the main transcription permit is requested, so a 1-permit
+        // semaphore can never self-deadlock. The probe is best-effort: any failure degrades the
+        // routing to plain AUTO instead of failing the task.
+        let explicit_lang = task.source_language.as_deref();
+        let mut pre_lid_report = None;
+        if self.should_run_pre_lid(settings, node, explicit_lang) {
+            if let (Some(assets_dir), Some(duration_ms)) = (
+                self.assets_dir.as_deref(),
+                crate::asr::parse_wav_duration_ms(wav_path),
+            ) {
+                if let Some(probe_model) = select_probe_model(settings, assets_dir) {
+                    let work_dir = crate::asr::TempWorkDir::create("mini-sub-lid")?;
+                    let report_res = {
+                        let permit =
+                            acquire_cancellable_permit(&self.local_whisper_sem, cancel).await?;
+                        let res = run_multi_point_pre_lid(
+                            settings,
+                            &probe_model,
+                            wav_path,
+                            work_dir.path(),
+                            duration_ms,
+                            cancel,
+                        )
+                        .await;
+                        // Explicit drop: the permit must be free before the main ASR acquire below.
+                        drop(permit);
+                        res
+                    };
+                    match report_res {
+                        Ok(report) => pre_lid_report = Some(report),
+                        Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+
+        // Three-layer routing: node override (hard error) > language route (fail-safe degrade) >
+        // mandatory fallback model.
+        let selection = resolve_asr_for_step(
+            settings,
+            asr_providers,
+            node.asr_config.as_ref(),
+            explicit_lang,
+            pre_lid_report.as_ref().map(|report| &report.verdict),
+            self.assets_dir.as_deref(),
+        )?;
+        let sem = match selection.mode {
+            AsrMode::Local => &self.local_whisper_sem,
+            AsrMode::Cloud => &self.cloud_task_sem,
+        };
+        let _permit = acquire_cancellable_permit(sem, cancel).await?;
 
         let (asr_res, model_used) = match selection.mode {
             AsrMode::Local => {
@@ -978,7 +1037,7 @@ impl PipelineRunner {
                 let out = engine
                     .transcribe(
                         wav_path,
-                        task.source_language.as_deref(),
+                        selection.language_arg.as_deref(),
                         cancel.clone(),
                         cb,
                     )
@@ -998,7 +1057,7 @@ impl PipelineRunner {
                         let out = client
                             .transcribe(
                                 wav_path,
-                                task.source_language.as_deref(),
+                                selection.language_arg.as_deref(),
                                 cancel.clone(),
                                 cb,
                             )
@@ -1053,18 +1112,25 @@ impl PipelineRunner {
                 );
             }
         };
-        let step_cost = compute_actual_asr_step_cost(
-            &node.id,
-            &node.name,
-            asr_out.duration_ms,
-            &pricing_ctx.asr_pricing,
-        );
+        // Bill exactly the engine that ran this step: a routed cloud provider must use its own
+        // price instead of the globally active provider's.
+        let step_pricing =
+            AsrPricingMode::from_config(selection.mode, selection.cloud_provider.as_ref());
+        let step_cost =
+            compute_actual_asr_step_cost(&node.id, &node.name, asr_out.duration_ms, &step_pricing);
+        let mut route_trace = selection.route_trace.clone();
+        if let Some(report) = pre_lid_report.as_ref() {
+            route_trace.samples = report.samples.clone();
+        }
+        let route_summary = route_decision_tag(route_trace.decision);
         let log_summary = Some(format!(
-            "backend={} lang={} cues={} word_ts={}",
+            "backend={} lang={} cues={} word_ts={} route={} ref={}",
             asr_out.backend_used,
             asr_out.detected_language.as_deref().unwrap_or("unknown"),
             asr_out.document.cues.len(),
-            asr_out.document.has_word_timestamps
+            asr_out.document.has_word_timestamps,
+            route_summary,
+            route_trace.resolved_model_ref.as_deref().unwrap_or("none")
         ));
 
         let record = NodeRunRecord {
@@ -1086,6 +1152,7 @@ impl PipelineRunner {
             output_cache_path: Some(out_path.to_string_lossy().into_owned()),
             log_summary,
             sanitized_error: None,
+            asr_trace: Some(route_trace),
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -1337,6 +1404,7 @@ impl PipelineRunner {
             log_summary,
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -1385,6 +1453,35 @@ impl PipelineRunner {
             .secrets
             .get_secret(api_key_secret_ref)?
             .unwrap_or_default())
+    }
+
+    /// `true` when the AUTO 3-point probe is worth running for this step.
+    ///
+    /// Even when the answer is "no" (node override, explicit language, probe disabled, no enabled
+    /// route, or no local probe model), the routing below still resolves a target, it just skips
+    /// the detector and forwards AUTO untouched.
+    fn should_run_pre_lid(
+        &self,
+        settings: &AppSettings,
+        node: &PipelineNode,
+        explicit_lang: Option<&str>,
+    ) -> bool {
+        if node.asr_config.as_ref().is_some_and(|cfg| !cfg.is_noop()) {
+            return false;
+        }
+        if normalize_route_lang_key(explicit_lang).is_some() {
+            return false;
+        }
+        if !settings.asr_auto_pre_detect {
+            return false;
+        }
+        if self.assets_dir.is_none() {
+            return false;
+        }
+        settings
+            .asr_language_routes
+            .values()
+            .any(|route| route.enabled && !route.model_ref.trim().is_empty())
     }
 
     fn build_cloud_asr_client(
@@ -1514,6 +1611,7 @@ impl PipelineRunner {
             log_summary: None,
             sanitized_error: (!is_cancel).then_some(sanitized_err_str.clone()),
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -1671,6 +1769,17 @@ fn has_remaining_enabled_nodes(nodes: &[PipelineNode]) -> bool {
     nodes.iter().any(|n| n.enabled)
 }
 
+fn route_decision_tag(decision: crate::models::AsrRouteDecision) -> &'static str {
+    use crate::models::AsrRouteDecision;
+    match decision {
+        AsrRouteDecision::NodeOverride => "node_override",
+        AsrRouteDecision::LanguageRoute => "language_route",
+        AsrRouteDecision::MixedFallback => "mixed_fallback",
+        AsrRouteDecision::DegradedFallback => "degraded_fallback",
+        AsrRouteDecision::DefaultFallback => "default_fallback",
+    }
+}
+
 fn build_running_record(
     task_id: &str,
     node: &PipelineNode,
@@ -1697,6 +1806,7 @@ fn build_running_record(
         log_summary: None,
         sanitized_error: None,
         gpu_fallback_to_cpu: false,
+        asr_trace: None,
         updated_at: Utc::now().to_rfc3339(),
     }
 }
@@ -1726,6 +1836,7 @@ fn build_skipped_record(
         log_summary: Some(reason.to_string()),
         sanitized_error: None,
         gpu_fallback_to_cpu: false,
+        asr_trace: None,
         updated_at: Utc::now().to_rfc3339(),
     }
 }
@@ -1765,6 +1876,7 @@ async fn acquire_cancellable_permit(
 mod tests {
     use super::*;
     use crate::models::{SubtitleCue, WorkflowPreset, WorkflowSnapshot};
+    use crate::pipeline::hash::compute_node_config_hash;
     use crate::storage::InMemorySecretStore;
     use std::sync::Mutex;
 
@@ -1855,6 +1967,7 @@ mod tests {
             log_summary: None,
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: "2026-11-28T10:00:00Z".into(),
         })
         .unwrap();
@@ -1999,6 +2112,7 @@ mod tests {
             log_summary: None,
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: "2026-11-28T10:00:00Z".into(),
         })
         .unwrap();
@@ -2124,6 +2238,33 @@ mod tests {
         assert!(matches!(err, CoreError::Storage(_)));
     }
 
+    /// Registers a real (stub) binary + model so routing resolves a local fallback target.
+    fn configure_local_asr_fixture(settings: &mut AppSettings, dir: &Path) {
+        let bin = dir.join(if cfg!(windows) {
+            "whisper-cli.exe"
+        } else {
+            "whisper-cli"
+        });
+        let model = dir.join("ggml-small-q5_1.bin");
+        std::fs::write(&bin, b"stub").unwrap();
+        std::fs::write(&model, b"stub").unwrap();
+        settings.local_asr.whisper_bin_path = Some(bin.to_string_lossy().into_owned());
+        settings.local_asr.cpu_whisper_bin_path = Some(bin.to_string_lossy().into_owned());
+        settings.local_asr.model_path = Some(model.to_string_lossy().into_owned());
+        settings.configured_local_models = vec![crate::models::ConfiguredLocalModel {
+            id: "local-test".into(),
+            display_name: "small".into(),
+            file_name: "ggml-small-q5_1.bin".into(),
+            path: model.to_string_lossy().into_owned(),
+            size_bytes: 4,
+            source: crate::models::LocalModelSource::Managed,
+            quantization: "Q5_1".into(),
+            arch: crate::models::WhisperModelArch::Multilingual,
+            official_tier: Some("small".into()),
+        }];
+        settings.asr_fallback_model_ref = Some("local:local-test".into());
+    }
+
     #[tokio::test]
     async fn full_rerun_from_step_zero_clears_stale_final_cost_when_cancelled_before_asr() {
         use crate::models::{Currency, MediaProbe, ModelPricing, PriceState};
@@ -2143,8 +2284,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         );
-        settings.local_asr.cpu_whisper_bin_path = Some("dummy-whisper".into());
-        settings.local_asr.model_path = Some("dummy-model.bin".into());
+        configure_local_asr_fixture(&mut settings, tmp.path());
         settings.default_llm_provider_id = Some("p1".into());
         settings.default_llm_model_id = Some("m1".into());
         db.save_settings(&settings).unwrap();
@@ -2421,6 +2561,7 @@ mod tests {
             log_summary: None,
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: "2026-11-28T10:00:00Z".into(),
         })
         .unwrap();
@@ -2443,6 +2584,7 @@ mod tests {
             log_summary: None,
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
+            asr_trace: None,
             updated_at: "2026-11-28T10:00:01Z".into(),
         })
         .unwrap();

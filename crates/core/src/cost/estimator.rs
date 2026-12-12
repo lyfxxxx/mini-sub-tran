@@ -145,6 +145,12 @@ pub struct PricingContext {
     pub asr_mode: AsrMode,
     /// Per-provider ASR pricing, so a node-level provider override bills the right endpoint.
     pub asr_provider_pricings: HashMap<String, AsrPricingMode>,
+    /// Pricing of the mandatory fallback model (`asr_fallback_model_ref`).
+    pub asr_fallback_pricing: AsrPricingMode,
+    /// Per-language route pricing keyed by the normalized language key.
+    pub asr_route_pricings: HashMap<String, AsrPricingMode>,
+    /// Mirrors `AppSettings::asr_auto_pre_detect`; a dynamic AUTO route bills the fallback price.
+    pub asr_auto_pre_detect: bool,
     pub usd_to_cny_rate: Option<f64>,
 }
 
@@ -206,9 +212,30 @@ impl PricingContext {
             .as_deref()
             .and_then(|id| asr_providers.iter().find(|p| p.id == id && p.enabled));
 
+        let fallback_ref = settings
+            .asr_fallback_model_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| match settings.active_asr_mode {
+                AsrMode::Cloud => settings
+                    .active_cloud_asr_id
+                    .clone()
+                    .map(|id| format!("cloud:{id}")),
+                AsrMode::Local => settings.local_asr.model_path.as_deref().and_then(|path| {
+                    settings
+                        .configured_local_models
+                        .iter()
+                        .find(|m| m.path == path)
+                        .map(|m| format!("local:{}", m.id))
+                }),
+            });
+
         let mut ctx = Self {
             asr_pricing: AsrPricingMode::from_config(settings.active_asr_mode, active_cloud_asr),
             asr_mode: settings.active_asr_mode,
+            asr_auto_pre_detect: settings.asr_auto_pre_detect,
             asr_provider_pricings: asr_providers
                 .iter()
                 .filter(|p| p.enabled)
@@ -222,6 +249,19 @@ impl PricingContext {
             usd_to_cny_rate: settings.usd_to_cny_rate,
             ..Self::default()
         };
+
+        ctx.asr_fallback_pricing = ctx.pricing_for_model_ref(fallback_ref.as_deref());
+        ctx.asr_route_pricings = settings
+            .asr_language_routes
+            .iter()
+            .filter(|(_, route)| route.enabled && !route.model_ref.trim().is_empty())
+            .map(|(lang, route)| {
+                (
+                    lang.clone(),
+                    ctx.pricing_for_model_ref(Some(route.model_ref.as_str())),
+                )
+            })
+            .collect();
 
         for provider in llm_providers.iter().filter(|p| p.enabled) {
             for model in &provider.models {
@@ -330,7 +370,11 @@ pub fn estimate_pre_run_with_context(
         let step = match node.kind {
             NodeKind::ExtractAudio => local_free_step(&node.id, &node.name),
             NodeKind::Asr => {
-                let pricing = asr_pricing_for_node(node.asr_config.as_ref(), pricing_ctx);
+                let pricing = asr_pricing_for_step(
+                    node.asr_config.as_ref(),
+                    pricing_ctx,
+                    context.source_language.as_deref(),
+                );
                 estimate_asr_step(&node.id, &node.name, duration_ms, &pricing)
             }
             NodeKind::SmartSplit | NodeKind::LlmTransform => {
@@ -415,7 +459,11 @@ pub fn refine_post_asr_with_context(
         let step = match node.kind {
             NodeKind::ExtractAudio => local_free_step(&node.id, &node.name),
             NodeKind::Asr => {
-                let pricing = asr_pricing_for_node(node.asr_config.as_ref(), pricing_ctx);
+                let pricing = asr_pricing_for_step(
+                    node.asr_config.as_ref(),
+                    pricing_ctx,
+                    context.source_language.as_deref(),
+                );
                 estimate_asr_step(&node.id, &node.name, inferred_duration_ms, &pricing)
             }
             NodeKind::SmartSplit | NodeKind::LlmTransform => {
@@ -760,6 +808,53 @@ fn estimate_asr_step(
             }
         }
         AsrPricingMode::CloudUnconfigured => unconfigured_step(step_id, step_name),
+    }
+}
+
+impl PricingContext {
+    /// Prices a `"local:<id>"` / `"cloud:<provider_id>"` reference.
+    ///
+    /// Unknown or malformed references are priced as the fallback model so an estimate never shows
+    /// a cheaper engine than the one that will actually run.
+    pub fn pricing_for_model_ref(&self, model_ref: Option<&str>) -> AsrPricingMode {
+        let Some(raw) = model_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+            return AsrPricingMode::LocalFree;
+        };
+        let Some((kind, id)) = raw.split_once(':') else {
+            return self.asr_fallback_pricing;
+        };
+        match kind {
+            "local" => AsrPricingMode::LocalFree,
+            "cloud" => self
+                .asr_provider_pricings
+                .get(id)
+                .copied()
+                .unwrap_or(AsrPricingMode::CloudUnconfigured),
+            _ => self.asr_fallback_pricing,
+        }
+    }
+}
+
+/// Resolves the ASR pricing that a single step is expected to be billed with.
+///
+/// Priority mirrors the runner: a node override pins the engine, an explicit source language prices
+/// that route, and everything else (including a dynamic AUTO route) prices the fallback model.
+fn asr_pricing_for_step(
+    asr_config: Option<&AsrNodeConfig>,
+    pricing_ctx: &PricingContext,
+    source_language: Option<&str>,
+) -> AsrPricingMode {
+    if asr_config.is_some_and(|cfg| !cfg.is_noop()) {
+        return asr_pricing_for_node(asr_config, pricing_ctx);
+    }
+    match crate::asr::normalize_route_lang_key(source_language) {
+        Some(lang) => pricing_ctx
+            .asr_route_pricings
+            .get(&lang)
+            .copied()
+            .unwrap_or(pricing_ctx.asr_fallback_pricing),
+        // AUTO may be routed after the probe, so the mandatory fallback price is the safe estimate.
+        None => pricing_ctx.asr_fallback_pricing,
     }
 }
 
@@ -2979,5 +3074,87 @@ mod tests {
             0.1281,
             translate_bands,
         );
+    }
+
+    #[test]
+    fn pricing_context_prices_fallback_and_language_routes_by_engine() {
+        use crate::models::{AppSettings, AsrLanguageRoute, AsrProviderConfig, Currency};
+
+        let provider = AsrProviderConfig {
+            id: "groq".to_string(),
+            name: "Groq".to_string(),
+            base_url: "https://api.groq.com/openai/v1".to_string(),
+            model: "whisper-large-v3".to_string(),
+            api_key_secret_ref: "asr:groq".to_string(),
+            max_file_size_bytes: 25 * 1024 * 1024,
+            price_per_minute: Some(0.02),
+            currency: Currency::Usd,
+            enabled: true,
+        };
+        let mut settings = AppSettings {
+            asr_fallback_model_ref: Some("local:medium-1".to_string()),
+            ..AppSettings::default()
+        };
+        settings.asr_language_routes.insert(
+            "ja".to_string(),
+            AsrLanguageRoute {
+                model_ref: "cloud:groq".to_string(),
+                lock_detected_language: true,
+                enabled: true,
+            },
+        );
+
+        let ctx = PricingContext::from_settings_and_providers(&settings, &[], &[provider]);
+        assert_eq!(ctx.asr_fallback_pricing, AsrPricingMode::LocalFree);
+        assert_eq!(
+            ctx.asr_route_pricings.get("ja"),
+            Some(&AsrPricingMode::CloudPerHour {
+                price_per_hour: 1.2,
+                currency: Currency::Usd,
+            })
+        );
+        assert!(ctx.asr_auto_pre_detect);
+
+        // A local pool entry prices as free and an unknown cloud id prices as unconfigured.
+        assert_eq!(
+            ctx.pricing_for_model_ref(Some("local:whatever")),
+            AsrPricingMode::LocalFree
+        );
+        assert_eq!(
+            ctx.pricing_for_model_ref(Some("cloud:missing")),
+            AsrPricingMode::CloudUnconfigured
+        );
+        assert_eq!(ctx.pricing_for_model_ref(None), AsrPricingMode::LocalFree);
+
+        // The pre-run estimate for an explicit Japanese task bills the routed cloud provider.
+        let snapshot = crate::models::WorkflowSnapshot::with_nodes(vec![
+            crate::models::PipelineNode::extract_audio_default(),
+            crate::models::PipelineNode::asr_default(),
+        ]);
+        let ja = estimate_pre_run_with_context(
+            60_000,
+            &snapshot,
+            &ctx,
+            &EstimateContext::new(Some("ja-JP".to_string()), Some("zh-CN".to_string()), None),
+        );
+        let asr_step = ja.steps.iter().find(|s| s.node_id == "asr").unwrap();
+        assert_eq!(asr_step.currency, Some(Currency::Usd));
+        assert!(
+            matches!(ja.steps[0].price_state, PriceState::EstimatedRange { .. })
+                || ja.totals_by_currency.iter().any(|t| t.estimated_min > 0.0),
+            "routed Japanese ASR must not estimate as free: {:?}",
+            ja.totals_by_currency
+        );
+
+        // An English task without a route falls back to the free local model.
+        let en = estimate_pre_run_with_context(
+            60_000,
+            &snapshot,
+            &ctx,
+            &EstimateContext::new(Some("en".to_string()), Some("zh-CN".to_string()), None),
+        );
+        let asr_step = en.steps.iter().find(|s| s.node_id == "asr").unwrap();
+        assert_eq!(asr_step.price_state, PriceState::LocalFree);
+        assert_eq!(asr_step.actual_cost, Some(0.0));
     }
 }

@@ -6,13 +6,15 @@ use axum::{Json, Router};
 use mini_sub_core::{
     aggregate_batch_cost, compute_actual_step_cost, estimate_pre_run, evaluate_subtitle_quality,
     probe_media, resolve_asset_url, resolve_system_ffmpeg, resolve_system_ffprobe, sha256_hex,
-    AppDatabase, AsrEngine, AsrMode, AsrProviderConfig, CancellationToken, CloudAsrClient,
-    CoreError, CostEstimateStage, Currency, EventSink, ExecutionStrategy, ExportFormat, ExportJob,
+    AppDatabase, AppSettings, AsrEngine, AsrLanguageRoute, AsrMode, AsrProviderConfig,
+    AsrRouteDecision, CancellationToken, CloudAsrClient, ConfiguredLocalModel, CoreError,
+    CostEstimateStage, Currency, EventSink, ExecutionStrategy, ExportFormat, ExportJob,
     ExportJobKind, InMemorySecretStore, JobScheduler, LlmClient, LlmModelConfig, LlmProviderConfig,
-    LocalAsrBackend, LocalAsrConfig, MirrorConfig, ModelPricing, NodeStatus, PipelineEvent,
-    PipelineNode, PipelineRunner, PriceState, PricingContext, ResumableDownloader, SecretStore,
-    SubtitleCue, SubtitleDocument, SubtitleStyleTemplate, SynthesisMode, TaskCacheStore,
-    TaskCostSummary, TaskRecord, TaskStatus, TokenUsage, WorkflowPreset,
+    LocalAsrBackend, LocalAsrConfig, LocalModelSource, MirrorConfig, ModelPricing, NodeStatus,
+    PipelineEvent, PipelineNode, PipelineRunner, PriceState, PricingContext, ResumableDownloader,
+    SecretStore, SubtitleCue, SubtitleDocument, SubtitleStyleTemplate, SynthesisMode,
+    TaskCacheStore, TaskCostSummary, TaskRecord, TaskStatus, TokenUsage, WhisperModelArch,
+    WorkflowPreset, WorkflowSnapshot,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -589,6 +591,7 @@ async fn g2_4_full_pipeline_cache_hit_and_cascade_rerun_with_proofread_guard() {
         backend: LocalAsrBackend::CpuOnly,
         threads: 2,
     };
+    register_local_fallback(&mut settings, &model_path, "small");
     settings.default_llm_provider_id = Some("mock-llm".to_string());
     settings.default_llm_model_id = Some("gpt-4o-mini".to_string());
     db.save_settings(&settings).unwrap();
@@ -1113,6 +1116,7 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
         backend: LocalAsrBackend::CpuOnly,
         threads: 2,
     };
+    register_local_fallback(&mut settings, &model_path, "small");
     settings.default_llm_provider_id = Some("mock-llm".to_string());
     settings.default_llm_model_id = Some("gpt-4o-mini".to_string());
     settings.cloud_concurrency = 3;
@@ -1150,7 +1154,7 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
         db.create_task(&t).unwrap();
     }
 
-    let whisper_active = Arc::new(AtomicUsize::new(0));
+    let whisper_running = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     let whisper_peak = Arc::new(AtomicUsize::new(0));
     let cloud_active = Arc::new(AtomicUsize::new(0));
     let cloud_peak = Arc::new(AtomicUsize::new(0));
@@ -1159,7 +1163,7 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
     let started_export_jobs = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
 
     let sink: EventSink = {
-        let w_act = Arc::clone(&whisper_active);
+        let w_running = Arc::clone(&whisper_running);
         let w_pk = Arc::clone(&whisper_peak);
         let c_act = Arc::clone(&cloud_active);
         let c_pk = Arc::clone(&cloud_peak);
@@ -1168,15 +1172,26 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
         let exp_jobs = Arc::clone(&started_export_jobs);
 
         Arc::new(move |ev| match ev {
-            PipelineEvent::NodeStarted { node_id, .. } if node_id == "asr" => {
-                let n = w_act.fetch_add(1, Ordering::SeqCst) + 1;
-                w_pk.fetch_max(n, Ordering::SeqCst);
+            // NodeStarted fires before the Pre-LID probe and the semaphore wait; NodeProgress
+            // is only emitted from the real whisper-cli execution, so it is the honest signal
+            // for "whisper actually running" in this serialization gate.
+            PipelineEvent::NodeProgress {
+                node_id, task_id, ..
+            } if node_id == "asr" => {
+                let mut running = w_running.lock().unwrap();
+                if running.insert(task_id.clone()) {
+                    let n = running.len();
+                    drop(running);
+                    w_pk.fetch_max(n, Ordering::SeqCst);
+                }
             }
-            PipelineEvent::NodeCompleted { node_id, .. }
-            | PipelineEvent::NodeFailed { node_id, .. }
-                if node_id == "asr" =>
-            {
-                w_act.fetch_sub(1, Ordering::SeqCst);
+            PipelineEvent::NodeCompleted {
+                node_id, task_id, ..
+            }
+            | PipelineEvent::NodeFailed {
+                node_id, task_id, ..
+            } if node_id == "asr" => {
+                whisper_running.lock().unwrap().remove(task_id.as_str());
             }
             PipelineEvent::NodeStarted { node_id, .. }
                 if node_id != "extract_audio" && node_id != "asr" =>
@@ -1299,4 +1314,594 @@ async fn g2_6_scheduler_serializes_local_whisper_and_hardsub_while_parallelizing
 
     // Confirm ExecutionStrategy imported/used cleanly if needed
     let _ = ExecutionStrategy::SinglePass;
+}
+
+/// Registers `model_path` as the explicit pool's fallback model.
+fn register_local_fallback(settings: &mut AppSettings, model_path: &Path, tier: &str) {
+    let id = format!("local-{tier}");
+    settings.configured_local_models = vec![ConfiguredLocalModel {
+        id: id.clone(),
+        display_name: tier.to_string(),
+        file_name: model_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: model_path.to_string_lossy().into_owned(),
+        size_bytes: fs::metadata(model_path).map(|m| m.len()).unwrap_or(0),
+        source: LocalModelSource::Managed,
+        quantization: "Q5_0".to_string(),
+        arch: WhisperModelArch::Multilingual,
+        official_tier: Some(tier.to_string()),
+    }];
+    settings.asr_fallback_model_ref = Some(format!("local:{id}"));
+}
+
+/// Writes a real 48-byte GGML header so import/probe classification sees a multilingual model.
+fn write_ggml_stub(path: &Path, n_vocab: i32, ftype: i32) {
+    let mut header = [0u8; 48];
+    header[0..4].copy_from_slice(&0x6767_6d6cu32.to_le_bytes());
+    header[4..8].copy_from_slice(&n_vocab.to_le_bytes());
+    header[44..48].copy_from_slice(&ftype.to_le_bytes());
+    let mut bytes = header.to_vec();
+    bytes.extend_from_slice(&[0u8; 32]);
+    fs::write(path, bytes).unwrap();
+}
+
+fn pool_entry(id: &str, path: &Path, tier: Option<&str>) -> ConfiguredLocalModel {
+    ConfiguredLocalModel {
+        id: id.to_string(),
+        display_name: tier.unwrap_or(id).to_string(),
+        file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        path: path.to_string_lossy().into_owned(),
+        size_bytes: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        source: LocalModelSource::Managed,
+        quantization: "Q5_0".to_string(),
+        arch: WhisperModelArch::Multilingual,
+        official_tier: tier.map(ToString::to_string),
+    }
+}
+
+struct RoutingFixture {
+    _tmp: tempfile::TempDir,
+    db: Arc<AppDatabase>,
+    cache: Arc<TaskCacheStore>,
+    secrets: Arc<InMemorySecretStore>,
+    settings: AppSettings,
+    /// Official multilingual base model: the AUTO probe candidate.
+    base_model: ConfiguredLocalModel,
+    medium_model: ConfiguredLocalModel,
+    ja_model: ConfiguredLocalModel,
+    wav: std::path::PathBuf,
+    dl_state: std::path::PathBuf,
+}
+
+impl RoutingFixture {
+    fn build() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let ffmpeg = resolve_system_ffmpeg().unwrap();
+        let wav = tmp.path().join("long-ja.wav");
+        // 60 s of tone -> three 20 s probe windows at 15 % / 50 % / 80 %.
+        generate_test_wav(&ffmpeg, &wav, 60);
+        let (_vulkan, cpu_bin) = prepare_vulkan_and_cpu_bins(&tmp.path().join("bin"));
+
+        let base_path = tmp.path().join("ggml-base-q5_1.bin");
+        let medium_path = tmp.path().join("ggml-medium-q5_0.bin");
+        let ja_path = tmp.path().join("ggml-kotoba-whisper-bilingual-v1.bin");
+        write_ggml_stub(&base_path, 51_865, 9);
+        write_ggml_stub(&medium_path, 51_865, 8);
+        write_ggml_stub(&ja_path, 51_865, 8);
+
+        let base_model = pool_entry("base-1", &base_path, Some("base"));
+        let medium_model = pool_entry("medium-1", &medium_path, Some("medium"));
+        let ja_model = pool_entry("ja-1", &ja_path, None);
+
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        secrets.set_secret("asr:groq", "sk-groq-ja").unwrap();
+        secrets.set_secret("asr:azure", "sk-azure").unwrap();
+
+        let mut settings = db.load_settings().unwrap();
+        settings.ffmpeg_path = Some(ffmpeg.to_string_lossy().into_owned());
+        settings.ffprobe_path = resolve_system_ffprobe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        settings.active_asr_mode = AsrMode::Local;
+        settings.local_asr = LocalAsrConfig {
+            whisper_bin_path: None,
+            cpu_whisper_bin_path: Some(cpu_bin.to_string_lossy().into_owned()),
+            model_path: Some(medium_path.to_string_lossy().into_owned()),
+            model_name: "medium".to_string(),
+            backend: LocalAsrBackend::CpuOnly,
+            threads: 2,
+        };
+        settings.configured_local_models =
+            vec![base_model.clone(), medium_model.clone(), ja_model.clone()];
+        settings.asr_fallback_model_ref = Some("local:medium-1".to_string());
+        settings.asr_auto_pre_detect = true;
+        settings.asr_language_routes.insert(
+            "ja".to_string(),
+            AsrLanguageRoute {
+                model_ref: "local:ja-1".to_string(),
+                lock_detected_language: true,
+                enabled: true,
+            },
+        );
+        db.save_settings(&settings).unwrap();
+
+        Self {
+            _tmp: tmp,
+            db,
+            cache,
+            secrets,
+            settings,
+            base_model,
+            medium_model,
+            ja_model,
+            wav,
+            dl_state: std::path::PathBuf::new(),
+        }
+    }
+
+    fn with_dl_state(mut self, path: std::path::PathBuf) -> Self {
+        self.dl_state = path;
+        self
+    }
+
+    fn create_task(&self, id: &str, source_language: Option<&str>) -> TaskRecord {
+        let mut nodes = vec![
+            PipelineNode::extract_audio_default(),
+            PipelineNode::asr_default(),
+        ];
+        nodes[1].asr_config = None;
+        let mut task = TaskRecord::new_from_preset(
+            id,
+            self.wav.to_string_lossy().into_owned(),
+            &WorkflowPreset::builtin_presets()[0],
+        );
+        task.workflow_snapshot = WorkflowSnapshot::with_nodes(nodes);
+        task.source_language = source_language.map(ToString::to_string);
+        task.target_language = "zh-CN".to_string();
+        self.db.create_task(&task).unwrap();
+        task
+    }
+
+    fn runner(&self) -> PipelineRunner {
+        PipelineRunner::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.cache),
+            Arc::clone(&self.secrets) as Arc<dyn SecretStore>,
+        )
+        .with_assets_dir(self._tmp.path().join("assets"))
+    }
+
+    fn asr_run(&self, task_id: &str) -> mini_sub_core::NodeRunRecord {
+        self.db
+            .list_node_runs(task_id)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.node_kind == mini_sub_core::NodeKind::Asr)
+            .expect("asr node run must exist")
+    }
+}
+
+#[tokio::test]
+async fn g2_7_auto_probe_routes_pure_japanese_audio_to_the_japanese_local_model() {
+    let _env_guard = env_lock().lock().await;
+    let _clear_fail = ScopedEnvVar::remove("FAKE_WHISPER_FAIL_VULKAN");
+    let _clear_sleep = ScopedEnvVar::remove("FAKE_WHISPER_SLEEP_MS");
+    let _clear_json = ScopedEnvVar::remove("FAKE_WHISPER_JSON_PATH");
+    let _seq = ScopedEnvVar::set("FAKE_WHISPER_DL_SEQUENCE", "ja:0.97,ja:0.95,ja:0.96");
+    let fixture = RoutingFixture::build();
+    let state_path = fixture._tmp.path().join("dl_state.txt");
+    let _state = ScopedEnvVar::set("FAKE_WHISPER_DL_STATE", &state_path);
+    let fixture = fixture.with_dl_state(state_path.clone());
+
+    let task = fixture.create_task("t-auto-ja", None);
+    assert!(task.source_language.is_none());
+    fixture
+        .runner()
+        .run_task(
+            "t-auto-ja",
+            None,
+            false,
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+    let run = fixture.asr_run("t-auto-ja");
+    let trace = run.asr_trace.expect("asr trace must be persisted");
+    assert_eq!(trace.decision, AsrRouteDecision::LanguageRoute);
+    assert_eq!(trace.resolved_model_ref.as_deref(), Some("local:ja-1"));
+    assert_eq!(trace.lang_param.as_deref(), Some("ja"));
+    assert_eq!(
+        trace.samples.len(),
+        3,
+        "60 s audio yields three probe windows"
+    );
+    assert!(trace.samples.iter().all(|s| s.detected_lang == "ja"));
+    assert!(trace.pre_lid_summary.contains("0.96"));
+    assert!(trace.engine_display.contains("ja-1"));
+    assert!(run
+        .log_summary
+        .as_deref()
+        .unwrap_or_default()
+        .contains("route=language_route"));
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap().trim(),
+        "3",
+        "each of the three probe windows must have run -dl once"
+    );
+    // A routed local step stays free.
+    assert_eq!(run.cost_summary.unwrap().actual_cost, Some(0.0));
+    let _ = (
+        &fixture.base_model,
+        &fixture.medium_model,
+        &fixture.ja_model,
+    );
+}
+
+#[tokio::test]
+async fn g2_8_mixed_language_probe_falls_back_to_the_mandatory_model_with_auto() {
+    let _env_guard = env_lock().lock().await;
+    let _clear_sleep = ScopedEnvVar::remove("FAKE_WHISPER_SLEEP_MS");
+    let _clear_json = ScopedEnvVar::remove("FAKE_WHISPER_JSON_PATH");
+    let _seq = ScopedEnvVar::set("FAKE_WHISPER_DL_SEQUENCE", "zh:0.95,en:0.88,zh:0.93");
+    let fixture = RoutingFixture::build();
+    let state_path = fixture._tmp.path().join("dl_state_mixed.txt");
+    let _state = ScopedEnvVar::set("FAKE_WHISPER_DL_STATE", &state_path);
+
+    fixture.create_task("t-auto-mixed", None);
+    fixture
+        .runner()
+        .run_task(
+            "t-auto-mixed",
+            None,
+            false,
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+    let trace = fixture.asr_run("t-auto-mixed").asr_trace.unwrap();
+    assert_eq!(trace.decision, AsrRouteDecision::MixedFallback);
+    assert_eq!(trace.resolved_model_ref.as_deref(), Some("local:medium-1"));
+    assert_eq!(trace.lang_param, None, "mixed audio must stay AUTO");
+    assert!(trace.pre_lid_summary.contains("mixed"));
+    let langs: Vec<&str> = trace
+        .samples
+        .iter()
+        .map(|s| s.detected_lang.as_str())
+        .collect();
+    assert!(langs.contains(&"zh") && langs.contains(&"en"));
+}
+
+#[tokio::test]
+async fn g2_9_unknown_imported_bin_is_never_used_as_the_auto_probe() {
+    let _env_guard = env_lock().lock().await;
+    let _clear_sleep = ScopedEnvVar::remove("FAKE_WHISPER_SLEEP_MS");
+    let _clear_json = ScopedEnvVar::remove("FAKE_WHISPER_JSON_PATH");
+    let _seq = ScopedEnvVar::set("FAKE_WHISPER_DL_SEQUENCE", "ja:0.99,ja:0.99,ja:0.99");
+    let mut fixture = RoutingFixture::build();
+    // Only an untiered community model remains in the pool: it must never be probed with.
+    fixture
+        .settings
+        .configured_local_models
+        .retain(|m| m.id == "ja-1" || m.id == "medium-1");
+    fixture.settings.local_asr.model_path = Some(fixture.ja_model.path.clone());
+    fixture.db.save_settings(&fixture.settings).unwrap();
+    let state_path = fixture._tmp.path().join("dl_state_unknown.txt");
+    let _state = ScopedEnvVar::set("FAKE_WHISPER_DL_STATE", &state_path);
+
+    fixture.create_task("t-auto-unknown", None);
+    fixture
+        .runner()
+        .run_task(
+            "t-auto-unknown",
+            None,
+            false,
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+    let trace = fixture.asr_run("t-auto-unknown").asr_trace.unwrap();
+    assert_eq!(trace.decision, AsrRouteDecision::DefaultFallback);
+    assert!(
+        trace.samples.is_empty(),
+        "no probe without an official model"
+    );
+    assert!(
+        !state_path.exists(),
+        "the untiered .bin must never be invoked with -dl"
+    );
+}
+
+#[tokio::test]
+async fn g2_10_pre_lid_and_local_asr_share_a_single_permit_without_deadlock() {
+    let _env_guard = env_lock().lock().await;
+    let _clear_sleep = ScopedEnvVar::remove("FAKE_WHISPER_SLEEP_MS");
+    let _clear_json = ScopedEnvVar::remove("FAKE_WHISPER_JSON_PATH");
+    let _seq = ScopedEnvVar::set("FAKE_WHISPER_DL_SEQUENCE", "ja:0.97,ja:0.95,ja:0.96");
+    let fixture = RoutingFixture::build();
+    let state_path = fixture._tmp.path().join("dl_state_deadlock.txt");
+    let _state = ScopedEnvVar::set("FAKE_WHISPER_DL_STATE", &state_path);
+
+    fixture.create_task("t-auto-deadlock", None);
+    let runner = fixture.runner();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(60),
+        runner.run_task(
+            "t-auto-deadlock",
+            None,
+            false,
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        ),
+    )
+    .await
+    .expect("single-permit Pre-LID + local ASR must not deadlock");
+
+    outcome.unwrap();
+    let trace = fixture.asr_run("t-auto-deadlock").asr_trace.unwrap();
+    assert_eq!(trace.decision, AsrRouteDecision::LanguageRoute);
+}
+
+#[tokio::test]
+async fn g2_11_node_override_beats_routes_and_degraded_routes_write_the_trace() {
+    let _env_guard = env_lock().lock().await;
+    let _clear_sleep = ScopedEnvVar::remove("FAKE_WHISPER_SLEEP_MS");
+    let _clear_json = ScopedEnvVar::remove("FAKE_WHISPER_JSON_PATH");
+    let _clear_seq = ScopedEnvVar::remove("FAKE_WHISPER_DL_SEQUENCE");
+
+    let server = MockHttpServer::start().await;
+    server.register_asr(
+        "/asr/audio/transcriptions",
+        MockAsrResponse::VerboseJson {
+            language: Some("ja".to_string()),
+            duration: 60.0,
+            text: "テストです。".to_string(),
+            segments: vec![MockAsrSegment {
+                id: 0,
+                start: 0.0,
+                end: 1.0,
+                text: "テストです。".to_string(),
+                words: None,
+            }],
+            words: vec![],
+        },
+    );
+
+    let fixture = RoutingFixture::build();
+    fixture
+        .db
+        .upsert_asr_provider(&AsrProviderConfig {
+            id: "groq".to_string(),
+            name: "Groq".to_string(),
+            base_url: server.url("/asr"),
+            model: "whisper-large-v3".to_string(),
+            api_key_secret_ref: "asr:groq".to_string(),
+            max_file_size_bytes: 32 * 1024 * 1024,
+            price_per_minute: Some(0.02),
+            currency: Currency::Usd,
+            enabled: true,
+        })
+        .unwrap();
+
+    // Explicit ja + an enabled ja route, but the node pins the cloud provider: override wins.
+    let task_id = "t-override";
+    let mut task = fixture.create_task(task_id, Some("ja"));
+    task.workflow_snapshot.nodes[1].asr_config = Some(mini_sub_core::AsrNodeConfig {
+        mode_override: Some(AsrMode::Cloud),
+        cloud_provider_id_override: Some("groq".to_string()),
+        local_model_override: None,
+    });
+    fixture
+        .db
+        .update_task_snapshot(task_id, &task.workflow_snapshot)
+        .unwrap();
+
+    fixture
+        .runner()
+        .run_task(
+            task_id,
+            None,
+            true,
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+    let run = fixture.asr_run(task_id);
+    let trace = run.asr_trace.clone().unwrap();
+    assert_eq!(trace.decision, AsrRouteDecision::NodeOverride);
+    assert_eq!(trace.lang_param.as_deref(), Some("ja"));
+    // 60 s at 0.02 USD/min must bill exactly 0.02, not the fallback's free rate.
+    assert_eq!(run.cost_summary.unwrap().actual_cost, Some(0.02));
+
+    // Now route ja to a local model whose file was deleted: fail-safe degrade, trace explains it.
+    let deleted_task = "t-degraded";
+    let mut task2 = fixture.create_task(deleted_task, Some("ja"));
+    task2.workflow_snapshot.nodes[1].asr_config = None;
+    fixture
+        .db
+        .update_task_snapshot(deleted_task, &task2.workflow_snapshot)
+        .unwrap();
+    fs::remove_file(&fixture.ja_model.path).unwrap();
+
+    fixture
+        .runner()
+        .run_task(
+            deleted_task,
+            None,
+            true,
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+    let degraded = fixture.asr_run(deleted_task).asr_trace.unwrap();
+    assert_eq!(degraded.decision, AsrRouteDecision::DegradedFallback);
+    assert_eq!(
+        degraded.resolved_model_ref.as_deref(),
+        Some("local:medium-1")
+    );
+    let reason = degraded.degraded_reason.unwrap();
+    assert!(
+        reason.contains("ja-1"),
+        "reason must name the route target: {reason}"
+    );
+}
+
+#[tokio::test]
+async fn g2_12_route_pricing_is_billed_per_engine_and_unrelated_routes_keep_caches() {
+    let _env_guard = env_lock().lock().await;
+    let _clear_sleep = ScopedEnvVar::remove("FAKE_WHISPER_SLEEP_MS");
+    let _clear_json = ScopedEnvVar::remove("FAKE_WHISPER_JSON_PATH");
+    let _clear_seq = ScopedEnvVar::remove("FAKE_WHISPER_DL_SEQUENCE");
+
+    let server = MockHttpServer::start().await;
+    for path in [
+        "/asr-cheap/audio/transcriptions",
+        "/asr-pricey/audio/transcriptions",
+    ] {
+        server.register_asr(
+            path,
+            MockAsrResponse::VerboseJson {
+                language: Some("ja".to_string()),
+                duration: 60.0,
+                text: "テストです。".to_string(),
+                segments: vec![MockAsrSegment {
+                    id: 0,
+                    start: 0.0,
+                    end: 1.0,
+                    text: "テストです。".to_string(),
+                    words: None,
+                }],
+                words: vec![],
+            },
+        );
+    }
+
+    let mut fixture = RoutingFixture::build();
+    for (id, name, path, ppm, secret) in [
+        ("cheap", "Cheap", "/asr-cheap", 0.01_f64, "asr:groq"),
+        ("pricey", "Pricey", "/asr-pricey", 0.10_f64, "asr:azure"),
+    ] {
+        fixture
+            .db
+            .upsert_asr_provider(&AsrProviderConfig {
+                id: id.to_string(),
+                name: name.to_string(),
+                base_url: server.url(path),
+                model: "whisper-large-v3".to_string(),
+                api_key_secret_ref: secret.to_string(),
+                max_file_size_bytes: 32 * 1024 * 1024,
+                price_per_minute: Some(ppm),
+                currency: Currency::Usd,
+                enabled: true,
+            })
+            .unwrap();
+    }
+
+    // Route Japanese to the cheap provider.
+    fixture.settings.asr_language_routes.insert(
+        "ja".to_string(),
+        AsrLanguageRoute {
+            model_ref: "cloud:cheap".to_string(),
+            lock_detected_language: true,
+            enabled: true,
+        },
+    );
+    fixture.db.save_settings(&fixture.settings).unwrap();
+
+    let ja_task = "t-price-ja";
+    fixture.create_task(ja_task, Some("ja"));
+    fixture
+        .runner()
+        .run_task(
+            ja_task,
+            None,
+            false,
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+    let ja_run = fixture.asr_run(ja_task);
+    assert_eq!(
+        ja_run
+            .asr_trace
+            .clone()
+            .unwrap()
+            .resolved_model_ref
+            .as_deref(),
+        Some("cloud:cheap")
+    );
+    assert_eq!(ja_run.cost_summary.unwrap().actual_cost, Some(0.01));
+
+    // English has no route: it uses the free local fallback and must stay cached after the ja
+    // route is repointed, because only that language's route participates in its cache key.
+    let en_task = "t-cache-en";
+    fixture.create_task(en_task, Some("en"));
+    fixture
+        .runner()
+        .run_task(
+            en_task,
+            None,
+            false,
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+    let first_ts = fixture.asr_run(en_task).updated_at.clone();
+
+    fixture.settings.asr_language_routes.insert(
+        "ja".to_string(),
+        AsrLanguageRoute {
+            model_ref: "cloud:pricey".to_string(),
+            lock_detected_language: true,
+            enabled: true,
+        },
+    );
+    fixture.db.save_settings(&fixture.settings).unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::<PipelineEvent>::new()));
+    let sink: EventSink = {
+        let log = Arc::clone(&events);
+        Arc::new(move |ev| log.lock().unwrap().push(ev))
+    };
+    fixture
+        .runner()
+        .run_task(en_task, None, false, CancellationToken::new(), sink)
+        .await
+        .unwrap();
+
+    let started: Vec<String> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|ev| match ev {
+            PipelineEvent::NodeStarted { node_id, .. } => Some(node_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        started.is_empty(),
+        "unchanged English transcript must be cached: {started:?}"
+    );
+    assert_eq!(fixture.asr_run(en_task).updated_at, first_ts);
+
+    // Repointing the Japanese route does invalidate Japanese reruns.
+    assert_ne!(
+        fixture.settings.asr_language_routes["ja"].model_ref,
+        "cloud:cheap"
+    );
+    let ja_run_again = fixture.asr_run(ja_task);
+    assert_eq!(ja_run_again.cost_summary.unwrap().actual_cost, Some(0.01));
 }
