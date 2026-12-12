@@ -11,6 +11,7 @@ import {
   evaluateReadiness,
   getProbeStatus,
   getRuleHealth,
+  isCloudAsrProviderVerified,
   providerFingerprintKey,
   resolvePreviewAsrRoute,
   type ReadinessInput,
@@ -515,6 +516,40 @@ describe('readiness state machine (5+1)', () => {
     expect(snapshot.llm.reason).toBe('llmSkipped');
     expect(snapshot.allReady).toBe(true);
     expect(snapshot.pendingCount).toBe(0);
+  });
+
+  it('isCloudAsrProviderVerified judges each provider by its own fingerprint', () => {
+    const dto = providers();
+    const groq = dto.asr_providers[0];
+    // Fallback is the LOCAL model, yet the cloud provider used by a route can be verified.
+    const routed = verifiedLlmSettings(settings(), dto);
+    expect(isCloudAsrProviderVerified(routed, groq)).toBe(false);
+
+    const verified = {
+      ...routed,
+      verified_provider_fingerprints: {
+        ...routed.verified_provider_fingerprints,
+        [providerFingerprintKey('asr', groq.id)]: {
+          fingerprint: computeProviderFingerprint({
+            kind: 'asr',
+            providerId: groq.id,
+            baseUrl: groq.base_url,
+            model: groq.model,
+            apiKeyFingerprint: groq.api_key_fingerprint,
+            draftApiKey: '',
+            proxyUrl: null,
+          }),
+          verified_at: '2026-12-12T00:00:00Z',
+          timestamp_granularity: null,
+        } satisfies VerifiedProviderRecord,
+      },
+    };
+    expect(isCloudAsrProviderVerified(verified, groq)).toBe(true);
+
+    // Editing the proxy invalidates this provider only, without touching readiness.asr.
+    expect(
+      isCloudAsrProviderVerified({ ...verified, proxy_url: 'http://127.0.0.1:7890' }, groq),
+    ).toBe(false);
   });
 
   it('fingerprints are stable across whitespace/trailing slashes and change on drafts', () => {

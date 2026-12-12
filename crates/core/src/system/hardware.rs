@@ -120,9 +120,12 @@ pub fn available_space_for(dir: &Path) -> u64 {
     let mut best: Option<(usize, u64)> = None;
     for disk in disks.list() {
         let mount = disk.mount_point();
-        // Windows mounts may print as `\?\C:/` or `C:/`; normalize both sides so a canonical
-        // (verbatim-prefixed) directory still matches its volume.
-        if mount_key(mount) != dir_key && !dir.starts_with(mount) {
+        // Normalized, case-insensitive **prefix** match with directory boundaries: a mount key
+        // like `c:\` must match a subdir key `c:\models` (and its verbatim/case variants), but
+        // never `c:\models-old`. A plain `==` here would silently fall back to the
+        // case-sensitive `Path::starts_with` and miss lowercase drive letters on Windows.
+        let mount_prefix = with_trailing_separator(&mount_key(mount));
+        if dir_key != mount_key(mount) && !dir_key.starts_with(&mount_prefix) {
             continue;
         }
         let depth = mount.components().count();
@@ -134,6 +137,15 @@ pub fn available_space_for(dir: &Path) -> u64 {
         }
     }
     best.map(|(_, bytes)| bytes).unwrap_or(0)
+}
+
+/// Appends the platform separator unless the key already ends with one (`C:\`, `/`).
+fn with_trailing_separator(key: &str) -> String {
+    if key.ends_with('\\') || key.ends_with('/') {
+        key.to_string()
+    } else {
+        format!("{key}\\")
+    }
 }
 
 /// Normalized, case-insensitive mount key with `\?\` verbatim prefixes removed.
@@ -552,6 +564,47 @@ mod tests {
         assert!(gpu.has_accel);
         assert_eq!(gpu.vram_mb, None);
         assert_eq!(gpu.summary, "Apple M2 Pro");
+    }
+
+    #[test]
+    fn available_space_matches_subdirectories_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Models");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let direct = available_space_for(&dir);
+        assert!(direct > 0, "an existing dir must resolve to a real volume");
+
+        // Lower-cased, NON-canonical custom dir string (exactly what a user types into the
+        // storage modal): canonicalize fails, so the raw fallback path must still match the
+        // volume through the normalized prefix, not the case-sensitive starts_with fallback.
+        let lower_root = tmp.path().to_string_lossy().to_lowercase();
+        let lower_dir = std::path::PathBuf::from(format!(
+            "{}\\models\\nested",
+            lower_root.trim_end_matches(['\\', '/'])
+        ));
+        let via_lower = available_space_for(&lower_dir);
+        assert!(
+            via_lower > 0,
+            "lowercase subdir must resolve to the same volume (got 0 for {})",
+            lower_dir.display()
+        );
+        // Free space drifts while other processes write; a same-volume match is "close enough".
+        assert!(
+            direct.abs_diff(via_lower) < 1024 * 1024 * 1024,
+            "same volume => free space within 1 GB ({direct} vs {via_lower})"
+        );
+
+        // Directory-boundary check: a sibling sharing the prefix resolves to the same volume
+        // (never 0 / a different mount); the real guard is with_trailing_separator.
+        let sibling = tmp.path().join("Models-backup");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling_space = available_space_for(&sibling);
+        assert!(sibling_space > 0);
+        assert!(sibling_space.abs_diff(direct) < 1024 * 1024 * 1024);
+        assert_eq!(with_trailing_separator(r"c:\models"), r"c:\models\");
+        assert_eq!(with_trailing_separator(r"c:\"), r"c:\");
+        assert_eq!(with_trailing_separator("/"), "/");
     }
 
     #[test]

@@ -27,6 +27,7 @@ import { formatBytes } from '@/utils/format';
 import {
   autoPreDetectEnabled,
   fallbackModelRef,
+  isCloudAsrProviderVerified,
   getModelBindings,
   getProbeStatus,
   getRuleHealth,
@@ -748,7 +749,7 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
                     {{ fallbackTagText }}
                   </span>
                   <span
-                    v-if="configStore.readiness.asr.status === 'ready' && providerBindings(row.provider).fallbackModelRef"
+                    v-if="isCloudAsrProviderVerified(configStore.settings, row.provider)"
                     class="px-1.5 py-0.5 rounded-[6px] border border-hairline bg-surface-muted text-xs text-ink-muted tabular-nums"
                   >
                     {{ t('asr.models.verifiedTag') }}

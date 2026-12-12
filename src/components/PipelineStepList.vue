@@ -795,9 +795,14 @@ const asrRerunLang = ref('auto');
 
 // Keep the rerun language select in sync with the task being inspected, so switching tasks
 // never reruns with the previous task's pinned language.
-watch(task, (next) => {
-  asrRerunLang.value = next?.source_language ?? 'auto';
-});
+watch(
+  task,
+  (next) => {
+    asrRerunLang.value = next?.source_language ?? 'auto';
+  },
+  // Immediate: the dock may mount with a task whose language is already pinned.
+  { immediate: true },
+);
 
 const asrDecisionLabel = computed(() => {
   const decision = activeAsrTrace.value?.decision;

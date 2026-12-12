@@ -261,6 +261,42 @@ export function getModelBindings(settings: AppSettings, modelRef: string): Model
   };
 }
 
+/** Minimal provider fields needed to (re)compute a Cloud ASR fingerprint. */
+export interface CloudAsrFingerprintInput {
+  id: string;
+  base_url: string;
+  model: string;
+  api_key_fingerprint: string | null;
+}
+
+/**
+ * `true` when the stored verification fingerprint still matches the saved provider config.
+ *
+ * Per-provider on purpose: a provider used only by a language route (not the fallback) must
+ * still be able to show its own verified state.
+ */
+export function isCloudAsrProviderVerified(
+  settings: AppSettings,
+  provider: CloudAsrFingerprintInput,
+): boolean {
+  const record = verifiedFingerprints(settings)[providerFingerprintKey('asr', provider.id)];
+  if (!record) {
+    return false;
+  }
+  return (
+    record.fingerprint ===
+    computeProviderFingerprint({
+      kind: 'asr',
+      providerId: provider.id,
+      baseUrl: provider.base_url,
+      model: provider.model,
+      apiKeyFingerprint: provider.api_key_fingerprint,
+      draftApiKey: '',
+      proxyUrl: settings.proxy_url,
+    })
+  );
+}
+
 /** Health of one language rule: non-blocking, degrades to the fallback model at runtime. */
 export interface RuleHealth {
   lang: string;

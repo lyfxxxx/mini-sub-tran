@@ -251,6 +251,23 @@ fn part_file_of(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Case-insensitive `strip_prefix`: returns `path` relative to `root` even when the drive or
+/// directory casing differs (Windows), mirroring [`is_inside`]. `None` when `path` is outside.
+fn relative_path_under(path: &Path, root: &Path) -> Option<PathBuf> {
+    let root_key = canonical_path_key(root);
+    let mut components: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if canonical_path_key(dir) == root_key {
+            let relative: PathBuf = components.iter().rev().collect();
+            return Some(relative);
+        }
+        components.push(dir.file_name()?.to_os_string());
+        current = dir.parent();
+    }
+    None
+}
+
 /// Copies the given files (plus their `.part` resumes) into `to` with size verification, then
 /// deletes the source copies. Never touches directories or unrelated files.
 fn migrate_managed_files(
@@ -259,17 +276,17 @@ fn migrate_managed_files(
     to: &Path,
 ) -> mini_sub_core::CoreResult<()> {
     for (_, path) in files {
-        let Ok(relative) = path.strip_prefix(from) else {
-            continue;
-        };
         for candidate in [path.clone(), part_file_of(path)] {
-            let rel = candidate
-                .strip_prefix(from)
-                .map_err(|_| CoreError::Storage("migration path escaped its root".to_string()))?;
-            let dest = to.join(rel);
             if !candidate.is_file() {
                 continue;
             }
+            let Some(rel) = relative_path_under(&candidate, from) else {
+                return Err(CoreError::Storage(format!(
+                    "migration path escaped its root: {}",
+                    candidate.display()
+                )));
+            };
+            let dest = to.join(rel);
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -284,7 +301,6 @@ fn migrate_managed_files(
             }
             std::fs::remove_file(&candidate)?;
         }
-        let _ = relative; // kept for readability; the loop above already carries the prefix
     }
     Ok(())
 }
@@ -297,7 +313,7 @@ fn repoint_managed_models_after_move(
     moved: &[(String, PathBuf)],
 ) {
     for (id, path) in moved {
-        let Ok(relative) = path.strip_prefix(old_dir) else {
+        let Some(relative) = relative_path_under(path, old_dir) else {
             continue;
         };
         let updated = new_dir.join(relative).to_string_lossy().into_owned();
@@ -316,8 +332,11 @@ fn repoint_managed_models_after_move(
     ] {
         if let Some(raw) = slot.as_deref() {
             let path = Path::new(raw);
-            if moved.iter().any(|(_, moved_path)| moved_path == path) {
-                if let Ok(relative) = path.strip_prefix(old_dir) {
+            if moved
+                .iter()
+                .any(|(_, moved_path)| paths_equivalent(moved_path, path))
+            {
+                if let Some(relative) = relative_path_under(path, old_dir) {
                     *slot = Some(new_dir.join(relative).to_string_lossy().into_owned());
                 }
             }
@@ -392,8 +411,7 @@ fn remove_tree_files(root: &Path) -> mini_sub_core::CoreResult<()> {
 /// Rewrites every stored path that lived under `old_dir` so settings follow the migrated files.
 fn repoint_settings_after_move(settings: &mut AppSettings, old_dir: &Path, new_dir: &Path) {
     let repoint = |raw: &str| -> Option<String> {
-        let path = Path::new(raw);
-        let relative = path.strip_prefix(old_dir).ok()?;
+        let relative = relative_path_under(Path::new(raw), old_dir)?;
         Some(new_dir.join(relative).to_string_lossy().into_owned())
     };
 
@@ -1252,6 +1270,62 @@ mod tests {
             imported_after.path,
             imported_model.to_string_lossy(),
             "imported path must not be repointed"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_tolerates_drive_and_directory_casing_differences() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(&tmp);
+        // Register the managed model with a deliberately different drive/dir casing than the
+        // effective old dir derives from `assets_dir` (Windows is case-insensitive).
+        let real_model = state.assets_dir.join("models").join("ggml-base-q5_1.bin");
+        std::fs::create_dir_all(real_model.parent().unwrap()).unwrap();
+        write_ggml(&real_model, 51_865, 9);
+        let cased_path = {
+            // Lower-case the whole string: on a case-preserving FS at least one segment will
+            // differ in case from the canonical form (skip when the tempdir is already lower).
+            let lower = real_model.to_string_lossy().to_lowercase();
+            if lower == real_model.to_string_lossy() {
+                return;
+            }
+            lower
+        };
+
+        let mut settings = db_of(&state).load_settings().unwrap();
+        settings.configured_local_models = vec![ConfiguredLocalModel {
+            id: "managed-case".into(),
+            display_name: "base".into(),
+            file_name: "ggml-base-q5_1.bin".into(),
+            path: cased_path.clone(),
+            size_bytes: 64,
+            source: mini_sub_core::LocalModelSource::Managed,
+            quantization: "Q5_1".into(),
+            arch: mini_sub_core::WhisperModelArch::Multilingual,
+            official_tier: Some("base".into()),
+        }];
+        settings.local_asr.model_path = Some(cased_path.clone());
+        db_of(&state).save_settings(&settings).unwrap();
+
+        let target = tmp.path().join("cased-target");
+        update_storage_dir_impl(&state, "model", &target.to_string_lossy(), true)
+            .await
+            .unwrap();
+
+        assert!(
+            target.join("ggml-base-q5_1.bin").is_file(),
+            "the casing-drifted model must still be migrated"
+        );
+        assert!(!real_model.exists());
+        let after = db_of(&state).load_settings().unwrap();
+        assert_eq!(
+            after.configured_local_models[0].path,
+            target.join("ggml-base-q5_1.bin").to_string_lossy(),
+            "pool path must be repointed despite casing drift"
+        );
+        assert_eq!(
+            after.local_asr.model_path.as_deref(),
+            Some(target.join("ggml-base-q5_1.bin").to_string_lossy().as_ref())
         );
     }
 
