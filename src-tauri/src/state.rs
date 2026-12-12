@@ -1,5 +1,6 @@
 use mini_sub_core::{
-    AppDatabase, CoreResult, EventSink, FileSecretStore, JobScheduler, SecretStore, TaskCacheStore,
+    migrate_legacy_asr_settings_if_needed, AppDatabase, CoreResult, EventSink, FileSecretStore,
+    HardwareProfileDto, JobScheduler, SecretStore, TaskCacheStore,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,6 +25,8 @@ pub struct AppState {
     pub active_downloads: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// One-shot, cached network-region probe result; never blocks cold start twice.
     pub detected_region: Arc<tokio::sync::OnceCell<NetworkRegionDto>>,
+    /// One-shot hardware capability probe backing the model recommendation banner.
+    pub hardware_profile: Arc<tokio::sync::OnceCell<HardwareProfileDto>>,
 }
 
 impl AppState {
@@ -39,9 +42,16 @@ impl AppState {
         let secrets: Arc<dyn SecretStore> =
             Arc::new(FileSecretStore::new(app_data_dir.join("secrets.json")));
         let mut settings = db.load_settings()?;
-        // Self-heal whisper-cli / model paths from the managed assets dir and `PATH`
-        // so a fresh install is usable without manually re-importing the same files.
+        // Fold legacy `active_asr_mode` into the two-layer routing model exactly once. The
+        // `asr_routing_migrated` flag keeps a deleted model from being resurrected on restart.
+        let mut settings_changed =
+            migrate_legacy_asr_settings_if_needed(&mut settings, &assets_dir);
+        // Repair binary paths only (never models): a missing model must stay missing so the UI can
+        // report it instead of silently re-binding whatever file happens to sit in the folder.
         if crate::commands::assets::heal_local_asr(&mut settings, &assets_dir) {
+            settings_changed = true;
+        }
+        if settings_changed {
             db.save_settings(&settings)?;
         }
         let scheduler = JobScheduler::from_deps(
@@ -64,6 +74,7 @@ impl AppState {
             tray_sleep_active: Arc::new(AtomicBool::new(false)),
             active_downloads: Arc::new(Mutex::new(HashMap::new())),
             detected_region: Arc::new(tokio::sync::OnceCell::new()),
+            hardware_profile: Arc::new(tokio::sync::OnceCell::new()),
         })
     }
 

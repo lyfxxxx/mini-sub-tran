@@ -1,3 +1,4 @@
+pub mod asr_models;
 pub mod assets;
 pub mod config;
 pub mod proofread;

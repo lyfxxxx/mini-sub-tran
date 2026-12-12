@@ -84,6 +84,7 @@ pub async fn estimate_task_cost(
     state: State<'_, AppState>,
     duration_ms: u64,
     snapshot: WorkflowSnapshot,
+    source_language: Option<String>,
 ) -> Result<TaskCostSummary, CoreErrorPayload> {
     snapshot.validate().map_err(to_payload)?;
     let settings = state.db.load_settings().map_err(to_payload)?;
@@ -91,7 +92,16 @@ pub async fn estimate_task_cost(
     let asr_providers = state.db.list_asr_providers().map_err(to_payload)?;
     let pricing_ctx =
         PricingContext::from_settings_and_providers(&settings, &llm_providers, &asr_providers);
-    let est_ctx = EstimateContext::new(None, Some(settings.default_target_language.clone()), None);
+    // The source language scopes the ASR estimate: an explicit language may hit a routed (possibly
+    // paid) provider, while AUTO is priced against the mandatory fallback model.
+    let source_language = source_language
+        .map(|lang| lang.trim().to_string())
+        .filter(|lang| !lang.is_empty() && !lang.eq_ignore_ascii_case("auto"));
+    let est_ctx = EstimateContext::new(
+        source_language,
+        Some(settings.default_target_language.clone()),
+        None,
+    );
     Ok(estimate_pre_run_with_context(
         duration_ms,
         &snapshot,

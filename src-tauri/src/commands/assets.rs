@@ -2,13 +2,15 @@ use super::{clean_opt_str, detect_system_fonts_async, to_payload};
 use crate::events::{DownloadPhase, DownloadProgressEvent};
 use crate::state::AppState;
 use mini_sub_core::{
-    builtin_manifest, detect_available_encoders, extract_archive_safely, probe_network_region,
-    resolve_asset_url, resolve_ffmpeg_bin, resolve_ffprobe_bin_opt, resolve_whisper_assets,
-    validate_path_segment, AppDatabase, AppSettings, AssetEntry, AssetKind, CoreError,
-    CoreErrorPayload, HardwareEncoder, MirrorConfig, NetworkRegionDto, ResumableDownloader,
-    SystemFont,
+    builtin_manifest, detect_available_encoders, effective_models_dir, effective_whisper_cli_dir,
+    extract_archive_safely, inspect_ggml_header, load_effective_manifest, probe_network_region,
+    resolve_asset_url, resolve_ffmpeg_bin, resolve_ffprobe_bin_opt, validate_path_segment,
+    AppDatabase, AppSettings, AssetEntry, AssetKind, ConfiguredLocalModel, CoreError,
+    CoreErrorPayload, HardwareEncoder, LocalModelSource, MirrorConfig, NetworkRegionDto,
+    ResumableDownloader, SystemFont, WhisperModelArch,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, State};
 use tauri_specta::Event as _;
@@ -29,6 +31,15 @@ pub struct EngineStatusDto {
     pub whisper_model_path: Option<String>,
     pub whisper_model_name: String,
     pub available_encoders: Vec<HardwareEncoder>,
+    /// Runtime existence of every explicitly configured model, keyed by `ConfiguredLocalModel.id`.
+    ///
+    /// Kept out of the persisted settings so a stale `true` can never survive a file deletion.
+    pub local_model_file_exists: BTreeMap<String, bool>,
+    pub dedicated_probe_available: bool,
+    pub dedicated_probe_path: Option<String>,
+    pub effective_whisper_cli_dir: String,
+    pub effective_model_download_dir: String,
+    pub whisper_cli_version: Option<String>,
 }
 
 /// Request to download, verify and (when needed) extract an external binary or Whisper model.
@@ -70,6 +81,14 @@ pub struct DownloadableAssetDto {
     pub already_installed: bool,
     /// Bytes already present in the `<dest>.part` file, so a restarted app can offer "resume".
     pub partial_bytes: u64,
+    /// Manifest v2 recommendation bucket (`fast` / `balanced` / `flagship`); `None` for engines.
+    pub slot: Option<String>,
+    pub featured: bool,
+    pub params_label: Option<String>,
+    pub min_whisper_cli_version: Option<String>,
+    pub probe_candidate: bool,
+    pub display_titles: BTreeMap<String, String>,
+    pub descriptions: BTreeMap<String, String>,
 }
 
 /// Result of importing a user-selected local binary or `.bin` model.
@@ -114,7 +133,8 @@ pub(crate) async fn engine_status_impl(
         None => Vec::new(),
     };
 
-    let whisper_assets = resolve_whisper_assets(&settings.local_asr, &state.assets_dir);
+    let whisper_assets =
+        mini_sub_core::resolve_whisper_assets_with_settings(&settings, &state.assets_dir);
     let whisper_bin = whisper_assets
         .accel_bin
         .clone()
@@ -132,6 +152,18 @@ pub(crate) async fn engine_status_impl(
     let whisper_model_name = whisper_assets
         .model_name
         .unwrap_or_else(|| settings.local_asr.model_name.clone());
+    let whisper_cli_version = detect_whisper_cli_version(whisper_bin.as_deref()).await;
+
+    let mut local_model_file_exists = BTreeMap::new();
+    for model in &settings.configured_local_models {
+        local_model_file_exists.insert(model.id.clone(), Path::new(&model.path).is_file());
+    }
+    let dedicated_probe_path = settings
+        .dedicated_probe_model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToString::to_string);
 
     Ok(EngineStatusDto {
         ffmpeg_available: ffmpeg_path.is_some(),
@@ -146,15 +178,76 @@ pub(crate) async fn engine_status_impl(
         whisper_model_path: whisper_model,
         whisper_model_name,
         available_encoders,
+        local_model_file_exists,
+        dedicated_probe_available: dedicated_probe_path
+            .as_deref()
+            .is_some_and(|p| Path::new(p).is_file()),
+        dedicated_probe_path,
+        effective_whisper_cli_dir: effective_whisper_cli_dir(&settings, &state.assets_dir)
+            .to_string_lossy()
+            .into_owned(),
+        effective_model_download_dir: effective_models_dir(&settings, &state.assets_dir)
+            .to_string_lossy()
+            .into_owned(),
+        whisper_cli_version,
     })
 }
 
-/// Backfills `local_asr` paths from `{assets_dir}/whisper` and `{assets_dir}/models`
-/// (and the process `PATH`) so detection, runtime, and UI agree.
+/// Hard cap for the `--version` probe so a wedged binary can never stall engine detection.
+const WHISPER_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Windows: never flash a console window for a background probe.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Reads `whisper-cli --version`, returning a normalized `major.minor.patch` when printable.
+///
+/// Async with a 2 s timeout and `CREATE_NO_WINDOW` on Windows: an unknown flag, a stubbed binary,
+/// or a hung process simply yields `None` and the manifest version filter is skipped.
+async fn detect_whisper_cli_version(bin: Option<&str>) -> Option<String> {
+    let bin = bin.map(str::trim).filter(|p| !p.is_empty())?;
+    let bin_path = PathBuf::from(bin);
+
+    let output = tokio::time::timeout(WHISPER_VERSION_TIMEOUT, async {
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(&bin_path);
+            cmd.arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.output().ok()
+        })
+        .await
+        .ok()?
+    })
+    .await
+    .ok()??;
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.split_whitespace()
+        .find_map(|token| mini_sub_core::parse_version_triplet(token).map(|_| token.to_string()))
+        .map(|raw| raw.trim_start_matches(['v', 'V']).to_string())
+}
+
+/// Repairs only the `whisper-cli` binary paths from the effective engine directory and `PATH`.
+///
+/// Model paths are deliberately **not** touched: `configured_local_models` is the single source of
+/// truth, and a directory scan here is exactly the bug that used to resurrect models the user had
+/// deleted. `asr_fallback_model_ref` / language routes therefore stay authoritative.
 ///
 /// Returns `true` when the settings changed and should be persisted.
 pub(crate) fn heal_local_asr(settings: &mut AppSettings, assets_dir: &Path) -> bool {
-    let resolved = resolve_whisper_assets(&settings.local_asr, assets_dir);
+    // Settings-aware so `whisper_cli_download_dir` binaries are discovered and healed too.
+    let resolved = mini_sub_core::resolve_whisper_assets_with_settings(settings, assets_dir);
     let mut changed = false;
 
     let mut assign = |slot: &mut Option<String>, candidate: Option<std::path::PathBuf>| {
@@ -176,49 +269,6 @@ pub(crate) fn heal_local_asr(settings: &mut AppSettings, assets_dir: &Path) -> b
     if !same_bin {
         assign(&mut settings.local_asr.cpu_whisper_bin_path, cpu);
     }
-
-    let configured_model = settings
-        .local_asr
-        .model_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_file());
-
-    match configured_model {
-        Some(current) => {
-            let actual = mini_sub_core::infer_model_name_from_file(&current);
-            let selected = settings.local_asr.model_name.clone();
-            if actual.as_deref() != Some(selected.as_str()) {
-                // The dropdown changed: follow it when that model is already downloaded,
-                // otherwise fall back to the real name of the configured file so the UI
-                // never claims a model that is not the one being executed.
-                if let Some(switched) = mini_sub_core::find_model_by_name(assets_dir, &selected) {
-                    settings.local_asr.model_path = Some(switched.to_string_lossy().into_owned());
-                    if let Some(name) = mini_sub_core::infer_model_name_from_file(&switched) {
-                        settings.local_asr.model_name = name;
-                    }
-                    changed = true;
-                } else if let Some(actual) = actual {
-                    if settings.local_asr.model_name != actual {
-                        settings.local_asr.model_name = actual;
-                        changed = true;
-                    }
-                }
-            }
-        }
-        None => {
-            assign(&mut settings.local_asr.model_path, resolved.model_path);
-            if let Some(name) = resolved.model_name {
-                if !name.is_empty() && settings.local_asr.model_name != name {
-                    settings.local_asr.model_name = name;
-                    changed = true;
-                }
-            }
-        }
-    }
-
     changed
 }
 
@@ -308,8 +358,25 @@ fn dest_path_for(
     kind: AssetKind,
     entry: &AssetEntry,
 ) -> mini_sub_core::CoreResult<PathBuf> {
+    // A user-configured download directory must own the whole lifecycle, so every path
+    // (destination, extraction target, catalog "already installed") resolves through it.
+    let settings = state.db.load_settings()?;
+    let base = effective_asset_dir(&settings, &state.assets_dir, kind);
     let file_name = resolve_safe_asset_filename(None, &entry.url, &entry.id)?;
-    Ok(state.assets_dir.join(asset_subdir(kind)).join(file_name))
+    Ok(base.join(file_name))
+}
+
+/// Effective directory for one asset kind, honoring `model_download_dir` / `whisper_cli_download_dir`.
+pub(crate) fn effective_asset_dir(
+    settings: &AppSettings,
+    assets_dir: &Path,
+    kind: AssetKind,
+) -> PathBuf {
+    match kind {
+        AssetKind::WhisperModel => effective_models_dir(settings, assets_dir),
+        AssetKind::WhisperCli => effective_whisper_cli_dir(settings, assets_dir),
+        AssetKind::Ffmpeg => assets_dir.join(asset_subdir(kind)),
+    }
 }
 
 /// Lists installable assets for the current OS/arch with install and resume state.
@@ -324,7 +391,7 @@ pub async fn list_downloadable_assets(
 pub(crate) fn list_downloadable_assets_impl(
     state: &AppState,
 ) -> mini_sub_core::CoreResult<Vec<DownloadableAssetDto>> {
-    let manifest = builtin_manifest();
+    let manifest = load_effective_manifest(&state.assets_dir);
     let platform = runtime_platform();
     let arch = runtime_arch();
     let settings = state.db.load_settings()?;
@@ -354,6 +421,13 @@ pub(crate) fn list_downloadable_assets_impl(
             size_bytes: entry.size_bytes,
             already_installed: binary_already_installed(state, &settings, kind),
             partial_bytes: partial_bytes(&dest),
+            slot: entry.slot.clone(),
+            featured: entry.featured,
+            params_label: entry.params_label.clone(),
+            min_whisper_cli_version: entry.min_whisper_cli_version.clone(),
+            probe_candidate: entry.probe_candidate,
+            display_titles: entry.display_titles.clone(),
+            descriptions: entry.descriptions.clone(),
         });
     }
 
@@ -367,15 +441,26 @@ pub(crate) fn list_downloadable_assets_impl(
         out.push(DownloadableAssetDto {
             id: entry.id.clone(),
             kind: AssetKind::WhisperModel,
-            display_name: display_name_for(entry),
-            recommended: tier == "medium",
-            quantization: model_quantization(&entry.id).or_else(|| Some("fp16".to_string())),
+            display_name: entry.display_title(&settings.ui_language),
+            recommended: entry.recommended || tier == "medium",
+            quantization: entry
+                .quantization
+                .clone()
+                .or_else(|| model_quantization(&entry.id))
+                .or_else(|| Some("fp16".to_string())),
             tier,
             url: entry.url.clone(),
             sha256: entry.sha256.clone(),
             size_bytes: entry.size_bytes,
             already_installed: dest.is_file(),
             partial_bytes: partial_bytes(&dest),
+            slot: entry.slot.clone(),
+            featured: entry.featured,
+            params_label: entry.params_label.clone(),
+            min_whisper_cli_version: entry.min_whisper_cli_version.clone(),
+            probe_candidate: entry.probe_candidate,
+            display_titles: entry.display_titles.clone(),
+            descriptions: entry.descriptions.clone(),
         });
     }
 
@@ -393,9 +478,11 @@ fn binary_already_installed(state: &AppState, settings: &AppSettings, kind: Asse
         AssetKind::Ffmpeg => {
             resolve_ffmpeg_bin(settings).is_ok() && resolve_ffprobe_bin_opt(settings).is_some()
         }
-        AssetKind::WhisperCli => resolve_whisper_assets(&settings.local_asr, &state.assets_dir)
-            .accel_bin
-            .is_some(),
+        AssetKind::WhisperCli => {
+            mini_sub_core::resolve_whisper_assets_with_settings(settings, &state.assets_dir)
+                .accel_bin
+                .is_some()
+        }
         AssetKind::WhisperModel => settings
             .local_asr
             .model_path
@@ -513,11 +600,11 @@ pub async fn download_asset(
     };
 
     let resolved_url = resolve_asset_url(&url, &mirrors);
-    let subdir = asset_subdir(kind);
+    let effective_dir = effective_asset_dir(&initial_settings, &state.assets_dir, kind);
     let file_name =
         resolve_safe_asset_filename(clean_opt_str(request.file_name), &url, &request.asset_id)
             .map_err(to_payload)?;
-    let dest = state.assets_dir.join(subdir).join(&file_name);
+    let dest = effective_dir.join(&file_name);
     let asset_id = request.asset_id.trim().to_string();
     let expected_total = catalog.as_ref().map(|entry| entry.size_bytes).unwrap_or(0);
 
@@ -531,6 +618,7 @@ pub async fn download_asset(
         kind,
         &resolved_url,
         &dest,
+        &effective_dir,
         &sha256,
         mirrors.proxy_url.as_deref(),
         expected_total,
@@ -550,6 +638,7 @@ async fn run_download(
     kind: AssetKind,
     resolved_url: &str,
     dest: &Path,
+    extract_dir: &Path,
     sha256: &str,
     proxy_url: Option<&str>,
     expected_total: u64,
@@ -666,7 +755,7 @@ async fn run_download(
         None,
     );
     let archive = dest.to_path_buf();
-    let target_dir = state.assets_dir.join(asset_subdir(kind));
+    let target_dir = extract_dir.to_path_buf();
     let extracted =
         tokio::task::spawn_blocking(move || extract_archive_safely(&archive, &target_dir, kind))
             .await
@@ -772,8 +861,44 @@ pub(crate) fn merge_downloaded_asset_into_settings(
 ) -> bool {
     match kind {
         AssetKind::WhisperModel if file_name.to_ascii_lowercase().ends_with(".bin") => {
+            // Register the download in the explicit pool: the pool, not the file system, is what
+            // the UI and the router read, so a later deletion cannot be silently undone by a scan.
+            let path = Path::new(dest_str);
+            let header = inspect_ggml_header(path).ok();
+            let raw_stem = file_name.trim_end_matches(".bin");
+            let official_tier = mini_sub_core::infer_official_tier(file_name);
+            let model_id = format!("managed-{}", slugify_asset_id(asset_id));
+            if !settings
+                .configured_local_models
+                .iter()
+                .any(|existing| existing.path == dest_str)
+            {
+                settings.configured_local_models.push(ConfiguredLocalModel {
+                    id: model_id.clone(),
+                    display_name: official_tier
+                        .clone()
+                        .unwrap_or_else(|| raw_stem.to_string()),
+                    file_name: file_name.to_string(),
+                    path: dest_str.to_string(),
+                    size_bytes: header.as_ref().map(|h| h.size_bytes).unwrap_or(0),
+                    source: LocalModelSource::Managed,
+                    quantization: header
+                        .as_ref()
+                        .map(|h| h.quantization.clone())
+                        .unwrap_or_else(|| "GGML".to_string()),
+                    arch: header
+                        .as_ref()
+                        .map(|h| h.arch)
+                        .unwrap_or(WhisperModelArch::Unknown),
+                    official_tier: official_tier.clone(),
+                });
+            }
             settings.local_asr.model_path = Some(dest_str.to_string());
-            settings.local_asr.model_name = asset_id.to_string();
+            settings.local_asr.model_name = official_tier.unwrap_or_else(|| raw_stem.to_string());
+            // The first usable model becomes the mandatory fallback automatically.
+            if settings.asr_fallback_model_ref.is_none() {
+                settings.asr_fallback_model_ref = Some(format!("local:{model_id}"));
+            }
             true
         }
         AssetKind::Ffmpeg if !is_archive_filename(file_name) => {
@@ -789,6 +914,24 @@ pub(crate) fn merge_downloaded_asset_into_settings(
             true
         }
         _ => false,
+    }
+}
+
+/// Stable, filesystem-safe suffix for a pool id derived from a manifest asset id.
+fn slugify_asset_id(asset_id: &str) -> String {
+    let mut out = String::with_capacity(asset_id.len());
+    for ch in asset_id.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "model".to_string()
+    } else {
+        trimmed
     }
 }
 
@@ -1052,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    fn heal_local_asr_backfills_binaries_and_keeps_model_name_in_sync() {
+    fn heal_local_asr_repairs_binaries_only_and_never_resurrects_models() {
         let tmp = tempfile::tempdir().unwrap();
         let assets = tmp.path().join("assets");
 
@@ -1069,10 +1212,10 @@ mod tests {
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
+        // A stray model file sits in the folder, but nothing may bind it implicitly.
         let model_dir = assets.join("models");
         std::fs::create_dir_all(&model_dir).unwrap();
-        let model = model_dir.join("ggml-base-q5_1.bin");
-        std::fs::write(&model, b"stub").unwrap();
+        std::fs::write(model_dir.join("ggml-base-q5_1.bin"), b"stub").unwrap();
 
         let mut settings = AppSettings::default();
         assert!(heal_local_asr(&mut settings, &assets));
@@ -1081,23 +1224,27 @@ mod tests {
             Some(bin.to_string_lossy().as_ref())
         );
         assert_eq!(
-            settings.local_asr.model_path.as_deref(),
-            Some(model.to_string_lossy().as_ref())
+            settings.local_asr.model_path, None,
+            "scanning must never bind a model path"
         );
-        assert_eq!(settings.local_asr.model_name, "base");
+        assert!(
+            settings.configured_local_models.is_empty(),
+            "scanning must never populate the model pool"
+        );
         assert!(
             !heal_local_asr(&mut settings, &assets),
             "heal must be idempotent"
         );
 
-        // Selecting a model that is not on disk falls back to the executable file's real name.
-        settings.local_asr.model_name = "large-v3-turbo".to_string();
-        assert!(heal_local_asr(&mut settings, &assets));
-        assert_eq!(settings.local_asr.model_name, "base");
+        // A path the user deleted stays deleted: heal is binary-only.
+        settings.local_asr.model_path = Some("D:/gone/ggml-base-q5_1.bin".to_string());
+        settings.local_asr.model_name = "base".to_string();
+        assert!(!heal_local_asr(&mut settings, &assets));
         assert_eq!(
             settings.local_asr.model_path.as_deref(),
-            Some(model.to_string_lossy().as_ref())
+            Some("D:/gone/ggml-base-q5_1.bin")
         );
+        assert_eq!(settings.local_asr.model_name, "base");
     }
 
     #[test]
@@ -1130,7 +1277,16 @@ mod tests {
             reloaded.local_asr.model_path.as_deref(),
             Some("D:/app/assets/models/ggml-small-q5_0.bin")
         );
-        assert_eq!(reloaded.local_asr.model_name, "ggml-small-q5_0");
+        // The official tier is the friendly model name, and the download joins the pool.
+        assert_eq!(reloaded.local_asr.model_name, "small");
+        assert_eq!(reloaded.configured_local_models.len(), 1);
+        let registered = &reloaded.configured_local_models[0];
+        assert_eq!(registered.official_tier.as_deref(), Some("small"));
+        assert_eq!(
+            reloaded.asr_fallback_model_ref.as_deref(),
+            Some(format!("local:{}", registered.id).as_str()),
+            "the first downloaded model must become the automatic fallback"
+        );
     }
 
     #[test]
@@ -1259,7 +1415,11 @@ mod tests {
         }
         let medium = models.iter().find(|m| m.tier == "medium").unwrap();
         assert!(medium.recommended);
-        assert_eq!(medium.quantization.as_deref(), Some("q5_0"));
+        assert_eq!(medium.quantization.as_deref(), Some("Q5_0"));
+        assert_eq!(medium.slot.as_deref(), Some("balanced"));
+        assert!(medium.featured);
+        assert!(medium.params_label.is_some());
+        assert!(medium.display_titles.contains_key("zh-CN"));
     }
 
     #[test]
