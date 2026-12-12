@@ -395,13 +395,14 @@ test.describe('UX runtime gates', () => {
     }
 
     await page.getByTestId('models-tab-asr').click();
-    await page.getByTestId('asr-mode-local').click();
-    await expect(page.getByTestId('download-whisper-cli-btn')).toBeVisible();
-    await accessibleViolations(page, 'models-asr-local');
+    await expect(page.getByTestId('asr-card-engine')).toBeVisible();
+    await expect(page.getByTestId('asr-card-routing')).toBeVisible();
+    await accessibleViolations(page, 'models-asr-cards');
 
-    await page.getByTestId('asr-mode-cloud').click();
-    await expect(page.getByTestId('test-asr-btn')).toBeVisible();
-    await accessibleViolations(page, 'models-asr-cloud');
+    await page.getByTestId('open-add-cloud-asr-btn').click();
+    await expect(page.getByTestId('cloud-asr-editor-modal')).toBeVisible();
+    await accessibleViolations(page, 'models-asr-cloud-modal');
+    await page.getByTestId('cloud-asr-editor-close').click();
 
     await page.getByTestId('nav-settings').click();
     await expect(page.getByTestId('save-settings-btn')).toBeVisible();
