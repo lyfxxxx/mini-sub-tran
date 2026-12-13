@@ -521,3 +521,22 @@ body.is-resizing .progress-track-scale {
   opacity: 0;
 }
 
+/* 8.9 Proofread jump-highlight pulse (UX-G2-1 safe child overlay; no CSS transition) */
+.cue-jump-pulse {
+  background-color: var(--active-bg);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  animation: cue-jump-pulse 600ms var(--ease-out-expo) both;
+}
+
+@keyframes cue-jump-pulse {
+  0% {
+    opacity: 0.9;
+  }
+  55% {
+    opacity: 0.55;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+

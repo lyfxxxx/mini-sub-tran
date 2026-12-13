@@ -518,7 +518,7 @@ test.describe('UX runtime gates', () => {
       }
 
       await page.getByTestId('nav-new-task').click();
-      await expect(page.getByTestId('start-tasks-btn')).toBeVisible();
+      await expect(page.getByTestId('new-task-empty-state')).toBeVisible();
       await assertNoOverflow(`new-task ${locale}`);
 
       await page.getByTestId('nav-models').click();

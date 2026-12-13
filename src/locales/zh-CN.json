@@ -413,7 +413,9 @@
     "qualityShortCps": "语速",
     "qualityShortLeak": "泄漏",
     "qualityShortScript": "译文",
-    "shortcutsHint": "⌘/Ctrl+S 保存 · ⌘/Ctrl+F 搜索 · Alt+↑/↓ 跳转告警 · Enter 下一条"
+    "shortcutsHint": "⌘/Ctrl+S 保存 · ⌘/Ctrl+F 搜索 · Alt+↑/↓ 跳转告警 · Enter 下一条",
+    "prevIssue": "上一条需关注字幕",
+    "nextIssue": "下一条需关注字幕"
   },
   "styleExport": {
     "title": "字幕样式预览与导出",
@@ -477,6 +479,13 @@
     "liveSyncBadge": "实时样式叠加",
     "prevCue": "上一句",
     "nextCue": "下一句",
+    "searchCuePlaceholder": "按 #编号、时间码或文本搜索全部字幕...",
+    "cuePickerCount": "已显示 {shown} / 共 {total} 条",
+    "cuePickerEmpty": "没有匹配的字幕条目",
+    "cuePickerLoadMore": "加载更多（剩余 {remaining} 条）",
+    "presetCardsTitle": "样式预设画廊",
+    "presetPreviewPrimary": "双语字幕",
+    "presetPreviewSecondary": "Subtitle",
     "originalRatioBadge": "原视频 {ratio} · {width}×{height}",
     "selectFormatTitle": "选择导出格式",
     "equalPeerHint": "5 种格式平级单选，右侧主按钮随选择动态切换",
@@ -1118,5 +1127,14 @@
         "working": "删除中…"
       }
     }
+  },
+  "timeline": {
+    "trackAriaLabel": "字幕时间轴导航器",
+    "jumpPlaceholder": "#编号 或 MM:SS",
+    "jumpAriaLabel": "输入 #编号、MM:SS、HH:MM:SS 或秒数快速跳转",
+    "jumpAction": "跳转",
+    "prevCue": "上一条字幕",
+    "nextCue": "下一条字幕",
+    "cuePosition": "#{id} · {time}"
   }
 }

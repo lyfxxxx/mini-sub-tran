@@ -413,7 +413,9 @@
     "qualityShortCps": "語速",
     "qualityShortLeak": "洩漏",
     "qualityShortScript": "譯文",
-    "shortcutsHint": "⌘/Ctrl+S 儲存 · ⌘/Ctrl+F 搜尋 · Alt+↑/↓ 跳轉告警 · Enter 下一條"
+    "shortcutsHint": "⌘/Ctrl+S 儲存 · ⌘/Ctrl+F 搜尋 · Alt+↑/↓ 跳轉告警 · Enter 下一條",
+    "prevIssue": "上一條需關注字幕",
+    "nextIssue": "下一條需關注字幕"
   },
   "styleExport": {
     "title": "字幕樣式預覽與匯出",
@@ -477,6 +479,13 @@
     "liveSyncBadge": "即時樣式疊加",
     "prevCue": "上一句",
     "nextCue": "下一句",
+    "searchCuePlaceholder": "依 #編號、時間碼或文字搜尋全部字幕...",
+    "cuePickerCount": "已顯示 {shown} / 共 {total} 條",
+    "cuePickerEmpty": "沒有符合的字幕條目",
+    "cuePickerLoadMore": "載入更多（剩餘 {remaining} 條）",
+    "presetCardsTitle": "樣式預設圖庫",
+    "presetPreviewPrimary": "雙語字幕",
+    "presetPreviewSecondary": "Subtitle",
     "originalRatioBadge": "原影片 {ratio} · {width}×{height}",
     "selectFormatTitle": "選擇匯出格式",
     "equalPeerHint": "5 種格式同級單選，右側主按鈕隨選擇動態切換",
@@ -1118,5 +1127,14 @@
         "working": "刪除中…"
       }
     }
+  },
+  "timeline": {
+    "trackAriaLabel": "字幕時間軸導覽器",
+    "jumpPlaceholder": "#編號 或 MM:SS",
+    "jumpAriaLabel": "輸入 #編號、MM:SS、HH:MM:SS 或秒數快速跳轉",
+    "jumpAction": "跳轉",
+    "prevCue": "上一條字幕",
+    "nextCue": "下一條字幕",
+    "cuePosition": "#{id} · {time}"
   }
 }

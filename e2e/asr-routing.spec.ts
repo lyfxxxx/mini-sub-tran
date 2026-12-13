@@ -74,6 +74,11 @@ test.describe('ASR two-layer routing & local model pool', () => {
 
     // A new task that used to hit the Japanese route now falls back to the mandatory model.
     await page.getByTestId('nav-new-task').click();
+    await page.getByTestId('media-file-input').setInputFiles({
+      name: 'ja_fallback_check.mp4',
+      mimeType: 'video/mp4',
+      buffer: Buffer.from('mock-ja'),
+    });
     await expect(page.getByTestId('preview-node-asr')).toBeVisible();
   });
 

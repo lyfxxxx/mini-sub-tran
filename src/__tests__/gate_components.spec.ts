@@ -643,7 +643,9 @@ describe('Phase 3 Task 3 UI component gates', () => {
     expect(enlargedFontPx).toBeGreaterThan(initialFontPx);
 
     // Switch preview cue -> re-extracts frame at cue 2 midpoint
-    await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+    await wrapper.get('[data-testid="preview-cue-picker"]').trigger('click');
+    await nextTick();
+    await wrapper.get('[data-testid="preview-cue-option-2"]').trigger('click');
     await flushPromises();
     expect(extractSpy).toHaveBeenLastCalledWith('task-1', 5900);
 
@@ -3315,7 +3317,9 @@ describe('Motion system review fixes: template integrity and layer choreography'
     await flushPromises();
 
     const firstSrc = wrapper.get('[data-testid="preview-frame-img"]').attributes('src');
-    await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+    await wrapper.get('[data-testid="preview-cue-picker"]').trigger('click');
+    await nextTick();
+    await wrapper.get('[data-testid="preview-cue-option-2"]').trigger('click');
     await flushPromises();
     await new Promise((resolve) => setTimeout(resolve, 40));
 
@@ -3454,7 +3458,9 @@ describe('Motion system review fixes: frame teardown timing', () => {
       const teardownArmed = () =>
         timeoutSpy.mock.calls.some((call) => call[1] === 160);
 
-      await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+      await wrapper.get('[data-testid="preview-cue-picker"]').trigger('click');
+      await nextTick();
+      await wrapper.get('[data-testid="preview-cue-option-2"]').trigger('click');
 
       // Wait for the swap: the outgoing layer is mounted but the fade has not started yet.
       for (let i = 0; i < 40 && fadingCount() === 0; i += 1) {

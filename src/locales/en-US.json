@@ -413,7 +413,9 @@
     "qualityShortCps": "Speed",
     "qualityShortLeak": "Leak",
     "qualityShortScript": "Script",
-    "shortcutsHint": "⌘/Ctrl+S save · ⌘/Ctrl+F search · Alt+↑/↓ next issue · Enter next cue"
+    "shortcutsHint": "⌘/Ctrl+S save · ⌘/Ctrl+F search · Alt+↑/↓ next issue · Enter next cue",
+    "prevIssue": "Previous flagged cue",
+    "nextIssue": "Next flagged cue"
   },
   "styleExport": {
     "title": "Subtitle Style Preview & Export",
@@ -477,6 +479,13 @@
     "liveSyncBadge": "Live style overlay",
     "prevCue": "Previous cue",
     "nextCue": "Next cue",
+    "searchCuePlaceholder": "Search all cues by #id, timecode, or text...",
+    "cuePickerCount": "Showing {shown} of {total}",
+    "cuePickerEmpty": "No matching cues",
+    "cuePickerLoadMore": "Load more ({remaining} remaining)",
+    "presetCardsTitle": "Style Presets",
+    "presetPreviewPrimary": "Bilingual",
+    "presetPreviewSecondary": "Subtitle",
     "originalRatioBadge": "Source {ratio} · {width}×{height}",
     "selectFormatTitle": "Choose export format",
     "equalPeerHint": "Five peer options; the primary button follows your choice",
@@ -1118,5 +1127,14 @@
         "working": "Deleting…"
       }
     }
+  },
+  "timeline": {
+    "trackAriaLabel": "Subtitle timeline navigator",
+    "jumpPlaceholder": "#id or MM:SS",
+    "jumpAriaLabel": "Jump to #id, MM:SS, HH:MM:SS, or seconds",
+    "jumpAction": "Jump",
+    "prevCue": "Previous cue",
+    "nextCue": "Next cue",
+    "cuePosition": "#{id} · {time}"
   }
 }

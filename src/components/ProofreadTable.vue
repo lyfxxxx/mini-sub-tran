@@ -14,14 +14,16 @@ import {
   useVirtualizer,
   type Virtualizer,
 } from '@tanstack/vue-virtual';
-import { ArrowRight, GitMerge, Save, Search, Trash2 } from 'lucide-vue-next';
+import { ArrowRight, ChevronDown, ChevronUp, GitMerge, Save, Search, Trash2 } from 'lucide-vue-next';
 import NumericTick from '@/components/NumericTick.vue';
+import SubtitleTimelineNavigator from '@/components/SubtitleTimelineNavigator.vue';
 import { apiClient } from '@/api/client';
 import type { SubtitleCue, SubtitleDocument, SubtitleQualityReport } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useTaskStore } from '@/stores/useTaskStore';
 import { formatCueTimestamp, parseCueTimestamp } from '@/utils/format';
+import type { TimelineIssueMarker } from '@/utils/timeline';
 
 /** Bilingual rows grew to `14px` body copy, so the virtual row must grow with it. */
 const ROW_HEIGHT = 68;
@@ -66,6 +68,7 @@ const props = withDefaults(
   defineProps<{
     cues?: SubtitleCue[];
     taskId?: string | null;
+    durationMs?: number | null;
     language?: string | null;
     hasWordTimestamps?: boolean;
     isManual?: boolean;
@@ -74,6 +77,7 @@ const props = withDefaults(
   {
     cues: undefined,
     taskId: null,
+    durationMs: null,
     language: null,
     hasWordTimestamps: false,
     isManual: false,
@@ -103,17 +107,26 @@ const timeDrafts = ref<Record<number, { start?: string; end?: string }>>({});
 const timeErrors = ref<Record<number, string>>({});
 const qualityReport = ref<SubtitleQualityReport | null>(null);
 const qualityChecking = ref(false);
+const currentTimelineCueId = ref<number | null>(null);
+const jumpHighlightCueId = ref<number | null>(null);
 let isEchoSave = false;
 let lastSavedCuesRef: SubtitleCue[] | null = null;
 
 let qualitySeq = 0;
 let qualityTimer: ReturnType<typeof setTimeout> | null = null;
+let jumpHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+let skipNextFilterScrollReset = false;
+let scrollSyncRaf: number | null = null;
+let suppressScrollSyncUntil = 0;
 
 const effectiveCuesSource = computed(
   () => props.cues ?? taskStore.activeProofreadDoc?.doc.cues ?? [],
 );
 const effectiveTaskId = computed(
   () => props.taskId ?? taskStore.activeTaskId ?? null,
+);
+const effectiveDurationMs = computed(
+  () => props.durationMs ?? taskStore.activeTaskDetail?.task.media_probe?.duration_ms ?? null,
 );
 const effectiveIsManual = computed(
   () => props.isManual || Boolean(taskStore.activeProofreadDoc?.is_manual),
@@ -125,6 +138,12 @@ function resetLocalState(next: SubtitleCue[] | undefined | null): void {
   savedNotice.value = false;
   timeDrafts.value = {};
   timeErrors.value = {};
+  currentTimelineCueId.value = localCues.value[0]?.id ?? null;
+  jumpHighlightCueId.value = null;
+  if (jumpHighlightTimer !== null) {
+    clearTimeout(jumpHighlightTimer);
+    jumpHighlightTimer = null;
+  }
 }
 
 watch(
@@ -211,6 +230,25 @@ const issueCueIds = computed<number[]>(() => {
 /** Backend-parity count: distinct affected subtitle rows, exactly as `quality.rs` reports them. */
 const issueCount = computed(() => issueCueIds.value.length);
 
+const timelineIssueMarkers = computed<TimelineIssueMarker[]>(() => {
+  const issues = cueIssues.value;
+  if (issues.size === 0) {
+    return [];
+  }
+  const markers: TimelineIssueMarker[] = [];
+  for (const cue of localCues.value) {
+    const issue = issues.get(cue.id);
+    if (issue) {
+      markers.push({
+        cueId: cue.id,
+        startMs: cue.start_ms,
+        severity: issue.severity,
+      });
+    }
+  }
+  return markers;
+});
+
 /** Single-node label for `NumericTick`; `data-issue-count` keeps the numeric source of truth. */
 const qualitySummaryText = computed(() =>
   t('proofread.qualitySummary', { count: issueCount.value }),
@@ -286,6 +324,9 @@ const renderedRows = computed(() =>
 );
 
 watch([searchQuery, filterMode], () => {
+  if (skipNextFilterScrollReset) {
+    return;
+  }
   if (filteredCues.value.length > 0) {
     rowVirtualizer.value.scrollToOffset(0);
   }
@@ -547,12 +588,29 @@ function activeCueId(): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function triggerJumpHighlight(cueId: number): void {
+  if (jumpHighlightTimer !== null) {
+    clearTimeout(jumpHighlightTimer);
+    jumpHighlightTimer = null;
+  }
+  jumpHighlightCueId.value = cueId;
+  jumpHighlightTimer = setTimeout(() => {
+    jumpHighlightTimer = null;
+    if (jumpHighlightCueId.value === cueId) {
+      jumpHighlightCueId.value = null;
+    }
+  }, 600);
+}
+
 async function revealCue(cueId: number): Promise<void> {
   const index = filteredCues.value.findIndex((cue) => cue.id === cueId);
   if (index < 0) {
     return;
   }
+  currentTimelineCueId.value = cueId;
+  suppressScrollSyncUntil = Date.now() + 200;
   rowVirtualizer.value.scrollToIndex(index, { align: 'center' });
+  triggerJumpHighlight(cueId);
   await nextTick();
   await nextTick();
   // Scope the DOM lookup to this instance: KeepAlive may mount several proofread surfaces.
@@ -563,20 +621,116 @@ async function revealCue(cueId: number): Promise<void> {
   el?.select();
 }
 
-function jumpToAdjacentIssue(direction: 1 | -1): void {
-  const ids = navigableIssueIds();
+async function handleTimelineJump(payload: {
+  index: number;
+  cue: SubtitleCue;
+  ms: number;
+  commit: boolean;
+}): Promise<void> {
+  currentTimelineCueId.value = payload.cue.id;
+  let filteredIndex = filteredCues.value.findIndex((cue) => cue.id === payload.cue.id);
+  if (filteredIndex < 0) {
+    if (!payload.commit) {
+      return;
+    }
+    skipNextFilterScrollReset = true;
+    filterMode.value = 'all';
+    searchQuery.value = '';
+    await nextTick();
+    skipNextFilterScrollReset = false;
+    filteredIndex = filteredCues.value.findIndex((cue) => cue.id === payload.cue.id);
+  }
+  if (filteredIndex < 0) {
+    return;
+  }
+  suppressScrollSyncUntil = Date.now() + 200;
+  rowVirtualizer.value.scrollToIndex(filteredIndex, { align: 'center' });
+  if (payload.commit) {
+    triggerJumpHighlight(payload.cue.id);
+  }
+}
+
+function syncTimelineCueFromScroll(): void {
+  if (Date.now() < suppressScrollSyncUntil) {
+    return;
+  }
+  const container = scrollContainerRef.value;
+  const vRows = virtualRows.value;
+  if (!container || vRows.length === 0) {
+    return;
+  }
+  const anchorY = container.scrollTop + (container.clientHeight || 600) * 0.5;
+  let best = vRows[0];
+  let bestDist = Math.abs(best.start - anchorY);
+  for (const vRow of vRows) {
+    const dist = Math.abs(vRow.start - anchorY);
+    if (dist < bestDist) {
+      best = vRow;
+      bestDist = dist;
+    }
+  }
+  const cue = filteredCues.value[best.index];
+  if (cue) {
+    currentTimelineCueId.value = cue.id;
+  }
+}
+
+function onVirtualScroll(): void {
+  if (scrollSyncRaf !== null) {
+    return;
+  }
+  if (typeof requestAnimationFrame !== 'function') {
+    syncTimelineCueFromScroll();
+    return;
+  }
+  scrollSyncRaf = requestAnimationFrame(() => {
+    scrollSyncRaf = null;
+    syncTimelineCueFromScroll();
+  });
+}
+
+async function jumpToAdjacentIssue(direction: 1 | -1): Promise<void> {
+  let ids = navigableIssueIds();
+  if (ids.length === 0 && issueCueIds.value.length > 0) {
+    skipNextFilterScrollReset = true;
+    searchQuery.value = '';
+    await nextTick();
+    skipNextFilterScrollReset = false;
+    ids = navigableIssueIds();
+  }
   if (ids.length === 0) {
     return;
   }
-  const current = activeCueId();
+  const current = activeCueId() ?? currentTimelineCueId.value;
   const currentIndex = current === null ? -1 : ids.indexOf(current);
-  let nextIndex: number;
+  let targetId: number | undefined;
   if (currentIndex >= 0) {
-    nextIndex = (currentIndex + direction + ids.length) % ids.length;
-  } else {
-    nextIndex = direction > 0 ? 0 : ids.length - 1;
+    targetId = ids[(currentIndex + direction + ids.length) % ids.length];
+  } else if (current !== null) {
+    const anchorCueIdx = filteredCues.value.findIndex((cue) => cue.id === current);
+    const issueSet = new Set(ids);
+    if (anchorCueIdx >= 0) {
+      if (direction > 0) {
+        for (let i = anchorCueIdx + 1; i < filteredCues.value.length; i += 1) {
+          if (issueSet.has(filteredCues.value[i].id)) {
+            targetId = filteredCues.value[i].id;
+            break;
+          }
+        }
+      } else {
+        for (let i = anchorCueIdx - 1; i >= 0; i -= 1) {
+          if (issueSet.has(filteredCues.value[i].id)) {
+            targetId = filteredCues.value[i].id;
+            break;
+          }
+        }
+      }
+    }
   }
-  void revealCue(ids[nextIndex]);
+  if (targetId === undefined) {
+    targetId = direction > 0 ? ids[0] : ids[ids.length - 1];
+  }
+  await revealCue(targetId);
 }
 
 function focusAdjacentTarget(cueId: number, direction: 1 | -1): void {
@@ -627,7 +781,7 @@ function onWindowKeydown(event: KeyboardEvent): void {
   }
   if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
     event.preventDefault();
-    jumpToAdjacentIssue(event.key === 'ArrowDown' ? 1 : -1);
+    void jumpToAdjacentIssue(event.key === 'ArrowDown' ? 1 : -1);
   }
 }
 
@@ -640,6 +794,14 @@ onBeforeUnmount(() => {
   if (qualityTimer !== null) {
     clearTimeout(qualityTimer);
     qualityTimer = null;
+  }
+  if (jumpHighlightTimer !== null) {
+    clearTimeout(jumpHighlightTimer);
+    jumpHighlightTimer = null;
+  }
+  if (scrollSyncRaf !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(scrollSyncRaf);
+    scrollSyncRaf = null;
   }
   qualitySeq += 1;
 });
@@ -701,6 +863,31 @@ onBeforeUnmount(() => {
                 @click="filterMode = 'issues'"
               >
                 {{ t('proofread.filterIssues', { count: issueCount }) }}
+              </button>
+            </div>
+
+            <div class="inline-flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                data-testid="proofread-prev-issue-btn"
+                :disabled="issueCount === 0"
+                :aria-label="t('proofread.prevIssue')"
+                :title="t('proofread.prevIssue')"
+                class="inline-flex items-center justify-center w-7 h-7 rounded-[8px] border border-hairline bg-surface-muted text-ink-secondary hover:text-ink hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="jumpToAdjacentIssue(-1)"
+              >
+                <ChevronUp class="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                data-testid="proofread-next-issue-btn"
+                :disabled="issueCount === 0"
+                :aria-label="t('proofread.nextIssue')"
+                :title="t('proofread.nextIssue')"
+                class="inline-flex items-center justify-center w-7 h-7 rounded-[8px] border border-hairline bg-surface-muted text-ink-secondary hover:text-ink hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="jumpToAdjacentIssue(1)"
+              >
+                <ChevronDown class="w-3.5 h-3.5" />
               </button>
             </div>
 
@@ -782,6 +969,16 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <SubtitleTimelineNavigator
+          v-if="localCues.length > 0"
+          variant="bar"
+          :cues="localCues"
+          :total-duration-ms="effectiveDurationMs"
+          :current-cue-id="currentTimelineCueId"
+          :issue-markers="timelineIssueMarkers"
+          @jump="handleTimelineJump"
+        />
+
         <p class="text-xs text-ink-muted" data-testid="proofread-shortcuts-hint">
           {{ t('proofread.shortcutsHint') }}
         </p>
@@ -822,6 +1019,7 @@ onBeforeUnmount(() => {
           ref="scrollContainerRef"
           data-testid="proofread-scroll-container"
           class="flex-1 min-h-0 overflow-y-auto thin-scroll relative"
+          @scroll="onVirtualScroll"
         >
           <div
             :style="{
@@ -836,6 +1034,7 @@ onBeforeUnmount(() => {
               :data-index="row.vRow.index"
               :data-cue-id="row.cue?.id"
               :data-issue-severity="row.issue?.severity"
+              :data-jump-highlighted="row.cue?.id === jumpHighlightCueId ? 'true' : undefined"
               data-testid="cue-row"
               class="grid grid-cols-12 gap-2 items-center px-2 py-1.5 border-b border-border-soft border-l-[3px] bg-app hover:bg-hover-bg"
               :class="[
@@ -856,6 +1055,12 @@ onBeforeUnmount(() => {
               }"
             >
               <template v-if="row.cue">
+                <div
+                  v-if="row.cue.id === jumpHighlightCueId"
+                  aria-hidden="true"
+                  data-testid="cue-jump-highlight"
+                  class="pointer-events-none absolute inset-0 cue-jump-pulse"
+                />
                 <div class="col-span-1 min-w-0 flex flex-col items-start gap-0.5">
                   <span class="text-xs font-medium tabular-nums text-ink-muted">
                     #{{ row.cue.id }}

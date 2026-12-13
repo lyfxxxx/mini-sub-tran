@@ -413,7 +413,9 @@
     "qualityShortCps": "速度",
     "qualityShortLeak": "漏れ",
     "qualityShortScript": "文字",
-    "shortcutsHint": "⌘/Ctrl+S 保存 · ⌘/Ctrl+F 検索 · Alt+↑/↓ で要確認へ · Enter で次へ"
+    "shortcutsHint": "⌘/Ctrl+S 保存 · ⌘/Ctrl+F 検索 · Alt+↑/↓ で要確認へ · Enter で次へ",
+    "prevIssue": "前の要確認行へ",
+    "nextIssue": "次の要確認行へ"
   },
   "styleExport": {
     "title": "字幕スタイルプレビュー・出力",
@@ -477,6 +479,13 @@
     "liveSyncBadge": "スタイルをリアルタイム反映",
     "prevCue": "前のキュー",
     "nextCue": "次のキュー",
+    "searchCuePlaceholder": "#番号・タイムコード・テキストで全字幕を検索...",
+    "cuePickerCount": "{total} 件中 {shown} 件を表示",
+    "cuePickerEmpty": "一致する字幕がありません",
+    "cuePickerLoadMore": "さらに表示（残り {remaining} 件）",
+    "presetCardsTitle": "スタイルプリセット",
+    "presetPreviewPrimary": "二言語字幕",
+    "presetPreviewSecondary": "Subtitle",
     "originalRatioBadge": "元動画 {ratio} · {width}×{height}",
     "selectFormatTitle": "出力形式を選択",
     "equalPeerHint": "5 形式は同列の単一選択です。右のメインボタンが選択に追従します",
@@ -1118,5 +1127,14 @@
         "working": "削除中…"
       }
     }
+  },
+  "timeline": {
+    "trackAriaLabel": "字幕タイムラインナビゲーター",
+    "jumpPlaceholder": "#番号 または MM:SS",
+    "jumpAriaLabel": "#番号、MM:SS、HH:MM:SS、または秒数で移動",
+    "jumpAction": "移動",
+    "prevCue": "前の字幕",
+    "nextCue": "次の字幕",
+    "cuePosition": "#{id} · {time}"
   }
 }
