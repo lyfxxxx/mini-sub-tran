@@ -43,6 +43,34 @@ const state = reactive<TooltipState>({
 let showTimer: ReturnType<typeof setTimeout> | null = null;
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
 
+/** Anchor currently carrying `aria-describedby="app-tooltip"`, plus its prior value to restore. */
+let activeAnchorEl: HTMLElement | null = null;
+let priorDescribedBy: string | null = null;
+
+function detachAnchor(): void {
+  const el = activeAnchorEl;
+  if (!el) {
+    return;
+  }
+  if (priorDescribedBy === null) {
+    el.removeAttribute('aria-describedby');
+  } else {
+    el.setAttribute('aria-describedby', priorDescribedBy);
+  }
+  activeAnchorEl = null;
+  priorDescribedBy = null;
+}
+
+function attachAnchor(el: HTMLElement): void {
+  if (activeAnchorEl === el) {
+    return;
+  }
+  detachAnchor();
+  activeAnchorEl = el;
+  priorDescribedBy = el.getAttribute('aria-describedby');
+  el.setAttribute('aria-describedby', 'app-tooltip');
+}
+
 function clearTimers(): void {
   if (showTimer !== null) {
     clearTimeout(showTimer);
@@ -130,7 +158,12 @@ export function computeTooltipPosition(
   };
 }
 
+function isElementTarget(target: HTMLElement | TooltipRect): target is HTMLElement {
+  return typeof HTMLElement !== 'undefined' && target instanceof HTMLElement;
+}
+
 function applyTooltipState(
+  target: HTMLElement | TooltipRect,
   anchorRect: TooltipRect,
   text: string,
   opts?: TooltipOptions,
@@ -142,6 +175,11 @@ function applyTooltipState(
   state.maxWidth = opts?.maxWidth ?? DEFAULT_MAX_WIDTH;
   state.instant = Boolean(opts?.instant);
   state.visible = true;
+  if (isElementTarget(target)) {
+    attachAnchor(target);
+  } else {
+    detachAnchor();
+  }
 }
 
 export function showTooltip(
@@ -154,16 +192,17 @@ export function showTooltip(
     state.visible = false;
     state.text = '';
     state.detail = null;
+    detachAnchor();
     return;
   }
   const rect = resolveAnchorRect(target);
   if (opts?.instant || state.visible) {
-    applyTooltipState(rect, text, opts);
+    applyTooltipState(target, rect, text, opts);
     return;
   }
   showTimer = setTimeout(() => {
     showTimer = null;
-    applyTooltipState(rect, text, opts);
+    applyTooltipState(target, rect, text, opts);
   }, SHOW_DELAY_MS);
 }
 
@@ -177,10 +216,11 @@ export function updateTooltip(
     state.visible = false;
     state.text = '';
     state.detail = null;
+    detachAnchor();
     return;
   }
   const rect = resolveAnchorRect(target);
-  applyTooltipState(rect, text, { ...opts, instant: true });
+  applyTooltipState(target, rect, text, { ...opts, instant: true });
 }
 
 export function hideTooltip(immediate = false): void {
@@ -193,12 +233,14 @@ export function hideTooltip(immediate = false): void {
     hideTimer = null;
   }
   if (!state.visible) {
+    detachAnchor();
     return;
   }
   if (immediate || state.instant) {
     state.visible = false;
     state.text = '';
     state.detail = null;
+    detachAnchor();
     return;
   }
   hideTimer = setTimeout(() => {
@@ -206,11 +248,13 @@ export function hideTooltip(immediate = false): void {
     state.visible = false;
     state.text = '';
     state.detail = null;
+    detachAnchor();
   }, HIDE_DELAY_MS);
 }
 
 export function resetTooltipForTests(): void {
   clearTimers();
+  detachAnchor();
   state.visible = false;
   state.text = '';
   state.detail = null;

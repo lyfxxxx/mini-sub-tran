@@ -93,4 +93,36 @@ describe('AppTooltip & useTooltip', () => {
     await Promise.resolve();
     expect(queryTooltip()).toBeNull();
   });
+
+  it('links the anchor with aria-describedby and restores it on hide', async () => {
+    mounted = mount(AppTooltip);
+    const anchor = document.createElement('button');
+    anchor.setAttribute('aria-describedby', 'existing-hint');
+    document.body.appendChild(anchor);
+
+    try {
+      showTooltip(anchor, 'Anchored tooltip', { instant: true });
+      await Promise.resolve();
+      expect(queryTooltip()?.textContent).toContain('Anchored tooltip');
+      expect(anchor.getAttribute('aria-describedby')).toBe('app-tooltip');
+
+      hideTooltip(true);
+      await Promise.resolve();
+      expect(queryTooltip()).toBeNull();
+      // A pre-existing description is preserved verbatim.
+      expect(anchor.getAttribute('aria-describedby')).toBe('existing-hint');
+
+      // A bare anchor gets the attribute removed again (never left dangling).
+      anchor.removeAttribute('aria-describedby');
+      showTooltip(anchor, 'Second tooltip', { instant: true });
+      await Promise.resolve();
+      expect(anchor.getAttribute('aria-describedby')).toBe('app-tooltip');
+
+      resetTooltipForTests();
+      await Promise.resolve();
+      expect(anchor.hasAttribute('aria-describedby')).toBe(false);
+    } finally {
+      anchor.remove();
+    }
+  });
 });

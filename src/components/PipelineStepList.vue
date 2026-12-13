@@ -68,7 +68,7 @@ import {
 const MAX_DIFF_CUES = 50;
 
 const { t, translateBuiltinName, translateCoreError } = useI18n();
-const { showTooltip, updateTooltip, hideTooltip } = useTooltip();
+const { updateTooltip, hideTooltip } = useTooltip();
 const appStore = useAppStore();
 const configStore = useConfigStore();
 const taskStore = useTaskStore();
@@ -80,7 +80,7 @@ const baselineContext = ref<string>('');
 const savingSnapshot = ref(false);
 const snapshotSavedToast = ref(false);
 const rerunning = ref(false);
-const pendingRerunStepIndex = ref<number | null>(null);
+const pendingRerunRequest = ref<{ stepIndex: number | null } | null>(null);
 
 /** Header-owned single entry point for collapsing the step inspector dock. */
 const dockOpen = defineModel<boolean>('dockOpen', { default: true });
@@ -192,7 +192,7 @@ watch(
       baselineContext.value = '';
       snapshotSavedToast.value = false;
       presetSavedToast.value = false;
-      pendingRerunStepIndex.value = null;
+      pendingRerunRequest.value = null;
       presetModalOpen.value = false;
       costBreakdownExpanded.value = false;
       copiedPath.value = null;
@@ -202,7 +202,7 @@ watch(
     if (taskChanged) {
       snapshotSavedToast.value = false;
       presetSavedToast.value = false;
-      pendingRerunStepIndex.value = null;
+      pendingRerunRequest.value = null;
       presetModalOpen.value = false;
       costBreakdownExpanded.value = false;
       copiedPath.value = null;
@@ -562,7 +562,7 @@ function durationPercent(ms: number): number {
   return stageDurationTotalMs.value > 0 ? (ms / stageDurationTotalMs.value) * 100 : 0;
 }
 
-function onDurationSegHover(event: MouseEvent, seg: DurationSegment): void {
+function onDurationSegHover(event: MouseEvent | FocusEvent, seg: DurationSegment): void {
   hoveredDurationNode.value = seg.nodeId;
   const el = event.currentTarget as HTMLElement | null;
   if (!el) {
@@ -579,17 +579,14 @@ function onDurationBarLeave(): void {
   hideTooltip(true);
 }
 
-function onMeterSegEnter(event: MouseEvent, key: MeterKey): void {
+function onMeterSegEnter(key: MeterKey): void {
+  // The native `title` on each segment is the single tooltip source (Spec §R9.4); a floating
+  // tooltip here would double-render on hover.
   hoveredMeter.value = key;
-  const el = event.currentTarget as HTMLElement | null;
-  if (el) {
-    showTooltip(el, meterTitle(key), { placement: 'top', instant: true });
-  }
 }
 
 function onMeterBarLeave(): void {
   hoveredMeter.value = null;
-  hideTooltip(true);
 }
 
 /* -------------------------------------------------------------------------
@@ -678,11 +675,24 @@ const showInvalidationBanner = computed(() => {
 
 const invalidatedStepName = computed(() => {
   const idx = invalidatedFrom.value;
-  if (idx === null || !draftNodes.value[idx]) {
+  if (idx === null) {
     return '';
+  }
+  if (!draftNodes.value[idx]) {
+    // Topology shrank below `invalidated_from`: fall back to the last known step so the
+    // banner never renders empty quotes (`「」` / `""`).
+    const fallback = draftNodes.value[draftNodes.value.length - 1];
+    return fallback ? stepDisplayName(fallback) : '';
   }
   return stepDisplayName(draftNodes.value[idx]);
 });
+
+/** `null` when the invalidation point no longer maps to a step in the (possibly shrunken) draft. */
+const bannerRerunStepIndex = computed<number | null>(() =>
+  invalidatedFrom.value !== null && invalidatedFrom.value < draftNodes.value.length
+    ? invalidatedFrom.value
+    : null,
+);
 
 function isNodeCacheHit(node: PipelineNode, idx: number): boolean {
   if (!showInvalidationBanner.value || invalidatedFrom.value === null || idx >= invalidatedFrom.value) {
@@ -1006,7 +1016,7 @@ async function confirmSaveAsPreset(): Promise<void> {
   }
 }
 
-async function handleRerunFromStep(stepIndex: number): Promise<void> {
+async function handleRerunFromStep(stepIndex: number | null): Promise<void> {
   if (!task.value || isRunning.value || rerunning.value || snapshotValidationError.value) {
     return;
   }
@@ -1026,7 +1036,7 @@ async function handleRerunFromStep(stepIndex: number): Promise<void> {
       err instanceof CoreClientError &&
       err.errorCode === 'proofread_overwrite_requires_confirmation'
     ) {
-      pendingRerunStepIndex.value = stepIndex;
+      pendingRerunRequest.value = { stepIndex };
       return;
     }
     appStore.setError(err);
@@ -1036,7 +1046,7 @@ async function handleRerunFromStep(stepIndex: number): Promise<void> {
 }
 
 function cancelOverwriteRerun(): void {
-  pendingRerunStepIndex.value = null;
+  pendingRerunRequest.value = null;
 }
 
 function closePresetModal(): void {
@@ -1046,7 +1056,7 @@ function closePresetModal(): void {
 }
 
 useEscapeToClose(
-  () => pendingRerunStepIndex.value !== null,
+  () => pendingRerunRequest.value !== null,
   cancelOverwriteRerun,
   () => !rerunning.value,
 );
@@ -1058,15 +1068,15 @@ useEscapeToClose(
 );
 
 async function confirmOverwriteRerun(): Promise<void> {
-  const idx = pendingRerunStepIndex.value;
-  if (idx === null || rerunning.value) {
+  const req = pendingRerunRequest.value;
+  if (!req || rerunning.value) {
     return;
   }
-  pendingRerunStepIndex.value = null;
+  pendingRerunRequest.value = null;
   rerunning.value = true;
   appStore.clearError();
   try {
-    await taskStore.rerunFromStep(idx, true);
+    await taskStore.rerunFromStep(req.stepIndex, true);
     await appStore.refreshHistory();
   } catch (err) {
     appStore.setError(err);
@@ -1328,7 +1338,7 @@ defineExpose({
                       backgroundColor: part.color,
                     }"
                     :title="meterTitle(part.key)"
-                    @mouseenter="onMeterSegEnter($event, part.key)"
+                    @mouseenter="onMeterSegEnter(part.key)"
                   />
                 </template>
                 <div v-else class="h-full w-full bg-ink-muted/25" />
@@ -1394,7 +1404,10 @@ defineExpose({
                   v-for="seg in stageDurationSegments"
                   :key="seg.nodeId"
                   :data-testid="`duration-seg-${seg.nodeId}`"
-                  class="h-full transition-[width,opacity] duration-normal ease-out-expo"
+                  tabindex="0"
+                  role="img"
+                  :aria-label="`${seg.name}: ${seg.durationText}`"
+                  class="h-full transition-[width,opacity] duration-normal ease-out-expo focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent)]"
                   :class="
                     hoveredDurationNode !== null && hoveredDurationNode !== seg.nodeId
                       ? 'opacity-30'
@@ -1406,6 +1419,8 @@ defineExpose({
                   }"
                   @mouseenter="onDurationSegHover($event, seg)"
                   @mousemove="onDurationSegHover($event, seg)"
+                  @focus="onDurationSegHover($event, seg)"
+                  @blur="onDurationBarLeave"
                 />
               </div>
 
@@ -1574,7 +1589,7 @@ defineExpose({
                 data-testid="invalidation-rerun-btn"
                 :disabled="rerunning || Boolean(snapshotValidationError)"
                 class="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-45 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                @click="handleRerunFromStep(invalidatedFrom!)"
+                @click="handleRerunFromStep(bannerRerunStepIndex)"
               >
                 <RotateCcw class="w-3 h-3" />
                 <span>{{ t('taskDetail.invalidation.rerunAffected') }}</span>
@@ -2239,7 +2254,7 @@ defineExpose({
     <!-- Proofread Overwrite Confirmation Modal -->
     <Transition name="modal">
     <div
-      v-if="pendingRerunStepIndex !== null"
+      v-if="pendingRerunRequest !== null"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
       @click.self="cancelOverwriteRerun"
     >

@@ -20,6 +20,7 @@ import SubtitleTimelineNavigator from '@/components/SubtitleTimelineNavigator.vu
 import { apiClient } from '@/api/client';
 import type { SubtitleCue, SubtitleDocument, SubtitleQualityReport } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
+import { hideTooltip, showTooltip } from '@/composables/useTooltip';
 import { useAppStore } from '@/stores/useAppStore';
 import { useTaskStore } from '@/stores/useTaskStore';
 import { formatCueTimestamp, parseCueTimestamp } from '@/utils/format';
@@ -789,8 +790,21 @@ onMounted(() => {
   window.addEventListener('keydown', onWindowKeydown);
 });
 
+/** Tooltip source for the issue step buttons (the native `title` was removed to avoid doubles). */
+function onIssueBtnEnter(event: MouseEvent | FocusEvent, text: string): void {
+  const el = event.currentTarget as HTMLElement | null;
+  if (el) {
+    showTooltip(el, text, { placement: 'top' });
+  }
+}
+
+function onIssueBtnLeave(): void {
+  hideTooltip();
+}
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKeydown);
+  hideTooltip(true);
   if (qualityTimer !== null) {
     clearTimeout(qualityTimer);
     qualityTimer = null;
@@ -872,9 +886,12 @@ onBeforeUnmount(() => {
                 data-testid="proofread-prev-issue-btn"
                 :disabled="issueCount === 0"
                 :aria-label="t('proofread.prevIssue')"
-                :title="t('proofread.prevIssue')"
                 class="inline-flex items-center justify-center w-7 h-7 rounded-[8px] border border-hairline bg-surface-muted text-ink-secondary hover:text-ink hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @click="jumpToAdjacentIssue(-1)"
+                @mouseenter="onIssueBtnEnter($event, t('proofread.prevIssue'))"
+                @focus="onIssueBtnEnter($event, t('proofread.prevIssue'))"
+                @mouseleave="onIssueBtnLeave"
+                @blur="onIssueBtnLeave"
               >
                 <ChevronUp class="w-3.5 h-3.5" />
               </button>
@@ -883,9 +900,12 @@ onBeforeUnmount(() => {
                 data-testid="proofread-next-issue-btn"
                 :disabled="issueCount === 0"
                 :aria-label="t('proofread.nextIssue')"
-                :title="t('proofread.nextIssue')"
                 class="inline-flex items-center justify-center w-7 h-7 rounded-[8px] border border-hairline bg-surface-muted text-ink-secondary hover:text-ink hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @click="jumpToAdjacentIssue(1)"
+                @mouseenter="onIssueBtnEnter($event, t('proofread.nextIssue'))"
+                @focus="onIssueBtnEnter($event, t('proofread.nextIssue'))"
+                @mouseleave="onIssueBtnLeave"
+                @blur="onIssueBtnLeave"
               >
                 <ChevronDown class="w-3.5 h-3.5" />
               </button>

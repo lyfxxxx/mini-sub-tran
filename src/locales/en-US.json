@@ -41,7 +41,9 @@
       "safeNotice": "Only removes the task history and temporary cache. Original media files and exported subtitles/videos remain untouched.",
       "runningWarning": "One or more selected tasks are still running and will be cancelled before cleanup.",
       "confirm": "Confirm removal",
-      "deleting": "Removing..."
+      "deleting": "Removing...",
+      "deleted": "Removed {count} task(s)",
+      "deletedWithFreed": "Removed {count} task(s) and freed {size}"
     }
   },
   "readiness": {

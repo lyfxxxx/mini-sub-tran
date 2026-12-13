@@ -107,6 +107,50 @@ export function formatStepDuration(ms: number): string {
   return `${(ms / 1000).toFixed(2)} s`;
 }
 
+function formatCompactSeconds(totalSeconds: number): string {
+  if (totalSeconds < 1) {
+    return '< 1s';
+  }
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+/**
+ * Formats an estimated wall-clock duration interval (`[minMs, maxMs]`) compactly (`"12–28s"`, `"2m 10s–4m"`).
+ */
+export function formatDurationRange(
+  minMs: number | null | undefined,
+  maxMs: number | null | undefined,
+): string | null {
+  const maxRaw = maxMs ?? minMs ?? 0;
+  const minRaw = minMs ?? maxMs ?? 0;
+  if (!Number.isFinite(maxRaw) || maxRaw <= 0) {
+    return null;
+  }
+  const safeMin = Math.max(0, Number.isFinite(minRaw) ? minRaw : 0);
+  const lo = Math.round(safeMin / 1000);
+  const hi = Math.max(lo, Math.round(maxRaw / 1000));
+
+  if (lo === 0 && hi === 0) {
+    return '< 1s';
+  }
+  if (lo === hi) {
+    return formatCompactSeconds(lo);
+  }
+  if (lo >= 1 && hi < 60) {
+    return `${lo}–${hi}s`;
+  }
+  return `${formatCompactSeconds(lo)}–${formatCompactSeconds(hi)}`;
+}
+
 /**
  * Formats a subtitle cue timestamp in `MM:SS.mmm` (or `HH:MM:SS.mmm` for >= 1h).
  */
@@ -335,5 +379,3 @@ export function aggregateBatchStats(
     hasActualSpend,
   };
 }
-
-export { formatDurationRange } from '@/utils/currency';

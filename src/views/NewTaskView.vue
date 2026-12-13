@@ -1229,6 +1229,7 @@ async function startTasks(): Promise<void> {
           @change="onFileInputChange"
         />
         <button
+          v-if="selectedFiles.length > 0"
           type="button"
           data-testid="browse-files-btn"
           class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"

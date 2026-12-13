@@ -32,17 +32,21 @@ export const MANUAL_RATE_CURRENCIES: readonly CurrencyMeta[] = ALL_CURRENCIES.fi
   (c) => c.code !== 'usd',
 );
 
+/**
+ * Must stay byte-for-byte aligned with `builtin_fallback_rates()` in
+ * `crates/core/src/cost/exchange.rs` so offline estimates never drift from Rust.
+ */
 export const BUILTIN_FALLBACK_RATES: Readonly<Record<string, number>> = {
   USD: 1.0,
   CNY: 7.25,
   EUR: 0.92,
   JPY: 154.0,
   GBP: 0.79,
-  HKD: 7.78,
+  HKD: 7.81,
   TWD: 32.5,
-  KRW: 1380.0,
-  CAD: 1.39,
-  AUD: 1.54,
+  KRW: 1390.0,
+  CAD: 1.38,
+  AUD: 1.52,
   SGD: 1.34,
 };
 
@@ -368,46 +372,7 @@ export function formatMixedTotals(
   return `${formatActualTotalsSlice(positiveActual, displayCurrency, rates)} + ${formatEstimatedTotalsSlice(positiveRemaining, displayCurrency, rates)}`;
 }
 
-function formatCompactSeconds(totalSeconds: number): string {
-  if (totalSeconds < 1) {
-    return '< 1s';
-  }
-  if (totalSeconds < 60) {
-    return `${totalSeconds}s`;
-  }
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) {
-    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
-  }
-  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
-}
+// Re-exported for backwards compatibility; the implementation lives in `@/utils/format` so that
+// `format.ts` never has to import from `currency.ts` (breaks the former import cycle).
+export { formatDurationRange } from '@/utils/format';
 
-/**
- * Formats an estimated wall-clock duration interval (`[minMs, maxMs]`) compactly (`"12–28s"`, `"2m 10s–4m"`).
- */
-export function formatDurationRange(
-  minMs: number | null | undefined,
-  maxMs: number | null | undefined,
-): string | null {
-  const maxRaw = maxMs ?? minMs ?? 0;
-  const minRaw = minMs ?? maxMs ?? 0;
-  if (!Number.isFinite(maxRaw) || maxRaw <= 0) {
-    return null;
-  }
-  const safeMin = Math.max(0, Number.isFinite(minRaw) ? minRaw : 0);
-  const lo = Math.round(safeMin / 1000);
-  const hi = Math.max(lo, Math.round(maxRaw / 1000));
-
-  if (lo === 0 && hi === 0) {
-    return '< 1s';
-  }
-  if (lo === hi) {
-    return formatCompactSeconds(lo);
-  }
-  if (lo >= 1 && hi < 60) {
-    return `${lo}–${hi}s`;
-  }
-  return `${formatCompactSeconds(lo)}–${formatCompactSeconds(hi)}`;
-}

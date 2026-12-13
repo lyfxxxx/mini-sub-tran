@@ -41,7 +41,9 @@
       "safeNotice": "履歴とローカルの一時キャッシュのみを削除します。元のメディアファイルや書き出した字幕・動画は削除されません。",
       "runningWarning": "実行中のタスクが含まれています。続行すると現在の処理を停止してから削除します。",
       "confirm": "削除を実行",
-      "deleting": "削除中..."
+      "deleting": "削除中...",
+      "deleted": "{count} 件のタスクを削除しました",
+      "deletedWithFreed": "{count} 件のタスクを削除し、{size} を解放しました"
     }
   },
   "readiness": {

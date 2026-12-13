@@ -41,7 +41,9 @@
       "safeNotice": "仅移除历史记录与本地临时缓存，不会删除原始音视频文件及已导出的字幕/合成视频。",
       "runningWarning": "其中包含正在运行的任务，确认后将立即中止当前处理再清理记录。",
       "confirm": "确认移除",
-      "deleting": "移除中..."
+      "deleting": "移除中...",
+      "deleted": "已移除 {count} 个任务",
+      "deletedWithFreed": "已移除 {count} 个任务，释放 {size} 缓存"
     }
   },
   "readiness": {

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref } from 'vue';
 import { ChevronLeft, ChevronRight } from 'lucide-vue-next';
 import type { SubtitleCue } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
-import { hideTooltip, updateTooltip } from '@/composables/useTooltip';
+import { hideTooltip, showTooltip, updateTooltip } from '@/composables/useTooltip';
 import {
   clusterIssueMarkers,
   computeDensityBuckets,
@@ -328,6 +328,18 @@ function submitQuickJump(): void {
   emit('jump', { ...match, commit: true });
 }
 
+/** Single tooltip source for the step buttons (the native `title` was removed to avoid doubles). */
+function onStepBtnEnter(event: MouseEvent | FocusEvent, text: string): void {
+  const el = event.currentTarget as HTMLElement | null;
+  if (el) {
+    showTooltip(el, text, { placement: 'top' });
+  }
+}
+
+function onStepBtnLeave(): void {
+  hideTooltip();
+}
+
 onBeforeUnmount(() => {
   releaseActivePointer();
   removeWindowDragListeners();
@@ -347,9 +359,12 @@ onBeforeUnmount(() => {
         :data-testid="prevButtonTestId"
         :disabled="!canStepPrev"
         :aria-label="t('timeline.prevCue')"
-        :title="t('timeline.prevCue')"
         class="inline-flex items-center justify-center w-7 h-7 rounded-[8px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
         @click="emit('step', -1)"
+        @mouseenter="onStepBtnEnter($event, t('timeline.prevCue'))"
+        @focus="onStepBtnEnter($event, t('timeline.prevCue'))"
+        @mouseleave="onStepBtnLeave"
+        @blur="onStepBtnLeave"
       >
         <ChevronLeft class="w-3.5 h-3.5" />
       </button>
@@ -358,9 +373,12 @@ onBeforeUnmount(() => {
         :data-testid="nextButtonTestId"
         :disabled="!canStepNext"
         :aria-label="t('timeline.nextCue')"
-        :title="t('timeline.nextCue')"
         class="inline-flex items-center justify-center w-7 h-7 rounded-[8px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
         @click="emit('step', 1)"
+        @mouseenter="onStepBtnEnter($event, t('timeline.nextCue'))"
+        @focus="onStepBtnEnter($event, t('timeline.nextCue'))"
+        @mouseleave="onStepBtnLeave"
+        @blur="onStepBtnLeave"
       >
         <ChevronRight class="w-3.5 h-3.5" />
       </button>

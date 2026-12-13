@@ -536,6 +536,20 @@ function onPickerListScroll(event: Event): void {
   }
 }
 
+/** Keeps the keyboard-highlighted cue option visible without scrolling the whole panel (P2-9). */
+function scrollHighlightedPickerIntoView(): void {
+  const list = visiblePickerCues.value;
+  const targetCue = list[highlightedPickerIndex.value];
+  if (!targetCue) {
+    return;
+  }
+  void nextTick(() => {
+    cuePickerRef.value
+      ?.querySelector<HTMLElement>(`[data-testid="preview-cue-option-${targetCue.id}"]`)
+      ?.scrollIntoView?.({ block: 'nearest' });
+  });
+}
+
 function onPickerSearchKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
     event.preventDefault();
@@ -549,11 +563,13 @@ function onPickerSearchKeydown(event: KeyboardEvent): void {
   if (event.key === 'ArrowDown') {
     event.preventDefault();
     highlightedPickerIndex.value = Math.min(list.length - 1, highlightedPickerIndex.value + 1);
+    scrollHighlightedPickerIntoView();
     return;
   }
   if (event.key === 'ArrowUp') {
     event.preventDefault();
     highlightedPickerIndex.value = Math.max(0, highlightedPickerIndex.value - 1);
+    scrollHighlightedPickerIntoView();
     return;
   }
   if (event.key === 'Enter') {

@@ -29,7 +29,9 @@ const showEngineShortcut = computed(
   () => Boolean(appStore.lastError && ENGINE_ERROR_CODES.has(appStore.lastError.error_code)),
 );
 
-const noticeMessage = computed(() => (appStore.notice ? t(appStore.notice.key) : null));
+const noticeMessage = computed(() =>
+  appStore.notice ? t(appStore.notice.key, appStore.notice.params) : null,
+);
 
 function gotoModels(): void {
   appStore.clearError();

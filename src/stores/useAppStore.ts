@@ -16,6 +16,7 @@ export type AppNoticeTone = 'success' | 'info' | 'warning';
 export interface AppNotice {
   key: string;
   tone: AppNoticeTone;
+  params?: Record<string, string | number>;
 }
 
 /** Configuration tabs, ordered by dependency: engines -> ASR -> LLM. */

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { nextTick } from 'vue';
-import { resetApiClient, setApiClient } from '@/api/client';
+import { resetApiClient, setApiClient, CoreClientError } from '@/api/client';
 import type { TaskDetailDto } from '@/bindings';
 import PipelineStepList from '@/components/PipelineStepList.vue';
 import { useI18n } from '@/composables/useI18n';
@@ -196,6 +196,55 @@ describe('Phase 3 UX upgrade gates', () => {
     );
     expect(wrapper.find('[data-testid="step-cache-tag-smart_split"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="step-rerun-tag-translate"]').exists()).toBe(true);
+  });
+
+  it('PipelineStepList degrades gracefully when the topology shrank below invalidated_from', async () => {
+    const base = createMockApiClient();
+    const completedDetail = await base.getTaskDetail('task-1');
+    const nodesLen = completedDetail.task.workflow_snapshot.nodes.length;
+    const shrunkDetail: TaskDetailDto = {
+      ...cloneData(completedDetail),
+      invalidated_from: nodesLen,
+      invalidation_reason: 'topology_changed',
+    };
+
+    const rerunSpy = vi
+      .spyOn(base, 'rerunFromStep')
+      .mockRejectedValueOnce(
+        new CoreClientError({
+          error_code: 'proofread_overwrite_requires_confirmation',
+          params: {},
+        }),
+      )
+      .mockResolvedValue(null);
+    setApiClient({ ...base, getTaskDetail: async () => cloneData(shrunkDetail) });
+
+    const configStore = useConfigStore();
+    const taskStore = useTaskStore();
+    await configStore.loadAll();
+    // `loadAll` re-applies the persisted `ui_language: 'system'` preference (jsdom = en-US).
+    useI18n().setUiLanguage('zh-CN');
+    await taskStore.selectTask('task-1');
+
+    const wrapper = track(mount(PipelineStepList));
+    await flushPromises();
+
+    // (a) The banner must never render empty quotes: the last known step is the fallback label.
+    const bannerText = wrapper.get('[data-testid="invalidation-reason-banner"]').text();
+    expect(bannerText).not.toContain('「」');
+    const quoted = bannerText.match(/「([^」]*)」/);
+    expect(quoted?.[1]?.trim().length ?? 0).toBeGreaterThan(0);
+
+    // (b) A shrunken index no longer maps to a step, so the CTA sends a null step index.
+    await wrapper.get('[data-testid="invalidation-rerun-btn"]').trigger('click');
+    await flushPromises();
+    expect(rerunSpy).toHaveBeenCalledWith('task-1', null, false);
+
+    // (c) Confirming the proofread overwrite replays the same null index with the flag.
+    expect(wrapper.find('[data-testid="proofread-overwrite-modal"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="rerun-confirm-proceed"]').trigger('click');
+    await flushPromises();
+    expect(rerunSpy).toHaveBeenLastCalledWith('task-1', null, true);
   });
 
   it('PipelineStepList renders dual bars (Token Context Meter + Stage Duration Bar) and live running telemetry', async () => {

@@ -41,7 +41,9 @@
       "safeNotice": "僅移除歷史記錄與本機暫存快取，不會刪除原始影音檔案及已匯出的字幕/合成影片。",
       "runningWarning": "其中包含正在執行的任務，確認後將立即中止目前處理再清理記錄。",
       "confirm": "確認移除",
-      "deleting": "移除中..."
+      "deleting": "移除中...",
+      "deleted": "已移除 {count} 個任務",
+      "deletedWithFreed": "已移除 {count} 個任務，釋放 {size} 快取"
     }
   },
   "readiness": {

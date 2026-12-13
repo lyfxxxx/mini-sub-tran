@@ -25,6 +25,7 @@ import { useTooltip } from '@/composables/useTooltip';
 import { useAppStore, type WorkspaceView } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { useTaskStore } from '@/stores/useTaskStore';
+import { formatBytes } from '@/utils/format';
 
 type HistoryEntry =
   | { kind: 'standalone'; item: TaskHistoryItem }
@@ -186,10 +187,24 @@ async function confirmDeleteTasks(): Promise<void> {
   deleting.value = true;
   appStore.clearError();
   try {
-    if (targets.length === 1) {
-      await taskStore.deleteTask(targets[0].id);
-    } else {
-      await taskStore.deleteTasksBatch(targets.map((item) => item.id));
+    const result =
+      targets.length === 1
+        ? await taskStore.deleteTask(targets[0].id)
+        : await taskStore.deleteTasksBatch(targets.map((item) => item.id));
+    if (result.deleted_ids.length > 0) {
+      const count = result.deleted_ids.length;
+      appStore.notice =
+        result.freed_bytes > 0
+          ? {
+              key: 'nav.deleteModal.deletedWithFreed',
+              tone: 'success',
+              params: { count, size: formatBytes(result.freed_bytes) },
+            }
+          : {
+              key: 'nav.deleteModal.deleted',
+              tone: 'success',
+              params: { count },
+            };
     }
     deleteTargetItems.value = [];
     if (manageMode.value && selectedTaskIds.value.length === 0) {

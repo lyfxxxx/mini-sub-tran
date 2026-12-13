@@ -33,6 +33,23 @@ describe('currency utilities & duration formatter', () => {
     }
   });
 
+  it('mirrors the Rust builtin fallback table rate-for-rate', () => {
+    // P2-7: exact parity with `builtin_fallback_rates()` in crates/core/src/cost/exchange.rs.
+    expect(BUILTIN_FALLBACK_RATES).toEqual({
+      USD: 1.0,
+      CNY: 7.25,
+      EUR: 0.92,
+      JPY: 154.0,
+      GBP: 0.79,
+      HKD: 7.81,
+      TWD: 32.5,
+      KRW: 1390.0,
+      CAD: 1.38,
+      AUD: 1.52,
+      SGD: 1.34,
+    });
+  });
+
   it('infers default display currency from locale cleanly', () => {
     expect(defaultDisplayCurrencyForLocale('zh-CN')).toBe('cny');
     expect(defaultDisplayCurrencyForLocale('zh_TW')).toBe('twd');
