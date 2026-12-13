@@ -210,7 +210,15 @@
     "asrRouteLanguage": "{lang} ルート",
     "asrRouteDegraded": "ルート降格",
     "asrRouteProbePending": "AUTO 検出待ち",
-    "asrRouteFallback": "フォールバック"
+    "asrRouteFallback": "フォールバック",
+    "defaultsSummary": "既定テンプレート：{preset} · 翻訳先：{target} · {asr}",
+    "scopeAllFiles": "全ファイル共通設定",
+    "scopeEditingFile": "個別設定：{file}",
+    "fileCustomizedBadge": "個別設定",
+    "syncConfigToAll": "すべてに適用",
+    "resetFileOverride": "共通設定に戻す",
+    "estimatedEta": "予想 {eta}",
+    "activeFileSubtotal": "選択中ファイル：{cost}"
   },
   "batch": {
     "title": "バッチタスクキュー",
@@ -338,6 +346,30 @@
         "degradedFallback": "降格フォールバック",
         "defaultFallback": "既定フォールバック"
       }
+    },
+    "invalidation": {
+      "cacheHit": "キャッシュ利用",
+      "willRerun": "再実行",
+      "rerunAffected": "影響ステップを再実行",
+      "reasons": {
+        "node_config_changed": "「{step}」以降でノード設定または有効状態が変更されました。再実行時は変更範囲のみ再計算されます。",
+        "global_asr_changed": "グローバル ASR ルート設定が変更されました。完了済み結果は保持されたまま、「{step}」からの再実行で最新ルートが適用されます。",
+        "task_params_changed": "メディアパラメータまたは音声トラック選択が変更されたため、「{step}」から再処理されます。",
+        "topology_changed": "「{step}」付近でステップの追加・削除・並替えが行われました。再実行で後続ステップを更新します。",
+        "cache_missing": "ローカルキャッシュが見つかりませんが、保存済みの結果はそのまま閲覧できます。再生成する場合は「{step}」から再実行してください。",
+        "previous_run_incomplete": "前回の実行は「{step}」で未完了のまま停止しています。再開するとここから続行します。"
+      }
+    },
+    "durationBar": {
+      "title": "ステージ別所要時間の内訳",
+      "estimatedTag": "推定値を含む",
+      "totalActual": "合計 {duration}",
+      "totalEstimated": "推定合計 {duration}"
+    },
+    "liveTelemetry": {
+      "elapsed": "経過 {time}",
+      "etaRemaining": "残り約 {eta}",
+      "batchProgress": "バッチ {completed}/{total}"
     }
   },
   "proofread": {

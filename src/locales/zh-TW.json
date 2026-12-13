@@ -210,7 +210,15 @@
     "asrRouteLanguage": "{lang} 路由",
     "asrRouteDegraded": "路由失效已降級",
     "asrRouteProbePending": "AUTO 待偵測",
-    "asrRouteFallback": "兜底模型"
+    "asrRouteFallback": "兜底模型",
+    "defaultsSummary": "預設範本：{preset} · 目標：{target} · {asr}",
+    "scopeAllFiles": "全部檔案統一設定",
+    "scopeEditingFile": "獨立設定：{file}",
+    "fileCustomizedBadge": "已獨立設定",
+    "syncConfigToAll": "同步至全部檔案",
+    "resetFileOverride": "恢復跟隨預設",
+    "estimatedEta": "預計 {eta}",
+    "activeFileSubtotal": "目前檔案：{cost}"
   },
   "batch": {
     "title": "批次任務佇列",
@@ -338,6 +346,30 @@
         "degradedFallback": "降級回退",
         "defaultFallback": "兜底模型"
       }
+    },
+    "invalidation": {
+      "cacheHit": "重用快取",
+      "willRerun": "將重跑",
+      "rerunAffected": "重跑受影響步驟",
+      "reasons": {
+        "node_config_changed": "從「{step}」起偵測到節點參數或啟用狀態變更，續跑/重跑時僅重算受影響節點。",
+        "global_asr_changed": "全域 ASR 路由設定已變更，目前仍保留完整歷史結果，重跑將自「{step}」起套用新路由。",
+        "task_params_changed": "任務媒體參數或來源音軌設定已變更，繼續執行將自「{step}」重新提取。",
+        "topology_changed": "工作流程節點增刪或順序調整生效於「{step}」，重跑將更新下游步驟。",
+        "cache_missing": "本機快取檔案遺失，目前仍保留已儲存結果；如需重建，請從「{step}」重跑。",
+        "previous_run_incomplete": "上次執行在「{step}」處中斷未完成，繼續執行將從此處接續。"
+      }
+    },
+    "durationBar": {
+      "title": "各階段耗時分佈",
+      "estimatedTag": "含預估",
+      "totalActual": "總計 {duration}",
+      "totalEstimated": "預計總耗時 {duration}"
+    },
+    "liveTelemetry": {
+      "elapsed": "已執行 {time}",
+      "etaRemaining": "剩餘約 {eta}",
+      "batchProgress": "批次 {completed}/{total}"
     }
   },
   "proofread": {

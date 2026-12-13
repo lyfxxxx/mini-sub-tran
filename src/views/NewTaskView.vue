@@ -20,6 +20,8 @@ import {
 import { apiClient, CoreClientError, isMockRuntime } from '@/api/client';
 import type {
   CreateTaskRequest,
+  Currency,
+  CurrencyAmount,
   MediaProbe,
   PipelineNode,
   StepCostSummary,
@@ -35,6 +37,7 @@ import { useConfigStore } from '@/stores/useConfigStore';
 import {
   formatDualCurrency,
   formatDualCurrencyRange,
+  formatDurationRange,
   formatMixedTotals,
 } from '@/utils/currency';
 import {
@@ -52,12 +55,24 @@ import {
 } from '@/utils/readiness';
 import { cloneData } from '@/utils/workflow';
 
+interface TaskConfigDraft {
+  sourceLanguage: string;
+  targetLanguage: string;
+  presetId: string;
+  nodes: PipelineNode[];
+  globalContext: string;
+}
+
 interface SelectedMediaItem {
   path: string;
   title: string;
   probe: MediaProbe;
   selectedAudioTrack: number;
+  overrideConfig: TaskConfigDraft | null;
+  estimate: TaskCostSummary | null;
 }
+
+const CONTEXT_ESTIMATE_DEBOUNCE_MS = 150;
 
 const { t, translateBuiltinName } = useI18n();
 const appStore = useAppStore();
@@ -99,6 +114,7 @@ const probing = computed(() => probingCount.value > 0);
 const submitting = ref(false);
 
 const selectedFiles = ref<SelectedMediaItem[]>([]);
+const activeFileIndex = ref<number | null>(null);
 const sourceLanguage = ref<string>('auto');
 const targetLanguage = ref<string>(configStore.settings.default_target_language || 'zh-CN');
 const targetLanguageTouched = ref(false);
@@ -108,12 +124,13 @@ const globalContext = ref<string>('');
 const selectedPresetId = ref<string>('preset-default');
 const editableNodes = ref<PipelineNode[]>([]);
 const costSummary = ref<TaskCostSummary | null>(null);
-const cachedEnabledStepCostById = ref<Record<string, StepCostSummary>>({});
+const cachedEnabledStepCostByScope = ref<Record<string, Record<string, StepCostSummary>>>({});
 
 let estimateSeq = 0;
 let filesEpoch = 0;
 let dragDropEpoch = 0;
 let isUnmounted = false;
+let contextDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let unlistenDragDrop: (() => void) | null = null;
 
 onMounted(async () => {
@@ -151,6 +168,10 @@ onMounted(async () => {
 onUnmounted(() => {
   isUnmounted = true;
   dragDropEpoch++;
+  if (contextDebounceTimer !== null) {
+    clearTimeout(contextDebounceTimer);
+    contextDebounceTimer = null;
+  }
   if (unlistenDragDrop) {
     unlistenDragDrop();
     unlistenDragDrop = null;
@@ -163,6 +184,75 @@ const selectedPreset = computed(
     configStore.workflowPresets[0] ??
     null,
 );
+
+const activeFile = computed<SelectedMediaItem | null>(() =>
+  activeFileIndex.value !== null ? selectedFiles.value[activeFileIndex.value] ?? null : null,
+);
+
+const activeScopeKey = computed(() =>
+  activeFile.value ? activeFile.value.path : '__shared__',
+);
+
+function snapshotSharedConfig(): TaskConfigDraft {
+  return {
+    sourceLanguage: sourceLanguage.value,
+    targetLanguage: targetLanguage.value,
+    presetId: selectedPresetId.value,
+    nodes: cloneData(editableNodes.value),
+    globalContext: globalContext.value,
+  };
+}
+
+function effectiveConfigForFile(item: SelectedMediaItem): TaskConfigDraft {
+  return item.overrideConfig ?? snapshotSharedConfig();
+}
+
+function ensureActiveOverride(): TaskConfigDraft | null {
+  const file = activeFile.value;
+  if (!file) {
+    return null;
+  }
+  if (!file.overrideConfig) {
+    file.overrideConfig = snapshotSharedConfig();
+  }
+  return file.overrideConfig;
+}
+
+const activeSourceLanguage = computed<string>({
+  get: () => activeFile.value?.overrideConfig?.sourceLanguage ?? sourceLanguage.value,
+  set: (next) => {
+    const ov = ensureActiveOverride();
+    if (ov) {
+      ov.sourceLanguage = next;
+    } else {
+      sourceLanguage.value = next;
+    }
+  },
+});
+
+const activeTargetLanguage = computed<string>(
+  () => activeFile.value?.overrideConfig?.targetLanguage ?? targetLanguage.value,
+);
+
+const activePresetId = computed<string>(
+  () => activeFile.value?.overrideConfig?.presetId ?? selectedPresetId.value,
+);
+
+const activeNodes = computed<PipelineNode[]>(
+  () => activeFile.value?.overrideConfig?.nodes ?? editableNodes.value,
+);
+
+const activeGlobalContext = computed<string>({
+  get: () => activeFile.value?.overrideConfig?.globalContext ?? globalContext.value,
+  set: (next) => {
+    const ov = ensureActiveOverride();
+    if (ov) {
+      ov.globalContext = next;
+    } else {
+      globalContext.value = next;
+    }
+  },
+});
 
 function syncNodesFromPreset(presetId?: string): void {
   const presets = configStore.workflowPresets;
@@ -198,12 +288,67 @@ watch(
 
 function onTargetLanguageUpdate(next: string): void {
   targetLanguageTouched.value = true;
-  targetLanguage.value = next;
+  const ov = ensureActiveOverride();
+  if (ov) {
+    ov.targetLanguage = next;
+  } else {
+    targetLanguage.value = next;
+  }
 }
 
 function onPresetChange(event: Event): void {
   const id = (event.target as HTMLSelectElement).value;
+  const presets = configStore.workflowPresets;
+  const preset = presets.find((p) => p.id === id);
+  const ov = ensureActiveOverride();
+  if (ov && preset) {
+    ov.presetId = preset.id;
+    ov.nodes = cloneData(preset.nodes);
+    return;
+  }
   syncNodesFromPreset(id);
+}
+
+function onToggleNodeEnabled(nodeId: string, enabled: boolean): void {
+  const ov = ensureActiveOverride();
+  const nodes = ov ? ov.nodes : editableNodes.value;
+  const target = nodes.find((n) => n.id === nodeId);
+  if (target) {
+    target.enabled = enabled;
+  }
+}
+
+function selectFileRow(idx: number): void {
+  if (selectedFiles.value.length < 2) {
+    return;
+  }
+  activeFileIndex.value = activeFileIndex.value === idx ? null : idx;
+}
+
+function syncActiveConfigToAll(): void {
+  const src = activeFile.value ? effectiveConfigForFile(activeFile.value) : snapshotSharedConfig();
+  sourceLanguage.value = src.sourceLanguage;
+  targetLanguage.value = src.targetLanguage;
+  selectedPresetId.value = src.presetId;
+  editableNodes.value = cloneData(src.nodes);
+  globalContext.value = src.globalContext;
+  for (const item of selectedFiles.value) {
+    item.overrideConfig = null;
+  }
+  activeFileIndex.value = null;
+  cachedEnabledStepCostByScope.value = {};
+  void refreshCostEstimate();
+}
+
+function resetActiveFileOverride(): void {
+  if (!activeFile.value) {
+    return;
+  }
+  activeFile.value.overrideConfig = null;
+  const nextCache = { ...cachedEnabledStepCostByScope.value };
+  delete nextCache[activeFile.value.path];
+  cachedEnabledStepCostByScope.value = nextCache;
+  void refreshCostEstimate();
 }
 
 async function addMediaPaths(rawPaths: string[]): Promise<void> {
@@ -238,6 +383,8 @@ async function addMediaPaths(rawPaths: string[]): Promise<void> {
         title: fileBasename(probe.path),
         probe,
         selectedAudioTrack: probe.audio_tracks[0]?.index ?? 0,
+        overrideConfig: null,
+        estimate: null,
       });
     }
 
@@ -326,14 +473,171 @@ async function onDrop(event: DragEvent): Promise<void> {
 
 function removeFile(index: number): void {
   selectedFiles.value.splice(index, 1);
+  if (selectedFiles.value.length < 2 || activeFileIndex.value === index) {
+    activeFileIndex.value = null;
+  } else if (activeFileIndex.value !== null && activeFileIndex.value > index) {
+    activeFileIndex.value -= 1;
+  }
 }
 
 function clearFiles(): void {
   filesEpoch++;
   estimateSeq++;
+  if (contextDebounceTimer !== null) {
+    clearTimeout(contextDebounceTimer);
+    contextDebounceTimer = null;
+  }
+  activeFileIndex.value = null;
   selectedFiles.value = [];
   costSummary.value = null;
-  cachedEnabledStepCostById.value = {};
+  cachedEnabledStepCostByScope.value = {};
+}
+
+function summaryDurationMsBounds(summary: TaskCostSummary): { min: number; max: number } | null {
+  const totalMin = summary.estimated_total_duration_ms_min;
+  const totalMax = summary.estimated_total_duration_ms_max;
+  if (typeof totalMax === 'number' && totalMax > 0) {
+    return { min: Math.max(0, totalMin ?? totalMax), max: totalMax };
+  }
+  let minSum = 0;
+  let maxSum = 0;
+  for (const step of summary.steps) {
+    minSum += step.estimated_duration_ms_min ?? 0;
+    maxSum += step.estimated_duration_ms_max ?? 0;
+  }
+  return maxSum > 0 ? { min: minSum, max: maxSum } : null;
+}
+
+function aggregateSummaries(summaries: readonly TaskCostSummary[]): TaskCostSummary | null {
+  if (summaries.length === 0) {
+    return null;
+  }
+  if (summaries.length === 1) {
+    return summaries[0];
+  }
+
+  const totalsByCurrency = new Map<Currency, CurrencyAmount>();
+  const stepsById = new Map<string, StepCostSummary>();
+  const orderedStepIds: string[] = [];
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let cachedTokens = 0;
+  let hasCached = false;
+  let reasoningTokens = 0;
+  let hasReasoning = false;
+  let hasUnconfiguredPricing = false;
+  let totalDurMin = 0;
+  let totalDurMax = 0;
+  let hasDur = false;
+
+  for (const summary of summaries) {
+    if (summary.has_unconfigured_pricing) {
+      hasUnconfiguredPricing = true;
+    }
+    promptTokens += summary.total_usage.prompt_tokens;
+    completionTokens += summary.total_usage.completion_tokens;
+    if (summary.total_usage.cached_tokens !== null && summary.total_usage.cached_tokens !== undefined) {
+      cachedTokens += summary.total_usage.cached_tokens;
+      hasCached = true;
+    }
+    if (
+      summary.total_usage.reasoning_tokens !== null &&
+      summary.total_usage.reasoning_tokens !== undefined
+    ) {
+      reasoningTokens += summary.total_usage.reasoning_tokens;
+      hasReasoning = true;
+    }
+    const dur = summaryDurationMsBounds(summary);
+    if (dur) {
+      totalDurMin += dur.min;
+      totalDurMax += dur.max;
+      hasDur = true;
+    }
+
+    for (const amt of summary.totals_by_currency) {
+      const existing = totalsByCurrency.get(amt.currency);
+      if (existing) {
+        existing.estimated_min += amt.estimated_min;
+        existing.estimated_max += amt.estimated_max;
+        existing.actual_spent += amt.actual_spent;
+        existing.cache_savings += amt.cache_savings;
+      } else {
+        totalsByCurrency.set(amt.currency, { ...amt });
+      }
+    }
+
+    for (const step of summary.steps) {
+      const existing = stepsById.get(step.node_id);
+      if (!existing) {
+        orderedStepIds.push(step.node_id);
+        stepsById.set(step.node_id, cloneData(step));
+        continue;
+      }
+      if (existing.price_state.kind === 'unconfigured' || step.price_state.kind === 'unconfigured') {
+        existing.price_state = { kind: 'unconfigured' };
+      } else if (
+        existing.price_state.kind === 'estimated_range' &&
+        step.price_state.kind === 'estimated_range' &&
+        existing.currency === step.currency
+      ) {
+        existing.price_state = {
+          kind: 'estimated_range',
+          min: existing.price_state.min + step.price_state.min,
+          max: existing.price_state.max + step.price_state.max,
+        };
+      }
+      if (step.estimated_tokens_min !== null || existing.estimated_tokens_min !== null) {
+        existing.estimated_tokens_min =
+          (existing.estimated_tokens_min ?? 0) + (step.estimated_tokens_min ?? 0);
+      }
+      if (step.estimated_tokens_max !== null || existing.estimated_tokens_max !== null) {
+        existing.estimated_tokens_max =
+          (existing.estimated_tokens_max ?? 0) + (step.estimated_tokens_max ?? 0);
+      }
+      if (step.estimated_duration_ms_min !== null && step.estimated_duration_ms_min !== undefined) {
+        existing.estimated_duration_ms_min =
+          (existing.estimated_duration_ms_min ?? 0) + step.estimated_duration_ms_min;
+      }
+      if (step.estimated_duration_ms_max !== null && step.estimated_duration_ms_max !== undefined) {
+        existing.estimated_duration_ms_max =
+          (existing.estimated_duration_ms_max ?? 0) + step.estimated_duration_ms_max;
+      }
+    }
+  }
+
+  return {
+    stage: 'pre_run',
+    steps: orderedStepIds.map((id) => stepsById.get(id)!),
+    total_usage: {
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      cached_tokens: hasCached ? cachedTokens : null,
+      reasoning_tokens: hasReasoning ? reasoningTokens : null,
+    },
+    overall_cache_hit_rate: null,
+    totals_by_currency: Array.from(totalsByCurrency.values()),
+    has_unconfigured_pricing: hasUnconfiguredPricing,
+    estimated_total_duration_ms_min: hasDur ? totalDurMin : null,
+    estimated_total_duration_ms_max: hasDur ? totalDurMax : null,
+  };
+}
+
+function makespanGreedy(durationsMs: number[], lanes: number): number {
+  if (durationsMs.length === 0) {
+    return 0;
+  }
+  const sorted = [...durationsMs].sort((a, b) => b - a);
+  const loads = new Array<number>(Math.max(1, Math.min(lanes, sorted.length))).fill(0);
+  for (const d of sorted) {
+    let minIdx = 0;
+    for (let i = 1; i < loads.length; i++) {
+      if (loads[i] < loads[minIdx]) {
+        minIdx = i;
+      }
+    }
+    loads[minIdx] += d;
+  }
+  return Math.max(0, ...loads);
 }
 
 async function refreshCostEstimate(): Promise<void> {
@@ -342,24 +646,28 @@ async function refreshCostEstimate(): Promise<void> {
     costSummary.value = null;
     return;
   }
-  const totalDurationMs = selectedFiles.value.reduce(
-    (sum, item) => sum + item.probe.duration_ms,
-    0,
-  );
-  const snapshot: WorkflowSnapshot = {
-    preset_id: selectedPreset.value?.id ?? null,
-    preset_name: selectedPreset.value?.name ?? null,
-    nodes: cloneData(editableNodes.value),
-  };
+
+  const jobs = selectedFiles.value.map((item) => {
+    const cfg = effectiveConfigForFile(item);
+    const preset = configStore.workflowPresets.find((p) => p.id === cfg.presetId) ?? selectedPreset.value;
+    const snapshot: WorkflowSnapshot = {
+      preset_id: preset?.id ?? cfg.presetId ?? null,
+      preset_name: preset?.name ?? null,
+      nodes: cloneData(cfg.nodes),
+    };
+    const sourceLang = cfg.sourceLanguage === 'auto' ? null : cfg.sourceLanguage;
+    return apiClient.estimateTaskCost(item.probe.duration_ms, snapshot, sourceLang);
+  });
+
   try {
-    const nextSummary = await apiClient.estimateTaskCost(
-      totalDurationMs,
-      snapshot,
-      sourceLanguage.value === 'auto' ? null : sourceLanguage.value,
-    );
-    if (seq === estimateSeq) {
-      costSummary.value = nextSummary;
+    const results = await Promise.all(jobs);
+    if (seq !== estimateSeq) {
+      return;
     }
+    selectedFiles.value.forEach((item, idx) => {
+      item.estimate = results[idx] ?? null;
+    });
+    costSummary.value = aggregateSummaries(results);
   } catch (err) {
     if (seq === estimateSeq) {
       appStore.setError(err);
@@ -367,22 +675,102 @@ async function refreshCostEstimate(): Promise<void> {
   }
 }
 
-// Any change to the media list, the active workflow preset, or provider/pricing config
-// invalidates the remembered "would have cost" figures for disabled nodes. Without this a
-// closed node would keep advertising a saving computed from an older file list, template or
-// price table. Node enable/disable toggles are deliberately NOT part of this signature so the
-// fresh figure survives long enough to be shown right after a node is switched off.
+function scheduleDebouncedCostEstimate(): void {
+  if (contextDebounceTimer !== null) {
+    clearTimeout(contextDebounceTimer);
+  }
+  contextDebounceTimer = setTimeout(() => {
+    contextDebounceTimer = null;
+    void refreshCostEstimate();
+  }, CONTEXT_ESTIMATE_DEBOUNCE_MS);
+}
+
+const displayedStepSummary = computed<TaskCostSummary | null>(
+  () => activeFile.value?.estimate ?? costSummary.value,
+);
+
+const cachedEnabledStepCostById = computed<Record<string, StepCostSummary>>(
+  () => cachedEnabledStepCostByScope.value[activeScopeKey.value] ?? {},
+);
+
+const batchConcurrentEtaText = computed<string | null>(() => {
+  const bounds: Array<{ min: number; max: number }> = [];
+  for (const item of selectedFiles.value) {
+    const est = item.estimate;
+    const dur = est ? summaryDurationMsBounds(est) : null;
+    if (dur && dur.max > 0) {
+      bounds.push(dur);
+    }
+  }
+  if (bounds.length === 0) {
+    return null;
+  }
+  if (bounds.length === 1) {
+    return formatDurationRange(bounds[0].min, bounds[0].max);
+  }
+  const concurrency = Math.max(1, configStore.settings.cloud_concurrency || 1);
+  const minMakespan = makespanGreedy(bounds.map((b) => b.min), concurrency);
+  const maxMakespan = makespanGreedy(bounds.map((b) => b.max), concurrency);
+  return formatDurationRange(minMakespan, maxMakespan);
+});
+
+const activeFileSubtotalText = computed<string | null>(() => {
+  const est = activeFile.value?.estimate;
+  if (!est || selectedFiles.value.length < 2) {
+    return null;
+  }
+  if (est.totals_by_currency.length > 0) {
+    return formatMixedTotals(
+      est.totals_by_currency,
+      est.stage,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    );
+  }
+  return est.has_unconfigured_pricing ? t('cost.unconfigured') : t('cost.localFree');
+});
+
+const defaultSummaryText = computed(() => {
+  const preset = selectedPreset.value
+    ? translateBuiltinName(selectedPreset.value.i18n_key, selectedPreset.value.name)
+    : '—';
+  const target = targetLanguage.value.trim() || 'zh-CN';
+  const asr =
+    configStore.settings.active_asr_mode === 'local'
+      ? t('newTask.asrLocalFree')
+      : t('newTask.asrCloudPaid');
+  return t('newTask.defaultsSummary', { preset, target, asr });
+});
+
+function filesInvalidationSignature(): string {
+  return selectedFiles.value
+    .map((f) => `${f.path}:${f.probe.duration_ms}:${f.overrideConfig?.presetId ?? ''}`)
+    .join('|');
+}
+
+function filesConfigSignature(): string {
+  return selectedFiles.value
+    .map((f) => {
+      const ov = f.overrideConfig;
+      const ovSig = ov
+        ? `${ov.presetId}:${ov.sourceLanguage}:${ov.nodes.map((n) => `${n.id}=${n.enabled ? 1 : 0}`).join(',')}`
+        : 'shared';
+      return `${f.path}:${f.probe.duration_ms}:${ovSig}`;
+    })
+    .join('|');
+}
+
 watch(
   [
-    () => selectedFiles.value.map((f) => `${f.path}:${f.probe.duration_ms}`).join('|'),
+    filesInvalidationSignature,
     () => selectedPresetId.value,
     () => configStore.settings,
     () => configStore.llmProviders,
     () => configStore.asrProviders,
   ],
   () => {
-    if (Object.keys(cachedEnabledStepCostById.value).length > 0) {
-      cachedEnabledStepCostById.value = {};
+    if (Object.keys(cachedEnabledStepCostByScope.value).length > 0) {
+      cachedEnabledStepCostByScope.value = {};
     }
   },
   { deep: true },
@@ -390,38 +778,51 @@ watch(
 
 watch(
   [
-    () => selectedFiles.value.map((f) => `${f.path}:${f.probe.duration_ms}`).join('|'),
+    filesConfigSignature,
+    selectedPresetId,
     editableNodes,
+    sourceLanguage,
     () => configStore.settings,
     () => configStore.llmProviders,
     () => configStore.asrProviders,
-    // The source language scopes the ASR estimate (explicit language may hit a paid route).
-    sourceLanguage,
   ],
   () => {
+    if (contextDebounceTimer !== null) {
+      clearTimeout(contextDebounceTimer);
+      contextDebounceTimer = null;
+    }
     void refreshCostEstimate();
   },
   { deep: true, immediate: true },
 );
 
-// Remember the latest resolved estimate for each enabled node so a disabled LLM row can
-// keep showing the cost it used to contribute ("已跳过（省 …）").
 watch(
-  costSummary,
-  (summary) => {
+  [
+    globalContext,
+    () => selectedFiles.value.map((f) => f.overrideConfig?.globalContext ?? '').join('|'),
+  ],
+  () => {
+    if (selectedFiles.value.length > 0) {
+      scheduleDebouncedCostEstimate();
+    }
+  },
+);
+
+watch(
+  [displayedStepSummary, activeScopeKey],
+  ([summary, scopeKey]) => {
     if (!summary || summary.steps.length === 0) {
       return;
     }
-    const next = { ...cachedEnabledStepCostById.value };
+    const existingScope = cachedEnabledStepCostByScope.value[scopeKey] ?? {};
+    const nextScope = { ...existingScope };
     let changed = false;
     for (const step of summary.steps) {
-      // Only enabled nodes contribute a real figure; a disabled node can come back as an
-      // unconfigured placeholder row and must not overwrite its last enabled estimate.
-      const node = editableNodes.value.find((entry) => entry.id === step.node_id);
+      const node = activeNodes.value.find((entry) => entry.id === step.node_id);
       if (!node || !node.enabled) {
         continue;
       }
-      const previous = next[step.node_id];
+      const previous = nextScope[step.node_id];
       if (
         !previous ||
         previous.price_state.kind !== step.price_state.kind ||
@@ -429,12 +830,15 @@ watch(
         previous.estimated_tokens_max !== step.estimated_tokens_max ||
         previous.actual_cost !== step.actual_cost
       ) {
-        next[step.node_id] = step;
+        nextScope[step.node_id] = step;
         changed = true;
       }
     }
     if (changed) {
-      cachedEnabledStepCostById.value = next;
+      cachedEnabledStepCostByScope.value = {
+        ...cachedEnabledStepCostByScope.value,
+        [scopeKey]: nextScope,
+      };
     }
   },
   { deep: true },
@@ -443,21 +847,26 @@ watch(
 const canStart = computed(
   () =>
     selectedFiles.value.length > 0 &&
-    targetLanguage.value.trim().length > 0 &&
-    editableNodes.value.length > 0 &&
+    selectedFiles.value.every((item) => {
+      const cfg = effectiveConfigForFile(item);
+      return cfg.targetLanguage.trim().length > 0 && cfg.nodes.length > 0;
+    }) &&
     !probing.value &&
     !submitting.value,
 );
 
 const enabledStepCount = computed(
-  () => editableNodes.value.filter((node) => node.enabled).length,
+  () => activeNodes.value.filter((node) => node.enabled).length,
 );
 
-const scopeText = computed(() =>
-  selectedFiles.value.length > 1
+const scopeText = computed(() => {
+  if (activeFile.value) {
+    return t('newTask.scopeEditingFile', { file: activeFile.value.title });
+  }
+  return selectedFiles.value.length > 1
     ? t('newTask.scopeBatch', { count: selectedFiles.value.length })
-    : t('newTask.scopeSingle'),
-);
+    : t('newTask.scopeSingle');
+});
 
 const startLabel = computed(() =>
   selectedFiles.value.length > 1
@@ -467,7 +876,7 @@ const startLabel = computed(() =>
 
 const isLocalAsr = computed(() => configStore.settings.active_asr_mode === 'local');
 
-const glossaryFilled = computed(() => globalContext.value.trim().length > 0);
+const glossaryFilled = computed(() => activeGlobalContext.value.trim().length > 0);
 
 const actualTotalTokens = computed(() => {
   if (!costSummary.value) {
@@ -544,14 +953,14 @@ function nodeSubtitle(node: PipelineNode): string {
     return `${lane} · ${engine}`;
   }
   if (node.kind === 'extract_audio') {
-    return selectedFiles.value[0]?.probe.format_name ?? '';
+    return (activeFile.value ?? selectedFiles.value[0])?.probe.format_name ?? '';
   }
   return '';
 }
 
 /** Routing preview shown under the ASR step (does not run anything). */
 const asrRoutePreview = computed(() => {
-  const asrNode = editableNodes.value.find((node) => node.kind === 'asr');
+  const asrNode = activeNodes.value.find((node) => node.kind === 'asr');
   const overrideRef = asrNode?.asr_config?.local_model_override
     ? `local:${asrNode.asr_config.local_model_override}`
     : asrNode?.asr_config?.cloud_provider_id_override
@@ -561,7 +970,7 @@ const asrRoutePreview = computed(() => {
     configStore.settings,
     { llm_providers: configStore.llmProviders, asr_providers: configStore.asrProviders },
     configStore.engineStatus,
-    sourceLanguage.value === 'auto' ? null : sourceLanguage.value,
+    activeSourceLanguage.value === 'auto' ? null : activeSourceLanguage.value,
     overrideRef,
   );
 });
@@ -630,7 +1039,7 @@ function nodeCostText(node: PipelineNode): string {
     const cached = cachedEnabledStepCostById.value[node.id];
     return cached ? formatStepCost(cached) : '—';
   }
-  const step = costSummary.value?.steps.find((entry) => entry.node_id === node.id);
+  const step = displayedStepSummary.value?.steps.find((entry) => entry.node_id === node.id);
   return step ? formatStepCost(step) : '—';
 }
 
@@ -675,23 +1084,27 @@ async function startTasks(): Promise<void> {
   submitting.value = true;
   appStore.clearError();
   try {
-    const snapshot: WorkflowSnapshot = {
-      preset_id: selectedPreset.value?.id ?? null,
-      preset_name: selectedPreset.value?.name ?? null,
-      nodes: cloneData(editableNodes.value),
-    };
     const defaultStyleId = configStore.styleTemplates[0]?.id ?? 'style-classic';
-    const requests: CreateTaskRequest[] = selectedFiles.value.map((item) => ({
-      source_media_path: item.path,
-      media_probe: cloneData(item.probe),
-      selected_audio_track: item.selectedAudioTrack,
-      source_language: sourceLanguage.value === 'auto' ? null : sourceLanguage.value,
-      target_language: targetLanguage.value.trim(),
-      global_context: globalContext.value.trim() || null,
-      workflow_snapshot: cloneData(snapshot),
-      style_template_id: defaultStyleId,
-      title: item.title,
-    }));
+    const requests: CreateTaskRequest[] = selectedFiles.value.map((item) => {
+      const cfg = effectiveConfigForFile(item);
+      const preset = configStore.workflowPresets.find((p) => p.id === cfg.presetId) ?? selectedPreset.value;
+      const snapshot: WorkflowSnapshot = {
+        preset_id: preset?.id ?? cfg.presetId ?? null,
+        preset_name: preset?.name ?? null,
+        nodes: cloneData(cfg.nodes),
+      };
+      return {
+        source_media_path: item.path,
+        media_probe: cloneData(item.probe),
+        selected_audio_track: item.selectedAudioTrack,
+        source_language: cfg.sourceLanguage === 'auto' ? null : cfg.sourceLanguage,
+        target_language: cfg.targetLanguage.trim(),
+        global_context: cfg.globalContext.trim() || null,
+        workflow_snapshot: snapshot,
+        style_template_id: defaultStyleId,
+        title: item.title,
+      };
+    });
 
     const effectiveBatchName =
       requests.length >= 2 ? batchName.value.trim() || null : null;
@@ -703,6 +1116,7 @@ async function startTasks(): Promise<void> {
     } else if (response.task_ids[0]) {
       appStore.openTask(response.task_ids[0]);
     }
+    activeFileIndex.value = null;
     selectedFiles.value = [];
     batchName.value = '';
   } catch (err) {
@@ -836,41 +1250,55 @@ async function startTasks(): Promise<void> {
       </template>
     </WorkspaceHeader>
 
-    <div class="fluid-scroll flex-1 min-h-0 bg-app">
-      <div class="stage-inner py-5 space-y-5">
+    <div class="fluid-scroll flex-1 min-h-0 bg-app flex flex-col">
+      <div
+        class="stage-inner py-5 space-y-5 flex-1 flex flex-col"
+        :class="selectedFiles.length === 0 ? 'justify-center' : ''"
+      >
         <!-- Card 1: media files (persistent outer dropzone) -->
         <section
           data-testid="media-dropzone"
           class="rounded-card transition-[transform,border-color] duration-fast ease-spring-snappy"
-          :class="dragOver ? 'border-accent ring-2 ring-accent scale-[0.992]' : ''"
+          :class="[
+            dragOver ? 'border-accent ring-2 ring-accent scale-[0.992]' : '',
+            selectedFiles.length === 0 ? 'max-w-xl w-full mx-auto' : '',
+          ]"
           @dragenter.prevent="dragOver = true"
           @dragover.prevent="dragOver = true"
           @dragleave.prevent="dragOver = false"
           @drop.prevent="onDrop"
         >
-          <!-- Empty state -->
+          <!-- Empty state: hides config & checkout footer until files are added -->
           <div
             v-if="selectedFiles.length === 0"
-            class="clarity-card p-6 border-2 border-dashed transition-colors"
+            data-testid="new-task-empty-state"
+            class="clarity-card p-8 border-2 border-dashed transition-colors min-h-[300px] flex flex-col items-center justify-center"
             :class="dragOver ? 'border-accent bg-accent-soft/40' : 'border-hairline-strong'"
           >
-            <div class="flex flex-col items-center text-center gap-3 py-2">
-              <div class="w-11 h-11 rounded-[12px] bg-accent-soft flex items-center justify-center text-ink">
+            <div class="flex flex-col items-center text-center gap-4">
+              <div class="w-12 h-12 rounded-[14px] bg-accent-soft flex items-center justify-center text-ink">
                 <Upload class="w-5 h-5" />
               </div>
-              <div class="space-y-1">
-                <p class="text-sm font-medium text-ink">{{ t('newTask.dropzoneTitle') }}</p>
-                <p class="text-xs text-ink-muted">{{ t('newTask.dropzoneHint') }}</p>
+              <div class="space-y-1.5 max-w-[44ch]">
+                <p class="text-sm font-semibold text-ink">{{ t('newTask.dropzoneTitle') }}</p>
+                <p class="text-xs text-ink-muted leading-relaxed">{{ t('newTask.dropzoneHint') }}</p>
               </div>
               <button
                 type="button"
-                class="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] border border-hairline bg-surface-muted text-sm font-medium text-ink hover:border-hairline-strong hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                data-testid="pick-files-btn"
+                class="btn-accent inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold shadow-clarity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @click="onBrowseClick"
               >
                 <FolderOpen class="w-4 h-4" />
                 <span>{{ t('newTask.browseFiles') }}</span>
               </button>
               <p v-if="probing" class="text-xs text-ink-secondary">{{ t('newTask.probingFiles') }}</p>
+              <p
+                data-testid="new-task-defaults-summary"
+                class="text-xs text-ink-muted tabular-nums pt-1"
+              >
+                {{ defaultSummaryText }}
+              </p>
             </div>
           </div>
 
@@ -921,13 +1349,33 @@ async function startTasks(): Promise<void> {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="(item, idx) in selectedFiles" :key="item.path" :data-testid="`selected-file-${idx}`">
+                <tr
+                  v-for="(item, idx) in selectedFiles"
+                  :key="item.path"
+                  :data-testid="`selected-file-${idx}`"
+                  :class="[
+                    selectedFiles.length >= 2 ? 'cursor-pointer transition-colors' : '',
+                    activeFileIndex === idx
+                      ? 'bg-active-bg'
+                      : selectedFiles.length >= 2
+                        ? 'hover:bg-hover-bg'
+                        : '',
+                  ]"
+                  @click="selectFileRow(idx)"
+                >
                   <td class="text-xs text-ink-muted tabular-nums">{{ idx + 1 }}</td>
                   <td class="min-w-0">
                     <div class="flex items-center gap-2 min-w-0">
                       <Film class="w-4 h-4 text-ink-secondary shrink-0" />
-                      <div class="min-w-0">
+                      <div class="min-w-0 flex items-center gap-2">
                         <div class="truncate text-sm font-medium text-ink">{{ item.title }}</div>
+                        <span
+                          v-if="item.overrideConfig"
+                          :data-testid="`file-custom-badge-${idx}`"
+                          class="text-xs px-2 py-0.5 rounded-full bg-accent-soft text-accent-text font-medium shrink-0"
+                        >
+                          {{ t('newTask.fileCustomizedBadge') }}
+                        </span>
                       </div>
                     </div>
                   </td>
@@ -936,7 +1384,7 @@ async function startTasks(): Promise<void> {
                     <template v-if="item.probe.width > 0"> · {{ item.probe.width }}×{{ item.probe.height }}</template>
                     <template v-else> · {{ item.probe.format_name }}</template>
                   </td>
-                  <td class="min-w-0">
+                  <td class="min-w-0" @click.stop>
                     <select
                       v-if="item.probe.audio_tracks.length > 1"
                       v-model.number="item.selectedAudioTrack"
@@ -951,7 +1399,7 @@ async function startTasks(): Promise<void> {
                       {{ audioTrackLabel(item) }}
                     </span>
                   </td>
-                  <td class="text-right">
+                  <td class="text-right" @click.stop>
                     <button
                       type="button"
                       :data-testid="`remove-selected-file-${idx}`"
@@ -969,6 +1417,58 @@ async function startTasks(): Promise<void> {
           </div>
         </section>
 
+        <Transition name="stage-reveal" appear>
+        <div v-if="selectedFiles.length > 0" class="space-y-5">
+        <!-- Scope selector bar when configuring multiple files -->
+        <div
+          v-if="selectedFiles.length >= 2"
+          data-testid="batch-config-scope-bar"
+          class="clarity-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div class="flex flex-wrap items-center gap-2 min-w-0">
+            <button
+              type="button"
+              data-testid="scope-all-files-btn"
+              class="px-3 py-1 rounded-[8px] text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              :class="
+                activeFileIndex === null
+                  ? 'bg-active-bg text-active-fg font-semibold'
+                  : 'border border-hairline text-ink-secondary hover:bg-hover-bg hover:text-ink'
+              "
+              @click="activeFileIndex = null"
+            >
+              {{ t('newTask.scopeAllFiles') }}
+            </button>
+            <span
+              v-if="activeFile"
+              data-testid="scope-active-file-pill"
+              class="text-xs px-2.5 py-1 rounded-[8px] bg-accent-soft text-accent-text font-medium truncate max-w-[320px]"
+            >
+              {{ t('newTask.scopeEditingFile', { file: activeFile.title }) }}
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              v-if="activeFile?.overrideConfig"
+              type="button"
+              data-testid="reset-file-override-btn"
+              class="px-2.5 py-1 rounded-[8px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="resetActiveFileOverride"
+            >
+              {{ t('newTask.resetFileOverride') }}
+            </button>
+            <button
+              type="button"
+              data-testid="sync-config-to-all-btn"
+              class="px-2.5 py-1 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              @click="syncActiveConfigToAll"
+            >
+              {{ t('newTask.syncConfigToAll') }}
+            </button>
+          </div>
+        </div>
+
         <!-- Card 2: task parameters -->
         <section class="clarity-card overflow-hidden">
           <div class="px-5 py-3.5 border-b border-border-soft flex items-center justify-between gap-3">
@@ -984,7 +1484,7 @@ async function startTasks(): Promise<void> {
               </div>
               <select
                 id="new-task-source-language"
-                v-model="sourceLanguage"
+                v-model="activeSourceLanguage"
                 data-testid="source-language-select"
                 class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               >
@@ -1000,7 +1500,7 @@ async function startTasks(): Promise<void> {
                 <span class="text-xs font-medium text-ink-secondary">{{ t('newTask.targetLanguage') }}</span>
               </div>
               <TargetLanguageSelector
-                :model-value="targetLanguage"
+                :model-value="activeTargetLanguage"
                 select-test-id="target-language-select"
                 custom-input-test-id="custom-target-language-input"
                 @update:model-value="onTargetLanguageUpdate"
@@ -1022,7 +1522,7 @@ async function startTasks(): Promise<void> {
               </div>
               <select
                 id="new-task-workflow-preset"
-                :value="selectedPresetId"
+                :value="activePresetId"
                 data-testid="workflow-preset-select"
                 class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 @change="onPresetChange"
@@ -1053,7 +1553,7 @@ async function startTasks(): Promise<void> {
             </summary>
             <div class="px-5 pb-4 pt-1">
               <textarea
-                v-model="globalContext"
+                v-model="activeGlobalContext"
                 data-testid="global-context-input"
                 rows="3"
                 :placeholder="t('newTask.globalContextPlaceholder')"
@@ -1070,7 +1570,7 @@ async function startTasks(): Promise<void> {
               <Sparkles class="w-4 h-4 text-ink-secondary shrink-0" />
               <h2 class="text-sm font-semibold text-ink truncate">{{ t('newTask.pipelinePreview') }}</h2>
               <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-surface-muted text-ink-secondary tabular-nums shrink-0">
-                {{ t('newTask.enabledSteps', { enabled: enabledStepCount, total: editableNodes.length }) }}
+                {{ t('newTask.enabledSteps', { enabled: enabledStepCount, total: activeNodes.length }) }}
               </span>
             </div>
             <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-accent-soft text-accent-text tabular-nums shrink-0">
@@ -1080,7 +1580,7 @@ async function startTasks(): Promise<void> {
 
           <div class="divide-y divide-border-soft">
             <div
-              v-for="(node, idx) in editableNodes"
+              v-for="(node, idx) in activeNodes"
               :key="node.id"
               :data-testid="`preview-node-${node.id}`"
               class="px-5 py-3 flex items-center justify-between gap-3"
@@ -1121,7 +1621,7 @@ async function startTasks(): Promise<void> {
                     :class="
                       !node.enabled
                         ? 'text-ink-muted'
-                        : costSummary
+                        : displayedStepSummary
                           ? 'text-ink'
                           : 'text-ink-muted'
                     "
@@ -1143,10 +1643,11 @@ async function startTasks(): Promise<void> {
                   :title="t('newTask.toggleNode')"
                 >
                   <input
-                    v-model="node.enabled"
+                    :checked="node.enabled"
                     :data-testid="`toggle-node-${node.id}`"
                     type="checkbox"
                     :aria-label="t('newTask.toggleNode')"
+                    @change="onToggleNodeEnabled(node.id, ($event.target as HTMLInputElement).checked)"
                   />
                   <span class="clarity-switch-track" aria-hidden="true" />
                 </label>
@@ -1160,11 +1661,16 @@ async function startTasks(): Promise<void> {
             </div>
           </div>
         </section>
+        </div>
+        </Transition>
       </div>
     </div>
 
-    <!-- Sticky checkout bar -->
-    <footer class="h-16 shrink-0 border-t border-hairline bg-elevated">
+    <!-- Sticky checkout bar (only once files are added) -->
+    <footer
+      v-if="selectedFiles.length > 0"
+      class="h-16 shrink-0 border-t border-hairline bg-elevated"
+    >
       <div class="stage-inner h-full flex items-center justify-between gap-4">
         <div data-testid="new-task-cost-summary" class="min-w-0">
           <div class="flex items-center gap-2.5 min-w-0">
@@ -1185,6 +1691,22 @@ async function startTasks(): Promise<void> {
               "
             >
               {{ isLocalAsr ? t('newTask.asrLocalFree') : t('newTask.asrCloudPaid') }}
+            </span>
+
+            <span
+              v-if="batchConcurrentEtaText"
+              data-testid="new-task-eta-range"
+              class="text-xs font-medium px-2 py-0.5 rounded-full bg-surface-muted text-ink-secondary tabular-nums shrink-0"
+            >
+              {{ t('newTask.estimatedEta', { eta: batchConcurrentEtaText }) }}
+            </span>
+
+            <span
+              v-if="activeFileSubtotalText"
+              data-testid="active-file-subtotal"
+              class="text-xs text-ink-muted tabular-nums truncate"
+            >
+              {{ t('newTask.activeFileSubtotal', { cost: activeFileSubtotalText }) }}
             </span>
           </div>
 

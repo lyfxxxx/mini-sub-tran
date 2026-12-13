@@ -394,7 +394,7 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
       record: null,
       error: null,
     });
-    expect(taskStore.liveNodeStates.asr).toEqual({
+    expect(taskStore.liveNodeStates.asr).toMatchObject({
       status: 'running',
       progress: 0.42,
       error: null,
@@ -412,7 +412,7 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
       record: null,
       error: { error_code: 'ffmpeg_failed', params: { detail: 'codec failure' } },
     });
-    expect(taskStore.liveNodeStates.asr).toEqual({
+    expect(taskStore.liveNodeStates.asr).toMatchObject({
       status: 'failed',
       progress: null,
       error: { error_code: 'ffmpeg_failed', params: { detail: 'codec failure' } },

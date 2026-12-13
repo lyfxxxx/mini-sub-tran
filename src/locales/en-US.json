@@ -210,7 +210,15 @@
     "asrRouteLanguage": "{lang} route",
     "asrRouteDegraded": "Route degraded",
     "asrRouteProbePending": "AUTO pending probe",
-    "asrRouteFallback": "Fallback model"
+    "asrRouteFallback": "Fallback model",
+    "defaultsSummary": "Preset: {preset} · Target: {target} · {asr}",
+    "scopeAllFiles": "All files (shared)",
+    "scopeEditingFile": "Customizing: {file}",
+    "fileCustomizedBadge": "Customized",
+    "syncConfigToAll": "Apply to all files",
+    "resetFileOverride": "Reset to shared",
+    "estimatedEta": "ETA {eta}",
+    "activeFileSubtotal": "Selected file: {cost}"
   },
   "batch": {
     "title": "Batch Queue",
@@ -338,6 +346,30 @@
         "degradedFallback": "Degraded fallback",
         "defaultFallback": "Default fallback"
       }
+    },
+    "invalidation": {
+      "cacheHit": "Cached",
+      "willRerun": "Will rerun",
+      "rerunAffected": "Rerun affected steps",
+      "reasons": {
+        "node_config_changed": "Node parameters or toggle state changed starting at \"{step}\". Upstream cached outputs stay preserved.",
+        "global_asr_changed": "Global ASR routing changed since this run. Completed outputs remain intact; rerunning applies the updated route from \"{step}\".",
+        "task_params_changed": "Source media parameters or audio track selection changed. Rerunning starts fresh from \"{step}\".",
+        "topology_changed": "Workflow nodes were added, removed, or reordered at \"{step}\". Rerunning updates downstream steps.",
+        "cache_missing": "Local step cache files are missing, while saved results remain intact. Rerun from \"{step}\" to rebuild disk artifacts.",
+        "previous_run_incomplete": "The previous run stopped before finishing \"{step}\". Resuming continues from this step."
+      }
+    },
+    "durationBar": {
+      "title": "Stage Duration Breakdown",
+      "estimatedTag": "Estimated",
+      "totalActual": "Total {duration}",
+      "totalEstimated": "Est. {duration}"
+    },
+    "liveTelemetry": {
+      "elapsed": "Elapsed {time}",
+      "etaRemaining": "~{eta} left",
+      "batchProgress": "Batch {completed}/{total}"
     }
   },
   "proofread": {

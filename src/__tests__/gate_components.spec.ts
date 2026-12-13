@@ -360,10 +360,9 @@ describe('Phase 3 Task 3 UI component gates', () => {
     resolvePendingCost(realEstimate);
     await flushPromises();
 
+    expect(wrapper.find('[data-testid="new-task-empty-state"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="new-task-cost-summary"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="cost-total-range"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="new-task-cost-summary"]').text()).toContain(
-      useI18n().t('cost.noData'),
-    );
   });
 
   it('regression 2: TargetLanguageSelector emits empty string on blank custom selection or clear', async () => {
@@ -2916,6 +2915,14 @@ describe('Readiness review fixes: asset state, model switching and primary-butto
     });
 
     const wrapper = mount(NewTaskView);
+    await flushPromises();
+
+    const fileInput = wrapper.get('[data-testid="media-file-input"]');
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [new File(['sample'], 'override_demo.mp4', { type: 'video/mp4' })],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
     await flushPromises();
 
     const preview = wrapper.get('[data-testid="preview-node-asr"]');
