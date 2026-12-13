@@ -284,7 +284,10 @@ async function persistSettings(showToast = false): Promise<void> {
           display_currency: draft.display_currency || null,
           use_manual_exchange_rates: draft.use_manual_exchange_rates,
           manual_exchange_rates: manualPayload,
-          exchange_rates: configStore.exchangeRates ?? configStore.settings.exchange_rates ?? null,
+          exchange_rates:
+            configStore.exchangeRates && !configStore.exchangeRates.is_fallback
+              ? configStore.exchangeRates
+              : (configStore.settings.exchange_rates ?? configStore.exchangeRates ?? null),
           usd_to_cny_rate:
             draft.use_manual_exchange_rates && manualPayload.CNY
               ? manualPayload.CNY

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { CurrencyAmount, ExchangeRatesSnapshot } from '@/bindings';
 import {
@@ -34,20 +36,23 @@ describe('currency utilities & duration formatter', () => {
   });
 
   it('mirrors the Rust builtin fallback table rate-for-rate', () => {
-    // P2-7: exact parity with `builtin_fallback_rates()` in crates/core/src/cost/exchange.rs.
-    expect(BUILTIN_FALLBACK_RATES).toEqual({
-      USD: 1.0,
-      CNY: 7.25,
-      EUR: 0.92,
-      JPY: 154.0,
-      GBP: 0.79,
-      HKD: 7.81,
-      TWD: 32.5,
-      KRW: 1390.0,
-      CAD: 1.38,
-      AUD: 1.52,
-      SGD: 1.34,
-    });
+    // P2-7: parse the Rust source so a one-sided rate change can never drift silently.
+    const rustSource = readFileSync(
+      resolve(process.cwd(), 'crates/core/src/cost/exchange.rs'),
+      'utf8',
+    );
+    const ratesStart = rustSource.indexOf('let rates: BTreeMap<String, f64> = [');
+    const fallbackBody = rustSource.slice(
+      ratesStart,
+      rustSource.indexOf('].into_iter()', ratesStart),
+    );
+    const rustRates: Record<string, number> = {};
+    for (const match of fallbackBody.matchAll(/\("([A-Z]{3})",\s*([\d.]+)\)/g)) {
+      rustRates[match[1]] = Number(match[2]);
+    }
+
+    expect(Object.keys(rustRates)).toHaveLength(11);
+    expect(BUILTIN_FALLBACK_RATES).toEqual(rustRates);
   });
 
   it('infers default display currency from locale cleanly', () => {
