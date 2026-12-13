@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import {
   AlertTriangle,
   ArrowDown,
@@ -9,8 +9,10 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Clock,
   Coins,
   Copy,
+  Info,
   Plus,
   RotateCcw,
   Save,
@@ -35,12 +37,18 @@ import SegmentedControl from '@/components/SegmentedControl.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import { useEscapeToClose } from '@/composables/useEscapeToClose';
 import { SUPPORTED_MAJOR_LANGUAGES, useI18n } from '@/composables/useI18n';
+import { useTooltip } from '@/composables/useTooltip';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { useTaskStore, type LiveNodeState } from '@/stores/useTaskStore';
 import {
+  formatDualCurrency,
+  formatDualCurrencyRange,
+  formatDurationRange,
+  formatMixedTotals,
+} from '@/utils/currency';
+import {
   formatCueTimestamp,
-  formatCurrency,
   formatPercent,
   formatStepDuration,
   formatTokenCount,
@@ -60,6 +68,7 @@ import {
 const MAX_DIFF_CUES = 50;
 
 const { t, translateBuiltinName, translateCoreError } = useI18n();
+const { updateTooltip, hideTooltip } = useTooltip();
 const appStore = useAppStore();
 const configStore = useConfigStore();
 const taskStore = useTaskStore();
@@ -71,7 +80,7 @@ const baselineContext = ref<string>('');
 const savingSnapshot = ref(false);
 const snapshotSavedToast = ref(false);
 const rerunning = ref(false);
-const pendingRerunStepIndex = ref<number | null>(null);
+const pendingRerunRequest = ref<{ stepIndex: number | null } | null>(null);
 
 /** Header-owned single entry point for collapsing the step inspector dock. */
 const dockOpen = defineModel<boolean>('dockOpen', { default: true });
@@ -98,7 +107,20 @@ const savingPreset = ref(false);
 const presetSavedToast = ref(false);
 const costBreakdownExpanded = ref(false);
 const copiedPath = ref<string | null>(null);
+const nowMs = ref(Date.now());
 let isSavingSelfSnapshot = false;
+let clockTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopRunningClock(): void {
+  if (clockTimer !== null) {
+    clearInterval(clockTimer);
+    clockTimer = null;
+  }
+}
+
+onUnmounted(() => {
+  stopRunningClock();
+});
 
 const toastMessage = computed(() => {
   if (snapshotSavedToast.value) {
@@ -119,6 +141,21 @@ const taskDetail = computed(() => taskStore.activeTaskDetail);
 const task = computed(() => taskDetail.value?.task ?? null);
 const isRunning = computed(() => task.value?.status === 'running');
 const costSummary = computed(() => task.value?.cost_summary ?? null);
+
+watch(
+  isRunning,
+  (running) => {
+    stopRunningClock();
+    if (!running) {
+      return;
+    }
+    nowMs.value = Date.now();
+    clockTimer = setInterval(() => {
+      nowMs.value = Date.now();
+    }, 1000);
+  },
+  { immediate: true },
+);
 
 const allModels = computed(() =>
   configStore.llmProviders.flatMap((p) =>
@@ -155,7 +192,7 @@ watch(
       baselineContext.value = '';
       snapshotSavedToast.value = false;
       presetSavedToast.value = false;
-      pendingRerunStepIndex.value = null;
+      pendingRerunRequest.value = null;
       presetModalOpen.value = false;
       costBreakdownExpanded.value = false;
       copiedPath.value = null;
@@ -165,7 +202,7 @@ watch(
     if (taskChanged) {
       snapshotSavedToast.value = false;
       presetSavedToast.value = false;
-      pendingRerunStepIndex.value = null;
+      pendingRerunRequest.value = null;
       presetModalOpen.value = false;
       costBreakdownExpanded.value = false;
       copiedPath.value = null;
@@ -228,18 +265,12 @@ const costTotalKpiText = computed(() => {
     return '—';
   }
   if (summary.totals_by_currency.length > 0) {
-    return summary.totals_by_currency
-      .map((amt) => {
-        if (summary.stage === 'final' || amt.actual_spent > 0) {
-          const actual = formatCurrency(amt.actual_spent, amt.currency);
-          if (amt.estimated_max > 0) {
-            return `${actual} + ${formatCurrency(amt.estimated_min, amt.currency)}–${formatCurrency(amt.estimated_max, amt.currency)}`;
-          }
-          return actual;
-        }
-        return `${formatCurrency(amt.estimated_min, amt.currency)}–${formatCurrency(amt.estimated_max, amt.currency)}`;
-      })
-      .join(' + ');
+    return formatMixedTotals(
+      summary.totals_by_currency,
+      summary.stage,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    );
   }
   if (summary.has_unconfigured_pricing) {
     return t('cost.unconfigured');
@@ -353,6 +384,212 @@ function dimmedMeter(key: MeterKey): boolean {
 }
 
 /* -------------------------------------------------------------------------
+   Stage Duration Proportion Bar & Live Telemetry
+   ------------------------------------------------------------------------- */
+const LLM_STAGE_COLORS = ['#007AFF', '#8B5CF6', '#D97706'] as const;
+
+interface DurationSegment {
+  nodeId: string;
+  name: string;
+  ms: number;
+  isEstimated: boolean;
+  isRunning: boolean;
+  color: string;
+  durationText: string;
+}
+
+const hoveredDurationNode = ref<string | null>(null);
+
+function formatElapsedClock(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hours > 0 ? `${hours}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function durationSegmentColor(node: PipelineNode, llmCounter: number): string {
+  if (node.kind === 'extract_audio') {
+    return '#64748B';
+  }
+  if (node.kind === 'asr') {
+    return '#6366F1';
+  }
+  if (node.kind === 'smart_split') {
+    return '#0D9488';
+  }
+  return LLM_STAGE_COLORS[llmCounter % LLM_STAGE_COLORS.length];
+}
+
+function parseTimestampMs(raw: string | null | undefined): number | null {
+  if (!raw) {
+    return null;
+  }
+  const ts = Date.parse(raw);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+function stepElapsedMs(nodeId: string): number | null {
+  const live = getLiveNodeState(nodeId);
+  const run = getNodeRun(nodeId);
+  const startedMs = parseTimestampMs(live?.started_at ?? run?.started_at ?? null);
+  if (startedMs === null) {
+    return null;
+  }
+  return Math.max(0, nowMs.value - startedMs);
+}
+
+function stepRemainingEtaText(nodeId: string): string | null {
+  if (getLiveNodeState(nodeId)?.status !== 'running' && getNodeRun(nodeId)?.status !== 'running') {
+    return null;
+  }
+  const progress = liveNodeProgress(nodeId);
+  const elapsed = stepElapsedMs(nodeId);
+  if (progress === null || elapsed === null || progress < 0.1 || progress >= 0.995 || elapsed < 1000) {
+    return null;
+  }
+  const totalEst = elapsed / progress;
+  const remaining = Math.max(0, totalEst - elapsed);
+  return formatElapsedClock(remaining);
+}
+
+function stepBatchLabel(nodeId: string): string | null {
+  const live = getLiveNodeState(nodeId);
+  if (!live?.total_batches || live.total_batches <= 0) {
+    return null;
+  }
+  return t('taskDetail.liveTelemetry.batchProgress', {
+    completed: live.completed_batches ?? 0,
+    total: live.total_batches,
+  });
+}
+
+function stepLivePartialTokens(nodeId: string): number {
+  const usage = getLiveNodeState(nodeId)?.partial_usage;
+  if (!usage) {
+    return 0;
+  }
+  return usage.prompt_tokens + usage.completion_tokens;
+}
+
+const stageDurationSegments = computed<DurationSegment[]>(() => {
+  const out: DurationSegment[] = [];
+  let llmIdx = 0;
+
+  for (let i = 0; i < draftNodes.value.length; i++) {
+    const node = draftNodes.value[i];
+    if (!node.enabled) {
+      continue;
+    }
+    const color = durationSegmentColor(node, llmIdx);
+    if (node.kind === 'llm_transform') {
+      llmIdx++;
+    }
+
+    const displayStatus = resolveDisplayStatus(node, i);
+    const run = getNodeRun(node.id);
+    const stepCost = resolveStepCost(node.id);
+    let ms = 0;
+    let isEstimated = false;
+    let durationText = '';
+
+    if (displayStatus === 'running') {
+      const elapsed = stepElapsedMs(node.id);
+      if (elapsed !== null && elapsed > 0) {
+        ms = elapsed;
+        durationText = formatElapsedClock(elapsed);
+      } else if (stepCost?.estimated_duration_ms_max) {
+        const min = stepCost.estimated_duration_ms_min ?? stepCost.estimated_duration_ms_max;
+        ms = Math.max(100, Math.round((min + stepCost.estimated_duration_ms_max) / 2));
+        isEstimated = true;
+        durationText = formatDurationRange(min, stepCost.estimated_duration_ms_max) ?? '';
+      }
+    } else if (run && run.status === 'completed' && run.duration_ms > 0) {
+      ms = run.duration_ms;
+      durationText = formatStepDuration(ms);
+    } else if (stepCost?.estimated_duration_ms_max && stepCost.estimated_duration_ms_max > 0) {
+      const min = stepCost.estimated_duration_ms_min ?? stepCost.estimated_duration_ms_max;
+      ms = Math.round((min + stepCost.estimated_duration_ms_max) / 2);
+      isEstimated = true;
+      durationText = formatDurationRange(min, stepCost.estimated_duration_ms_max) ?? '';
+    }
+
+    if (ms > 0) {
+      out.push({
+        nodeId: node.id,
+        name: stepDisplayName(node),
+        ms,
+        isEstimated,
+        isRunning: displayStatus === 'running',
+        color,
+        durationText,
+      });
+    }
+  }
+  return out;
+});
+
+const stageDurationTotalMs = computed(() =>
+  stageDurationSegments.value.reduce((acc, seg) => acc + seg.ms, 0),
+);
+
+const stageDurationTotalLabel = computed(() => {
+  const segments = stageDurationSegments.value;
+  if (segments.length === 0) {
+    return '';
+  }
+  const allEstimated = segments.every((s) => s.isEstimated);
+  if (allEstimated && costSummary.value) {
+    const estText = formatDurationRange(
+      costSummary.value.estimated_total_duration_ms_min,
+      costSummary.value.estimated_total_duration_ms_max,
+    );
+    if (estText) {
+      return t('taskDetail.durationBar.totalEstimated', { duration: estText });
+    }
+  }
+  const formatted =
+    stageDurationTotalMs.value >= 60_000
+      ? formatElapsedClock(stageDurationTotalMs.value)
+      : formatStepDuration(stageDurationTotalMs.value);
+  return allEstimated
+    ? t('taskDetail.durationBar.totalEstimated', { duration: formatted })
+    : t('taskDetail.durationBar.totalActual', { duration: formatted });
+});
+
+function durationPercent(ms: number): number {
+  return stageDurationTotalMs.value > 0 ? (ms / stageDurationTotalMs.value) * 100 : 0;
+}
+
+function onDurationSegHover(event: MouseEvent | FocusEvent, seg: DurationSegment): void {
+  hoveredDurationNode.value = seg.nodeId;
+  const el = event.currentTarget as HTMLElement | null;
+  if (!el) {
+    return;
+  }
+  const pct = formatPercent(durationPercent(seg.ms) / 100);
+  const tag = seg.isEstimated ? ` (${t('taskDetail.durationBar.estimatedTag')})` : '';
+  const detail = `${seg.durationText} · ${pct}%${tag}`;
+  updateTooltip(el, seg.name, { detail, placement: 'top', instant: true });
+}
+
+function onDurationBarLeave(): void {
+  hoveredDurationNode.value = null;
+  hideTooltip(true);
+}
+
+function onMeterSegEnter(key: MeterKey): void {
+  // The native `title` on each segment is the single tooltip source (Spec §R9.4); a floating
+  // tooltip here would double-render on hover.
+  hoveredMeter.value = key;
+}
+
+function onMeterBarLeave(): void {
+  hoveredMeter.value = null;
+}
+
+/* -------------------------------------------------------------------------
    Selected step + dock tabs
    ------------------------------------------------------------------------- */
 const selectedNode = computed<PipelineNode | null>(
@@ -414,6 +651,64 @@ function liveNodeError(nodeId: string): CoreErrorPayload | null {
   return getLiveNodeState(nodeId)?.error ?? null;
 }
 
+const invalidationReason = computed(() => taskDetail.value?.invalidation_reason ?? null);
+const invalidatedFrom = computed(() => taskDetail.value?.invalidated_from ?? null);
+const isAdvisoryDrift = computed(
+  () =>
+    invalidationReason.value === 'global_asr_changed' ||
+    invalidationReason.value === 'cache_missing',
+);
+
+const showInvalidationBanner = computed(() => {
+  if (isRunning.value || !task.value || task.value.status === 'pending') {
+    return false;
+  }
+  if ((taskDetail.value?.node_runs.length ?? 0) === 0) {
+    return false;
+  }
+  return (
+    invalidatedFrom.value !== null &&
+    invalidationReason.value !== null &&
+    invalidationReason.value !== 'previous_run_incomplete'
+  );
+});
+
+const invalidatedStepName = computed(() => {
+  const idx = invalidatedFrom.value;
+  if (idx === null) {
+    return '';
+  }
+  if (!draftNodes.value[idx]) {
+    // Topology shrank below `invalidated_from`: fall back to the last known step so the
+    // banner never renders empty quotes (`「」` / `""`).
+    const fallback = draftNodes.value[draftNodes.value.length - 1];
+    return fallback ? stepDisplayName(fallback) : '';
+  }
+  return stepDisplayName(draftNodes.value[idx]);
+});
+
+/** `null` when the invalidation point no longer maps to a step in the (possibly shrunken) draft. */
+const bannerRerunStepIndex = computed<number | null>(() =>
+  invalidatedFrom.value !== null && invalidatedFrom.value < draftNodes.value.length
+    ? invalidatedFrom.value
+    : null,
+);
+
+function isNodeCacheHit(node: PipelineNode, idx: number): boolean {
+  if (!showInvalidationBanner.value || invalidatedFrom.value === null || idx >= invalidatedFrom.value) {
+    return false;
+  }
+  const run = getNodeRun(node.id);
+  return run?.status === 'completed' || run?.status === 'skipped';
+}
+
+function isNodeWillRerun(node: PipelineNode, idx: number): boolean {
+  if (!showInvalidationBanner.value || invalidatedFrom.value === null || idx < invalidatedFrom.value) {
+    return false;
+  }
+  return !isAdvisoryDrift.value && node.enabled;
+}
+
 function resolveDisplayStatus(node: PipelineNode, idx: number): NodeStatus {
   const live = getLiveNodeState(node.id);
   if (live) {
@@ -427,14 +722,20 @@ function resolveDisplayStatus(node: PipelineNode, idx: number): NodeStatus {
     return run.status;
   }
   const hasAnyRuns = run !== null || (taskDetail.value?.node_runs.length ?? 0) > 0;
-  const invalidatedFrom = taskDetail.value?.invalidated_from ?? null;
+  const invIdx = invalidatedFrom.value;
   if (
     task.value?.status !== 'pending' &&
     hasAnyRuns &&
-    invalidatedFrom !== null &&
-    idx >= invalidatedFrom &&
+    invIdx !== null &&
+    idx >= invIdx &&
     !isRunning.value
   ) {
+    if (isAdvisoryDrift.value && !hasUnsavedSnapshotChanges.value && run?.status === 'completed') {
+      return 'completed';
+    }
+    if (invalidationReason.value === 'previous_run_incomplete' && !run) {
+      return node.enabled ? 'pending' : 'skipped';
+    }
     return node.enabled ? 'invalidated' : 'skipped';
   }
   if (run) {
@@ -502,6 +803,9 @@ function stepSubtitle(node: PipelineNode): string {
   if (run && run.batches > 0) {
     parts.push(`${run.batches} ${t('taskDetail.stepDetail.batches')}`);
   }
+  if (run && run.status === 'completed' && run.duration_ms > 0) {
+    parts.push(formatStepDuration(run.duration_ms));
+  }
   return parts.join(' · ');
 }
 
@@ -531,12 +835,20 @@ function formatStepCostLabel(step: StepCostSummary): string {
   }
   const cur = step.currency ?? 'usd';
   if (ps.kind === 'estimated_range') {
-    return t('cost.estimatedRange', {
-      min: formatCurrency(ps.min, cur),
-      max: formatCurrency(ps.max, cur),
-    });
+    return formatDualCurrencyRange(
+      ps.min,
+      ps.max,
+      cur,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    );
   }
-  return formatCurrency(step.actual_cost ?? 0, cur);
+  return formatDualCurrency(
+    step.actual_cost ?? 0,
+    cur,
+    configStore.effectiveDisplayCurrency,
+    configStore.effectiveExchangeRates,
+  );
 }
 
 function formatStepTokenLabel(step: StepCostSummary): string | null {
@@ -704,7 +1016,7 @@ async function confirmSaveAsPreset(): Promise<void> {
   }
 }
 
-async function handleRerunFromStep(stepIndex: number): Promise<void> {
+async function handleRerunFromStep(stepIndex: number | null): Promise<void> {
   if (!task.value || isRunning.value || rerunning.value || snapshotValidationError.value) {
     return;
   }
@@ -724,7 +1036,7 @@ async function handleRerunFromStep(stepIndex: number): Promise<void> {
       err instanceof CoreClientError &&
       err.errorCode === 'proofread_overwrite_requires_confirmation'
     ) {
-      pendingRerunStepIndex.value = stepIndex;
+      pendingRerunRequest.value = { stepIndex };
       return;
     }
     appStore.setError(err);
@@ -734,7 +1046,7 @@ async function handleRerunFromStep(stepIndex: number): Promise<void> {
 }
 
 function cancelOverwriteRerun(): void {
-  pendingRerunStepIndex.value = null;
+  pendingRerunRequest.value = null;
 }
 
 function closePresetModal(): void {
@@ -744,7 +1056,7 @@ function closePresetModal(): void {
 }
 
 useEscapeToClose(
-  () => pendingRerunStepIndex.value !== null,
+  () => pendingRerunRequest.value !== null,
   cancelOverwriteRerun,
   () => !rerunning.value,
 );
@@ -756,15 +1068,15 @@ useEscapeToClose(
 );
 
 async function confirmOverwriteRerun(): Promise<void> {
-  const idx = pendingRerunStepIndex.value;
-  if (idx === null || rerunning.value) {
+  const req = pendingRerunRequest.value;
+  if (!req || rerunning.value) {
     return;
   }
-  pendingRerunStepIndex.value = null;
+  pendingRerunRequest.value = null;
   rerunning.value = true;
   appStore.clearError();
   try {
-    await taskStore.rerunFromStep(idx, true);
+    await taskStore.rerunFromStep(req.stepIndex, true);
     await appStore.refreshHistory();
   } catch (err) {
     appStore.setError(err);
@@ -970,7 +1282,16 @@ defineExpose({
                       :key="`savings-${amt.currency}`"
                       class="text-xs text-emerald-700 dark:text-emerald-300 tabular-nums"
                     >
-                      {{ t('cost.cacheSavings', { amount: formatCurrency(amt.cache_savings, amt.currency) }) }}
+                      {{
+                        t('cost.cacheSavings', {
+                          amount: formatDualCurrency(
+                            amt.cache_savings,
+                            amt.currency,
+                            configStore.effectiveDisplayCurrency,
+                            configStore.effectiveExchangeRates,
+                          ),
+                        })
+                      }}
                     </span>
                   </div>
                 </div>
@@ -1003,7 +1324,7 @@ defineExpose({
             <div class="space-y-2.5">
               <div
                 class="h-2.5 w-full rounded-full overflow-hidden flex gap-0.5 bg-surface-muted"
-                @mouseleave="hoveredMeter = null"
+                @mouseleave="onMeterBarLeave"
               >
                 <template v-if="meterBreakdown.total > 0">
                   <div
@@ -1017,7 +1338,7 @@ defineExpose({
                       backgroundColor: part.color,
                     }"
                     :title="meterTitle(part.key)"
-                    @mouseenter="hoveredMeter = part.key"
+                    @mouseenter="onMeterSegEnter(part.key)"
                   />
                 </template>
                 <div v-else class="h-full w-full bg-ink-muted/25" />
@@ -1025,7 +1346,7 @@ defineExpose({
 
               <div
                 class="flex flex-wrap items-center gap-x-5 gap-y-2 tabular-nums"
-                @mouseleave="hoveredMeter = null"
+                @mouseleave="onMeterBarLeave"
               >
                 <span
                   v-for="part in meterParts"
@@ -1044,6 +1365,87 @@ defineExpose({
                   <span class="text-ink-muted" :data-testid="`meter-legend-pct-${part.key}`">
                     {{ formatPercent(meterPercent(part.value) / 100) }}%
                   </span>
+                </span>
+              </div>
+            </div>
+
+            <!-- Stage Duration Proportion Bar -->
+            <div
+              v-if="stageDurationTotalMs > 0"
+              data-testid="stage-duration-bar"
+              class="pt-3 border-t border-border-soft space-y-2"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <Clock class="w-3.5 h-3.5 text-ink-secondary shrink-0" />
+                  <span class="text-xs font-medium text-ink-secondary">
+                    {{ t('taskDetail.durationBar.title') }}
+                  </span>
+                  <span
+                    v-if="stageDurationSegments.some((s) => s.isEstimated)"
+                    class="text-xs px-1.5 py-0.5 rounded-full bg-surface-muted text-ink-muted shrink-0"
+                  >
+                    {{ t('taskDetail.durationBar.estimatedTag') }}
+                  </span>
+                </div>
+                <span
+                  data-testid="stage-duration-total"
+                  class="text-xs font-medium tabular-nums text-ink-secondary shrink-0"
+                >
+                  {{ stageDurationTotalLabel }}
+                </span>
+              </div>
+
+              <div
+                class="h-2 w-full rounded-full overflow-hidden flex gap-0.5 bg-surface-muted"
+                @mouseleave="onDurationBarLeave"
+              >
+                <div
+                  v-for="seg in stageDurationSegments"
+                  :key="seg.nodeId"
+                  :data-testid="`duration-seg-${seg.nodeId}`"
+                  tabindex="0"
+                  role="img"
+                  :aria-label="`${seg.name}: ${seg.durationText}`"
+                  class="h-full transition-[width,opacity] duration-normal ease-out-expo focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent)]"
+                  :class="
+                    hoveredDurationNode !== null && hoveredDurationNode !== seg.nodeId
+                      ? 'opacity-30'
+                      : 'opacity-100'
+                  "
+                  :style="{
+                    width: `${durationPercent(seg.ms)}%`,
+                    backgroundColor: seg.color,
+                  }"
+                  @mouseenter="onDurationSegHover($event, seg)"
+                  @mousemove="onDurationSegHover($event, seg)"
+                  @focus="onDurationSegHover($event, seg)"
+                  @blur="onDurationBarLeave"
+                />
+              </div>
+
+              <div
+                class="flex flex-wrap items-center gap-x-4 gap-y-1.5 tabular-nums"
+                @mouseleave="onDurationBarLeave"
+              >
+                <span
+                  v-for="seg in stageDurationSegments"
+                  :key="seg.nodeId"
+                  class="inline-flex items-center gap-1.5 text-xs text-ink-secondary transition-opacity duration-fast ease-out-expo"
+                  :class="
+                    hoveredDurationNode !== null && hoveredDurationNode !== seg.nodeId
+                      ? 'opacity-30'
+                      : 'opacity-100'
+                  "
+                  @mouseenter="hoveredDurationNode = seg.nodeId"
+                >
+                  <span
+                    class="w-2 h-2 rounded-full shrink-0"
+                    :style="{ backgroundColor: seg.color }"
+                    aria-hidden="true"
+                  />
+                  <span class="truncate max-w-[140px]">{{ seg.name }}</span>
+                  <span class="text-ink-muted">{{ seg.durationText }}</span>
                 </span>
               </div>
             </div>
@@ -1162,6 +1564,39 @@ defineExpose({
             </div>
 
             <div
+              v-if="showInvalidationBanner"
+              data-testid="invalidation-reason-banner"
+              class="px-5 py-2.5 border-b border-border-soft flex flex-wrap items-center justify-between gap-2 text-xs"
+              :class="
+                isAdvisoryDrift
+                  ? 'bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                  : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+              "
+            >
+              <div class="flex items-start gap-2 min-w-0 flex-1">
+                <Info v-if="isAdvisoryDrift" class="w-4 h-4 shrink-0 mt-0.5" />
+                <AlertTriangle v-else class="w-4 h-4 shrink-0 mt-0.5" />
+                <span class="leading-relaxed">
+                  {{
+                    t(`taskDetail.invalidation.reasons.${invalidationReason}`, {
+                      step: invalidatedStepName,
+                    })
+                  }}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="invalidation-rerun-btn"
+                :disabled="rerunning || Boolean(snapshotValidationError)"
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-45 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="handleRerunFromStep(bannerRerunStepIndex)"
+              >
+                <RotateCcw class="w-3 h-3" />
+                <span>{{ t('taskDetail.invalidation.rerunAffected') }}</span>
+              </button>
+            </div>
+
+            <div
               v-if="snapshotValidationError"
               class="px-5 py-2 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300 border-b border-border-soft"
             >
@@ -1233,7 +1668,7 @@ defineExpose({
                     </span>
 
                     <div class="min-w-0 flex-1 space-y-0.5">
-                      <div class="flex items-center gap-2 min-w-0">
+                      <div class="flex items-center gap-2 min-w-0 flex-wrap">
                         <span class="text-xs font-semibold tabular-nums text-ink-muted shrink-0">
                           {{ idx + 1 }}.
                         </span>
@@ -1260,6 +1695,62 @@ defineExpose({
                           >
                             · {{ formatPercent(liveNodeProgress(node.id)!) }}%
                           </template>
+                        </span>
+                        <span
+                          v-if="isNodeCacheHit(node, idx)"
+                          :data-testid="`step-cache-tag-${node.id}`"
+                          class="text-xs px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium shrink-0"
+                        >
+                          {{ t('taskDetail.invalidation.cacheHit') }}
+                        </span>
+                        <span
+                          v-else-if="isNodeWillRerun(node, idx)"
+                          :data-testid="`step-rerun-tag-${node.id}`"
+                          class="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium shrink-0"
+                        >
+                          {{ t('taskDetail.invalidation.willRerun') }}
+                        </span>
+                      </div>
+
+                      <div
+                        v-if="resolveDisplayStatus(node, idx) === 'running'"
+                        class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs tabular-nums text-ink-secondary"
+                      >
+                        <span
+                          v-if="stepElapsedMs(node.id) !== null"
+                          :data-testid="`step-elapsed-${node.id}`"
+                          class="text-ink-secondary"
+                        >
+                          {{
+                            t('taskDetail.liveTelemetry.elapsed', {
+                              time: formatElapsedClock(stepElapsedMs(node.id)!),
+                            })
+                          }}
+                        </span>
+                        <span
+                          v-if="stepRemainingEtaText(node.id)"
+                          :data-testid="`step-eta-${node.id}`"
+                          class="text-ink-muted"
+                        >
+                          {{
+                            t('taskDetail.liveTelemetry.etaRemaining', {
+                              eta: stepRemainingEtaText(node.id),
+                            })
+                          }}
+                        </span>
+                        <span
+                          v-if="stepBatchLabel(node.id)"
+                          :data-testid="`step-batches-${node.id}`"
+                          class="text-ink-secondary font-medium"
+                        >
+                          {{ stepBatchLabel(node.id) }}
+                        </span>
+                        <span
+                          v-if="stepLivePartialTokens(node.id) > 0"
+                          :data-testid="`step-partial-tokens-${node.id}`"
+                          class="text-accent-text font-medium"
+                        >
+                          {{ formatTokenCount(stepLivePartialTokens(node.id)) }} tok
                         </span>
                       </div>
 
@@ -1345,6 +1836,20 @@ defineExpose({
                       <RotateCcw class="w-3 h-3" />
                       <span class="hidden 2xl:inline">{{ t('taskDetail.rerunFromHere') }}</span>
                     </button>
+                  </div>
+                </div>
+
+                <div
+                  v-if="resolveDisplayStatus(node, idx) === 'running' && liveNodeProgress(node.id) !== null"
+                  class="px-5 pb-2.5"
+                >
+                  <div class="h-1.5 w-full rounded-full overflow-hidden bg-surface-muted progress-shimmer">
+                    <div
+                      class="h-full w-full rounded-full bg-[var(--accent)] progress-track-scale"
+                      :style="{
+                        transform: `scaleX(${Math.max(0.02, Math.min(1, liveNodeProgress(node.id)!))})`,
+                      }"
+                    />
                   </div>
                 </div>
 
@@ -1749,7 +2254,7 @@ defineExpose({
     <!-- Proofread Overwrite Confirmation Modal -->
     <Transition name="modal">
     <div
-      v-if="pendingRerunStepIndex !== null"
+      v-if="pendingRerunRequest !== null"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
       @click.self="cancelOverwriteRerun"
     >

@@ -11,14 +11,15 @@ pub use cost::{
 };
 pub use provider::{
     AppSettings, AsrLanguageRoute, AsrMode, AsrProviderConfig, ConfiguredLocalModel, Currency,
-    LlmModelConfig, LlmProviderConfig, LocalAsrBackend, LocalAsrConfig, LocalModelSource,
-    ModelPricing, ThemeMode, VerifiedProviderRecord, WhisperModelArch, SUPPORTED_MAJOR_LANGUAGES,
+    ExchangeRatesSnapshot, LlmModelConfig, LlmProviderConfig, LocalAsrBackend, LocalAsrConfig,
+    LocalModelSource, ModelPricing, ThemeMode, VerifiedProviderRecord, WhisperModelArch,
+    SUPPORTED_MAJOR_LANGUAGES,
 };
 pub use style::{BilingualOrder, ExportFormat, SubtitleStyleTemplate, SynthesisMode, TrackStyle};
 pub use subtitle::{SubtitleCue, SubtitleDocument, WordTimestamp};
 pub use task::{
-    AsrRouteDecision, AsrRouteTrace, AudioTrackInfo, BatchRecord, MediaProbe, NodeRunRecord,
-    NodeStatus, PreLidSample, TaskRecord, TaskStatus,
+    AsrRouteDecision, AsrRouteTrace, AudioTrackInfo, BatchRecord, InvalidationReason, MediaProbe,
+    NodeRunRecord, NodeStatus, PreLidSample, TaskRecord, TaskStatus,
 };
 pub use workflow::{
     AsrNodeConfig, ExecutionStrategy, LlmNodeConfig, NodeKind, PipelineNode, TransformIoMode,

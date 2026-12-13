@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted } from 'vue';
 import { AlertCircle, Settings2, X } from 'lucide-vue-next';
+import AppTooltip from '@/components/AppTooltip.vue';
 import SidebarNav from '@/components/SidebarNav.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import BatchView from '@/views/BatchView.vue';
@@ -28,7 +29,9 @@ const showEngineShortcut = computed(
   () => Boolean(appStore.lastError && ENGINE_ERROR_CODES.has(appStore.lastError.error_code)),
 );
 
-const noticeMessage = computed(() => (appStore.notice ? t(appStore.notice.key) : null));
+const noticeMessage = computed(() =>
+  appStore.notice ? t(appStore.notice.key, appStore.notice.params) : null,
+);
 
 function gotoModels(): void {
   appStore.clearError();
@@ -118,5 +121,6 @@ onUnmounted(() => {
       </div>
     </main>
     </template>
+    <AppTooltip />
   </div>
 </template>

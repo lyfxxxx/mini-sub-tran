@@ -4,6 +4,7 @@ import { apiClient, isMockRuntime } from '@/api/client';
 import type {
   CoreErrorPayload,
   CostUpdatedEvent,
+  DeleteTaskResult,
   NodeStatus,
   NodeStatusEvent,
   ProofreadDocDto,
@@ -11,13 +12,20 @@ import type {
   SubtitleDocument,
   TaskDetailDto,
   TaskProgressEvent,
+  TokenUsage,
   UpdateTaskSnapshotRequest,
 } from '@/bindings';
+import { useAppStore } from '@/stores/useAppStore';
+import { useConfigStore } from '@/stores/useConfigStore';
 
 export interface LiveNodeState {
   status: NodeStatus;
   progress?: number | null;
   error?: CoreErrorPayload | null;
+  completed_batches?: number | null;
+  total_batches?: number | null;
+  partial_usage?: TokenUsage | null;
+  started_at?: string | null;
 }
 
 export const useTaskStore = defineStore('task', () => {
@@ -235,6 +243,7 @@ export const useTaskStore = defineStore('task', () => {
         node_runs: detail.node_runs.filter((r) => preservedIds.has(r.node_id)),
         has_manual_proofread_edits: false,
         invalidated_from: null,
+        invalidation_reason: null,
       };
       if (selectedNodeId.value && !preservedIds.has(selectedNodeId.value)) {
         activeStepDetail.value = null;
@@ -271,12 +280,24 @@ export const useTaskStore = defineStore('task', () => {
     }
     const nextSeq = ++liveNodeSeq;
     liveNodeUpdatedAtSeq[ev.node_id] = nextSeq;
+    const prev = liveNodeStates.value[ev.node_id];
+    const startedAt =
+      ev.record?.started_at ??
+      prev?.started_at ??
+      (ev.status === 'running' ? new Date().toISOString() : null);
     liveNodeStates.value = {
       ...liveNodeStates.value,
       [ev.node_id]: {
         status: ev.status,
         progress: ev.progress,
         error: ev.error,
+        completed_batches:
+          ev.completed_batches ?? (ev.status === 'running' ? prev?.completed_batches ?? null : null),
+        total_batches:
+          ev.total_batches ?? (ev.status === 'running' ? prev?.total_batches ?? null : null),
+        partial_usage:
+          ev.partial_usage ?? (ev.status === 'running' ? prev?.partial_usage ?? null : null),
+        started_at: startedAt,
       },
     };
     if (ev.record) {
@@ -294,6 +315,46 @@ export const useTaskStore = defineStore('task', () => {
     if (selectedNodeId.value === ev.node_id && ev.status !== 'running') {
       await selectStep(ev.node_id);
     }
+  }
+
+  function applyTaskDeletionOutcome(result: DeleteTaskResult): DeleteTaskResult {
+    const appStore = useAppStore();
+    const deletedSet = new Set(result.deleted_ids);
+
+    if (
+      (activeTaskId.value && deletedSet.has(activeTaskId.value)) ||
+      (appStore.selectedTaskId && deletedSet.has(appStore.selectedTaskId))
+    ) {
+      clear();
+      appStore.navigateTo('new-task', { taskId: null });
+    }
+    return result;
+  }
+
+  async function finalizeTaskDeletion(result: DeleteTaskResult): Promise<DeleteTaskResult> {
+    const appStore = useAppStore();
+    const configStore = useConfigStore();
+    applyTaskDeletionOutcome(result);
+    await appStore.refreshHistory();
+    if (
+      appStore.activeView === 'batch' &&
+      appStore.selectedBatchId &&
+      !appStore.history.some((item) => item.batch_id === appStore.selectedBatchId)
+    ) {
+      appStore.navigateTo('new-task', { batchId: null });
+    }
+    void configStore.refreshCacheStats().catch(() => undefined);
+    return result;
+  }
+
+  async function deleteTask(taskId: string): Promise<DeleteTaskResult> {
+    const result = await apiClient.deleteTask(taskId);
+    return finalizeTaskDeletion(result);
+  }
+
+  async function deleteTasksBatch(taskIds: string[]): Promise<DeleteTaskResult> {
+    const result = await apiClient.deleteTasksBatch(taskIds);
+    return finalizeTaskDeletion(result);
   }
 
   function handleCostUpdatedEvent(ev: CostUpdatedEvent): void {
@@ -326,6 +387,8 @@ export const useTaskStore = defineStore('task', () => {
     saveProofread,
     pauseActiveTask,
     rerunFromStep,
+    deleteTask,
+    deleteTasksBatch,
     handleTaskProgressEvent,
     handleNodeStatusEvent,
     handleCostUpdatedEvent,

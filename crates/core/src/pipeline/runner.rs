@@ -1,4 +1,7 @@
-use super::hash::{compute_asr_routing_signature, compute_node_config_hash_with_asr_routing};
+use super::hash::{
+    compute_asr_routing_signature, compute_node_config_hash,
+    compute_node_config_hash_with_asr_routing,
+};
 use crate::asr::{
     normalize_route_lang_key, resolve_asr_for_step, run_multi_point_pre_lid, select_probe_model,
     AsrEngine, AsrOutput, CloudAsrClient, LocalWhisperEngine,
@@ -9,21 +12,24 @@ use crate::cost::{
     PricingContext,
 };
 use crate::error::{sanitize_secret_text, CoreError, CoreResult};
-use crate::llm::{run_smart_split, LlmClient, SmartSplitOutcome};
+use crate::llm::{
+    run_smart_split_with_telemetry, LlmClient, NodeProgressUpdate, SmartSplitOutcome,
+};
 use crate::media::{
     extract_audio, probe_media, resolve_system_ffmpeg, resolve_system_ffprobe, HardwareEncoder,
 };
 use crate::models::{
-    AppSettings, AsrMode, AsrProviderConfig, CostEstimateStage, LlmModelConfig, LlmProviderConfig,
-    NodeKind, NodeRunRecord, NodeStatus, PipelineNode, StepCostSummary, SubtitleDocument,
-    TaskCostSummary, TaskRecord, TaskStatus, TokenUsage,
+    AppSettings, AsrMode, AsrProviderConfig, CostEstimateStage, InvalidationReason, LlmModelConfig,
+    LlmProviderConfig, NodeKind, NodeRunRecord, NodeStatus, PipelineNode, StepCostSummary,
+    SubtitleDocument, TaskCostSummary, TaskRecord, TaskStatus, TokenUsage,
 };
 use crate::storage::{AppDatabase, SecretStore, TaskCacheStore};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +47,9 @@ pub enum PipelineEvent {
         task_id: String,
         node_id: String,
         progress: f32,
+        completed_batches: Option<u32>,
+        total_batches: Option<u32>,
+        partial_usage: Option<TokenUsage>,
     },
     NodeCompleted {
         task_id: String,
@@ -105,6 +114,120 @@ struct PreflightState {
     task: TaskRecord,
     existing_runs: Vec<NodeRunRecord>,
     invalidated_from: Option<usize>,
+    invalidation_reason: Option<InvalidationReason>,
+}
+
+/// Result of evaluating whether a previously completed run can be reused.
+///
+/// `invalidated_from` is the earliest step that must rerun; `invalidation_reason` explains why,
+/// distinguishing snapshot edits from global ASR routing drift, deleted cache artifacts and
+/// incomplete prior runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreflightOutcome {
+    pub invalidated_from: Option<usize>,
+    pub invalidation_reason: Option<InvalidationReason>,
+}
+
+/// Throttled live telemetry for one running LLM step.
+///
+/// Emits at most one `NodeProgress` per 400ms (the final batch always passes) and pairs non-zero
+/// accumulated usage with a partial `CostUpdated`, so running steps show live batches, tokens and
+/// accrued spend without flashing `$0.00` before the first batch settles.
+struct LlmTelemetryEmitter {
+    task_id: String,
+    node_id: String,
+    node_name: String,
+    model_override_id: Option<String>,
+    model_id: String,
+    pricing: PricingContext,
+    preserved_step_costs: Vec<StepCostSummary>,
+    emit: EventSink,
+    last_emit: Mutex<Option<Instant>>,
+}
+
+impl LlmTelemetryEmitter {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        task_id: String,
+        node_id: String,
+        node_name: String,
+        model_override_id: Option<String>,
+        model_id: String,
+        pricing: PricingContext,
+        preserved_step_costs: Vec<StepCostSummary>,
+        emit: EventSink,
+    ) -> Self {
+        Self {
+            task_id,
+            node_id,
+            node_name,
+            model_override_id,
+            model_id,
+            pricing,
+            preserved_step_costs,
+            emit,
+            last_emit: Mutex::new(None),
+        }
+    }
+
+    fn handle(&self, update: NodeProgressUpdate) {
+        let is_final = update.progress >= 1.0
+            || (update.total_batches > 0 && update.completed_batches >= update.total_batches);
+        let should_emit = {
+            let mut last = self
+                .last_emit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let due = last.is_none_or(|previous| previous.elapsed() >= Duration::from_millis(400));
+            if is_final || due {
+                *last = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if !should_emit {
+            return;
+        }
+
+        let accumulated = update.accumulated_usage;
+        (self.emit)(PipelineEvent::NodeProgress {
+            task_id: self.task_id.clone(),
+            node_id: self.node_id.clone(),
+            progress: update.progress,
+            completed_batches: Some(update.completed_batches),
+            total_batches: Some(update.total_batches),
+            partial_usage: accumulated.clone(),
+        });
+
+        if let Some(usage) =
+            accumulated.filter(|usage| usage.prompt_tokens > 0 || usage.completion_tokens > 0)
+        {
+            let (pricing, is_local_free) = resolve_node_pricing(
+                &self.pricing,
+                self.model_override_id.as_deref(),
+                &self.model_id,
+            );
+            let step = compute_actual_step_cost(
+                &self.node_id,
+                &self.node_name,
+                &usage,
+                pricing,
+                is_local_free,
+            );
+            let mut steps = self.preserved_step_costs.clone();
+            steps.push(step);
+            let summary = aggregate_task_cost(
+                CostEstimateStage::PostAsr,
+                steps,
+                self.pricing.usd_to_cny_rate,
+            );
+            (self.emit)(PipelineEvent::CostUpdated {
+                task_id: self.task_id.clone(),
+                cost_summary: summary,
+            });
+        }
+    }
 }
 
 /// Linear pipeline execution engine with SHA-256 config-hash cache invalidation,
@@ -182,8 +305,23 @@ impl PipelineRunner {
         rerun_from: Option<usize>,
         allow_overwrite_proofread: bool,
     ) -> CoreResult<Option<usize>> {
+        Ok(self
+            .inspect_run_preflight(task_id, rerun_from, allow_overwrite_proofread)?
+            .invalidated_from)
+    }
+
+    /// Evaluates a task's cached run, reporting both the rerun index and the invalidation reason.
+    pub fn inspect_run_preflight(
+        &self,
+        task_id: &str,
+        rerun_from: Option<usize>,
+        allow_overwrite_proofread: bool,
+    ) -> CoreResult<PreflightOutcome> {
         let state = self.compute_preflight(task_id, rerun_from, allow_overwrite_proofread)?;
-        Ok(state.invalidated_from)
+        Ok(PreflightOutcome {
+            invalidated_from: state.invalidated_from,
+            invalidation_reason: state.invalidation_reason,
+        })
     }
 
     /// Returns read-only step execution details, including input and output `SubtitleDocument`s.
@@ -310,7 +448,8 @@ impl PipelineRunner {
 
         self.clear_invalidated_state(task_id, &task, &existing_runs, inv_idx)?;
 
-        let completed_step_costs = collect_preserved_step_costs(&existing_runs[..inv_idx]);
+        let completed_step_costs =
+            collect_preserved_step_costs(&task.workflow_snapshot.nodes[..inv_idx], &existing_runs);
         let (current_wav, current_doc, last_doc_path) =
             self.load_preserved_artifacts(task_id, &task.workflow_snapshot.nodes[..inv_idx])?;
 
@@ -497,6 +636,7 @@ impl PipelineRunner {
                             settings,
                             llm_providers,
                             pricing_ctx,
+                            &completed_step_costs,
                             cancel,
                             emit,
                         )
@@ -577,7 +717,17 @@ impl PipelineRunner {
 
         let existing_runs = self.db.list_node_runs(task_id)?;
         let settings = self.db.load_settings()?;
-        let mut first_mismatch = None;
+        let runs_by_id: HashMap<&str, &NodeRunRecord> = existing_runs
+            .iter()
+            .map(|run| (run.node_id.as_str(), run))
+            .collect();
+        let task_node_ids: HashSet<&str> = task
+            .workflow_snapshot
+            .nodes
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect();
+        let mut first_mismatch: Option<(usize, InvalidationReason)> = None;
 
         for (idx, node) in task.workflow_snapshot.nodes.iter().enumerate() {
             let routing_sig = compute_asr_routing_signature(
@@ -593,21 +743,45 @@ impl PipelineRunner {
                 task.selected_audio_track,
                 routing_sig.as_deref(),
             );
-            if !self.is_cached_step_valid(task_id, node, existing_runs.get(idx), &expected_hash)? {
-                first_mismatch = Some(idx);
+            if let Some(reason) = self.classify_step_mismatch(
+                &task,
+                node,
+                runs_by_id.get(node.id.as_str()).copied(),
+                &expected_hash,
+                &existing_runs,
+            )? {
+                first_mismatch = Some((idx, reason));
                 break;
             }
         }
 
-        if first_mismatch.is_none() && existing_runs.len() > task.workflow_snapshot.nodes.len() {
-            first_mismatch = Some(task.workflow_snapshot.nodes.len());
+        // Leftover node runs that no longer exist in the snapshot mean the topology shrank.
+        if first_mismatch.is_none()
+            && existing_runs
+                .iter()
+                .any(|run| !task_node_ids.contains(run.node_id.as_str()))
+        {
+            first_mismatch = Some((
+                task.workflow_snapshot.nodes.len(),
+                InvalidationReason::TopologyChanged,
+            ));
         }
 
-        let invalidated_from = match (first_mismatch, rerun_from) {
+        let invalidated_from = match (first_mismatch.map(|(idx, _)| idx), rerun_from) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
+        };
+
+        // An explicit rerun of an otherwise valid step must not surface a drift banner.
+        let invalidation_reason = match first_mismatch {
+            Some((mismatch_idx, reason))
+                if rerun_from.is_none_or(|requested| mismatch_idx <= requested) =>
+            {
+                Some(reason)
+            }
+            _ => None,
         };
 
         if invalidated_from.is_some()
@@ -621,39 +795,115 @@ impl PipelineRunner {
             task,
             existing_runs,
             invalidated_from,
+            invalidation_reason,
         })
     }
 
-    fn is_cached_step_valid(
+    /// Classifies why a step cannot be reused, following the deterministic preflight priority table.
+    ///
+    /// Returns `None` when the cached step, its config hash and its disk artifact are all valid.
+    fn classify_step_mismatch(
         &self,
-        task_id: &str,
+        task: &TaskRecord,
         node: &PipelineNode,
         prev_run: Option<&NodeRunRecord>,
         expected_hash: &str,
-    ) -> CoreResult<bool> {
+        existing_runs: &[NodeRunRecord],
+    ) -> CoreResult<Option<InvalidationReason>> {
+        // 1. No prior run for this node at all.
         let Some(prev) = prev_run else {
-            return Ok(false);
+            return Ok(Some(
+                if existing_runs.is_empty() || task.status == TaskStatus::Pending {
+                    InvalidationReason::PreviousRunIncomplete
+                } else {
+                    InvalidationReason::TopologyChanged
+                },
+            ));
         };
-        if prev.node_id != node.id
-            || prev.node_kind != node.kind
-            || prev.config_hash.as_deref() != Some(expected_hash)
-        {
-            return Ok(false);
-        }
-        if !node.enabled {
-            return Ok(prev.status == NodeStatus::Skipped);
+
+        // 2. The node kind changed in place (a different step now occupies this slot).
+        if prev.node_kind != node.kind {
+            return Ok(Some(InvalidationReason::TopologyChanged));
         }
 
+        // 3. Disabled nodes are valid only as a matching skip.
+        if !node.enabled {
+            if prev.status == NodeStatus::Skipped
+                && prev.config_hash.as_deref() == Some(expected_hash)
+            {
+                return Ok(None);
+            }
+            return Ok(Some(match prev.status {
+                NodeStatus::Completed | NodeStatus::Skipped => {
+                    InvalidationReason::NodeConfigChanged
+                }
+                _ => InvalidationReason::PreviousRunIncomplete,
+            }));
+        }
+
+        // 4. Enabled node whose prior run did not complete.
+        if prev.status != NodeStatus::Completed {
+            // An enabled SmartSplit skips naturally on missing word timestamps while still writing
+            // its step document and hash, so it falls through to the hash/artifact checks.
+            let natural_smart_split_skip =
+                prev.status == NodeStatus::Skipped && node.kind == NodeKind::SmartSplit;
+            if !natural_smart_split_skip {
+                return Ok(Some(if prev.status == NodeStatus::Skipped {
+                    InvalidationReason::NodeConfigChanged
+                } else {
+                    InvalidationReason::PreviousRunIncomplete
+                }));
+            }
+        }
+
+        // 5. Config hash drift.
+        if prev.config_hash.as_deref() != Some(expected_hash) {
+            let reason = match node.kind {
+                NodeKind::ExtractAudio => InvalidationReason::TaskParamsChanged,
+                NodeKind::Asr => {
+                    // Routing signatures are appended as `"{intrinsic}:{sig}"`, so an unchanged
+                    // intrinsic prefix with a no-op node override means only global ASR routing moved.
+                    let prev_intrinsic = prev
+                        .config_hash
+                        .as_deref()
+                        .and_then(|h| h.split(':').next());
+                    let intrinsic_hash = compute_node_config_hash(
+                        node,
+                        task.global_context.as_deref(),
+                        task.source_language.as_deref(),
+                        &task.target_language,
+                        task.selected_audio_track,
+                    );
+                    if prev_intrinsic == Some(intrinsic_hash.as_str())
+                        && node.asr_config.as_ref().is_none_or(|cfg| cfg.is_noop())
+                    {
+                        InvalidationReason::GlobalAsrChanged
+                    } else {
+                        InvalidationReason::NodeConfigChanged
+                    }
+                }
+                NodeKind::SmartSplit | NodeKind::LlmTransform => {
+                    InvalidationReason::NodeConfigChanged
+                }
+            };
+            return Ok(Some(reason));
+        }
+
+        // 6. Hash and status agree, but the required disk artifact is gone.
+        if !self.is_step_artifact_present(&task.id, node)? {
+            return Ok(Some(InvalidationReason::CacheMissing));
+        }
+
+        Ok(None)
+    }
+
+    /// `true` when the cached artifact a step depends on still exists on disk.
+    fn is_step_artifact_present(&self, task_id: &str, node: &PipelineNode) -> CoreResult<bool> {
         match node.kind {
-            NodeKind::ExtractAudio => Ok(
-                prev.status == NodeStatus::Completed && self.audio_cache_path(task_id).is_file()
-            ),
-            NodeKind::Asr | NodeKind::LlmTransform => Ok(prev.status == NodeStatus::Completed
-                && self.cache.read_step_doc(task_id, &node.id)?.is_some()),
-            NodeKind::SmartSplit => Ok(matches!(
-                prev.status,
-                NodeStatus::Completed | NodeStatus::Skipped
-            ) && self.cache.read_step_doc(task_id, &node.id)?.is_some()),
+            NodeKind::ExtractAudio => Ok(self.audio_cache_path(task_id).is_file()),
+            NodeKind::Asr | NodeKind::SmartSplit | NodeKind::LlmTransform => {
+                Ok(self.cache.read_step_doc(task_id, &node.id)?.is_some())
+            }
         }
     }
 
@@ -833,6 +1083,7 @@ impl PipelineRunner {
         emit: &EventSink,
     ) -> CoreResult<StepCostSummary> {
         let started = Instant::now();
+        let started_at = Some(Utc::now().to_rfc3339());
         let running = build_running_record(&task.id, node, &config_hash, Some("ffmpeg"), None);
         self.db.upsert_node_run(&running)?;
         emit(PipelineEvent::NodeStarted {
@@ -851,6 +1102,7 @@ impl PipelineRunner {
                     None,
                     Some("ffmpeg".to_string()),
                     started.elapsed().as_millis() as u64,
+                    started_at.as_deref(),
                     0,
                     0,
                     None,
@@ -875,6 +1127,9 @@ impl PipelineRunner {
                     task_id: task_id_owned.clone(),
                     node_id: node_id_owned.clone(),
                     progress,
+                    completed_batches: None,
+                    total_batches: None,
+                    partial_usage: None,
                 });
             },
         )
@@ -889,6 +1144,7 @@ impl PipelineRunner {
                 None,
                 Some("ffmpeg".to_string()),
                 duration_ms,
+                started_at.as_deref(),
                 0,
                 0,
                 None,
@@ -920,6 +1176,7 @@ impl PipelineRunner {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: started_at.clone(),
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -948,6 +1205,7 @@ impl PipelineRunner {
         // Surface the node as started before the probe: the UI must show progress while the
         // (possibly seconds-long) language detection runs.
         let started = Instant::now();
+        let started_at = Some(Utc::now().to_rfc3339());
         let running = build_running_record(&task.id, node, &config_hash, None, None);
         self.db.upsert_node_run(&running)?;
         emit(PipelineEvent::NodeStarted {
@@ -1024,6 +1282,7 @@ impl PipelineRunner {
                             model_name,
                             None,
                             started.elapsed().as_millis() as u64,
+                            started_at.as_deref(),
                             0,
                             0,
                             None,
@@ -1080,6 +1339,7 @@ impl PipelineRunner {
                     model_used,
                     None,
                     elapsed_ms,
+                    started_at.as_deref(),
                     0,
                     0,
                     None,
@@ -1103,6 +1363,7 @@ impl PipelineRunner {
                     model_used,
                     Some(asr_out.backend_used),
                     elapsed_ms,
+                    started_at.as_deref(),
                     1,
                     0,
                     None,
@@ -1153,6 +1414,7 @@ impl PipelineRunner {
             log_summary,
             sanitized_error: None,
             asr_trace: Some(route_trace),
+            started_at: started_at.clone(),
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -1177,12 +1439,14 @@ impl PipelineRunner {
         settings: &AppSettings,
         llm_providers: &[LlmProviderConfig],
         pricing_ctx: &PricingContext,
+        preserved_step_costs: &[StepCostSummary],
         cancel: &CancellationToken,
         emit: &EventSink,
     ) -> CoreResult<(SubtitleDocument, PathBuf, StepCostSummary)> {
         let _permit = acquire_cancellable_permit(&self.cloud_task_sem, cancel).await?;
 
         let started = Instant::now();
+        let started_at = Some(Utc::now().to_rfc3339());
         let input_path_str = input_cache_path.map(|p| p.to_string_lossy().into_owned());
         let running = build_running_record(&task.id, node, &config_hash, Some("llm"), None);
         self.db.upsert_node_run(&running)?;
@@ -1200,6 +1464,7 @@ impl PipelineRunner {
                 None,
                 Some("llm".to_string()),
                 started.elapsed().as_millis() as u64,
+                started_at.as_deref(),
                 0,
                 0,
                 None,
@@ -1223,6 +1488,7 @@ impl PipelineRunner {
                     llm_cfg.model_override_id.clone(),
                     Some("llm".to_string()),
                     started.elapsed().as_millis() as u64,
+                    started_at.as_deref(),
                     0,
                     0,
                     None,
@@ -1235,14 +1501,22 @@ impl PipelineRunner {
 
         let task_id_owned = task.id.clone();
         let node_id_owned = node.id.clone();
-        let emit_prog = Arc::clone(emit);
-        let progress_cb = move |progress: f32| {
-            emit_prog(PipelineEvent::NodeProgress {
-                task_id: task_id_owned.clone(),
-                node_id: node_id_owned.clone(),
-                progress,
-            });
-        };
+        let node_name_owned = node.name.clone();
+        let model_override_owned = llm_cfg.model_override_id.clone();
+        let model_id_owned = client.model_id().to_string();
+        let pricing_snapshot = pricing_ctx.clone();
+        let preserved_costs = preserved_step_costs.to_vec();
+        let telemetry_emitter = LlmTelemetryEmitter::new(
+            task_id_owned,
+            node_id_owned,
+            node_name_owned,
+            model_override_owned,
+            model_id_owned,
+            pricing_snapshot,
+            preserved_costs,
+            Arc::clone(emit),
+        );
+        let progress_cb = |update: NodeProgressUpdate| telemetry_emitter.handle(update);
 
         // Per-batch split decisions live next to the step caches so a cancelled or failed run can
         // resume without re-billing the batches that already succeeded.
@@ -1250,7 +1524,7 @@ impl PipelineRunner {
 
         let (out_doc, node_status, telemetry_opt, log_summary) = match node.kind {
             NodeKind::SmartSplit => {
-                match run_smart_split(
+                match run_smart_split_with_telemetry(
                     input_doc,
                     llm_cfg,
                     &client,
@@ -1258,7 +1532,7 @@ impl PipelineRunner {
                     &task.target_language,
                     Some(split_cache_dir.as_path()),
                     cancel.clone(),
-                    progress_cb,
+                    &progress_cb,
                 )
                 .await
                 {
@@ -1283,6 +1557,7 @@ impl PipelineRunner {
                             Some(client.model_id().to_string()),
                             Some("llm".to_string()),
                             started.elapsed().as_millis() as u64,
+                            started_at.as_deref(),
                             0,
                             0,
                             None,
@@ -1295,13 +1570,13 @@ impl PipelineRunner {
             }
             NodeKind::LlmTransform => {
                 match client
-                    .execute_transform_node(
+                    .execute_transform_node_with_telemetry(
                         input_doc,
                         llm_cfg,
                         task.global_context.as_deref(),
                         &task.target_language,
                         cancel.clone(),
-                        progress_cb,
+                        &progress_cb,
                     )
                     .await
                 {
@@ -1317,6 +1592,7 @@ impl PipelineRunner {
                             Some(client.model_id().to_string()),
                             Some("llm".to_string()),
                             started.elapsed().as_millis() as u64,
+                            started_at.as_deref(),
                             0,
                             0,
                             None,
@@ -1341,6 +1617,7 @@ impl PipelineRunner {
                     Some(client.model_id().to_string()),
                     Some("llm".to_string()),
                     elapsed_ms,
+                    started_at.as_deref(),
                     telemetry_opt.as_ref().map(|t| t.batches).unwrap_or(0),
                     telemetry_opt.as_ref().map(|t| t.retries).unwrap_or(0),
                     telemetry_opt.map(|t| t.usage),
@@ -1405,6 +1682,7 @@ impl PipelineRunner {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: started_at.clone(),
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -1579,6 +1857,7 @@ impl PipelineRunner {
         model_used: Option<String>,
         backend_used: Option<String>,
         duration_ms: u64,
+        started_at: Option<&str>,
         batches: u32,
         retries: u32,
         usage: Option<TokenUsage>,
@@ -1612,6 +1891,7 @@ impl PipelineRunner {
             sanitized_error: (!is_cancel).then_some(sanitized_err_str.clone()),
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: started_at.map(ToString::to_string),
             updated_at: Utc::now().to_rfc3339(),
         };
         self.db.upsert_node_run(&record)?;
@@ -1758,10 +2038,21 @@ fn find_model_in_provider<'a>(
     provider.models.iter().find(|m| m.id == model_id)
 }
 
-fn collect_preserved_step_costs(preserved_runs: &[NodeRunRecord]) -> Vec<StepCostSummary> {
-    preserved_runs
+fn collect_preserved_step_costs(
+    preserved_nodes: &[PipelineNode],
+    existing_runs: &[NodeRunRecord],
+) -> Vec<StepCostSummary> {
+    let runs_by_id: HashMap<&str, &NodeRunRecord> = existing_runs
         .iter()
-        .filter_map(|r| r.cost_summary.clone())
+        .map(|run| (run.node_id.as_str(), run))
+        .collect();
+    preserved_nodes
+        .iter()
+        .filter_map(|node| {
+            runs_by_id
+                .get(node.id.as_str())
+                .and_then(|run| run.cost_summary.clone())
+        })
         .collect()
 }
 
@@ -1807,6 +2098,7 @@ fn build_running_record(
         sanitized_error: None,
         gpu_fallback_to_cpu: false,
         asr_trace: None,
+        started_at: Some(Utc::now().to_rfc3339()),
         updated_at: Utc::now().to_rfc3339(),
     }
 }
@@ -1837,6 +2129,7 @@ fn build_skipped_record(
         sanitized_error: None,
         gpu_fallback_to_cpu: false,
         asr_trace: None,
+        started_at: None,
         updated_at: Utc::now().to_rfc3339(),
     }
 }
@@ -1854,6 +2147,9 @@ fn make_asr_progress_cb(
             task_id: tid.clone(),
             node_id: nid.clone(),
             progress,
+            completed_batches: None,
+            total_batches: None,
+            partial_usage: None,
         });
     })
 }
@@ -1968,6 +2264,7 @@ mod tests {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: None,
             updated_at: "2026-11-28T10:00:00Z".into(),
         })
         .unwrap();
@@ -2113,6 +2410,7 @@ mod tests {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: None,
             updated_at: "2026-11-28T10:00:00Z".into(),
         })
         .unwrap();
@@ -2336,6 +2634,8 @@ mod tests {
                 actual_cost: Some(0.95),
                 cache_hit_rate: None,
                 cache_savings: None,
+                estimated_duration_ms_min: None,
+                estimated_duration_ms_max: None,
             }],
             None,
         );
@@ -2494,6 +2794,8 @@ mod tests {
             actual_cost: Some(0.05),
             cache_hit_rate: None,
             cache_savings: None,
+            estimated_duration_ms_min: None,
+            estimated_duration_ms_max: None,
         };
         let old_translate_cost = StepCostSummary {
             node_id: translate_node.id.clone(),
@@ -2511,6 +2813,8 @@ mod tests {
             actual_cost: Some(0.80),
             cache_hit_rate: None,
             cache_savings: None,
+            estimated_duration_ms_min: None,
+            estimated_duration_ms_max: None,
         };
         task.status = TaskStatus::Completed;
         task.cost_summary = Some(aggregate_task_cost(
@@ -2562,6 +2866,7 @@ mod tests {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: None,
             updated_at: "2026-11-28T10:00:00Z".into(),
         })
         .unwrap();
@@ -2585,6 +2890,7 @@ mod tests {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: None,
             updated_at: "2026-11-28T10:00:01Z".into(),
         })
         .unwrap();
@@ -2642,5 +2948,551 @@ mod tests {
             Some(PipelineEvent::CostUpdated { task_id, cost_summary })
             if task_id == "t-partial-cost" && cost_summary.stage == CostEstimateStage::PostAsr
         ));
+    }
+
+    fn make_single_node_task(
+        db: &AppDatabase,
+        task_id: &str,
+        node: PipelineNode,
+        source_language: Option<&str>,
+        audio_track: usize,
+        status: TaskStatus,
+    ) -> TaskRecord {
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        let mut task = TaskRecord::new_from_preset(task_id, "clip.mp4", &preset);
+        task.workflow_snapshot = WorkflowSnapshot::with_nodes(vec![node]);
+        task.source_language = source_language.map(ToString::to_string);
+        task.selected_audio_track = audio_track;
+        task.status = status;
+        db.create_task(&task).unwrap();
+        task
+    }
+
+    fn insert_test_run(
+        db: &AppDatabase,
+        task_id: &str,
+        node: &PipelineNode,
+        node_kind: NodeKind,
+        config_hash: String,
+        status: NodeStatus,
+    ) {
+        db.upsert_node_run(&NodeRunRecord {
+            task_id: task_id.to_string(),
+            node_id: node.id.clone(),
+            node_name: node.name.clone(),
+            node_kind,
+            status,
+            model_used: None,
+            backend_used: Some("test".to_string()),
+            config_hash: Some(config_hash),
+            duration_ms: 10,
+            batches: 1,
+            retries: 0,
+            usage: None,
+            cost_summary: None,
+            input_cache_path: None,
+            output_cache_path: None,
+            log_summary: None,
+            sanitized_error: None,
+            gpu_fallback_to_cpu: false,
+            asr_trace: None,
+            started_at: None,
+            updated_at: "2026-12-13T00:00:00Z".to_string(),
+        })
+        .unwrap();
+    }
+
+    fn test_runner_fixture() -> (
+        Arc<AppDatabase>,
+        Arc<TaskCacheStore>,
+        PipelineRunner,
+        tempfile::TempDir,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let runner = PipelineRunner::new(
+            Arc::clone(&db),
+            Arc::clone(&cache),
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        );
+        (db, cache, runner, tmp)
+    }
+
+    #[test]
+    fn preflight_matches_node_runs_by_node_id_across_reorder_insert_and_delete() {
+        let (db, cache, runner, _tmp) = test_runner_fixture();
+
+        let asr_node = PipelineNode::asr_default();
+        let translate_node = PipelineNode::default_translate();
+        let snapshot = WorkflowSnapshot::with_nodes(vec![asr_node.clone(), translate_node.clone()]);
+
+        let asr_hash = compute_node_config_hash(&asr_node, None, None, "zh-CN", 0);
+        let translate_hash = compute_node_config_hash(&translate_node, None, None, "zh-CN", 0);
+
+        // Runs stored in the opposite order of the snapshot nodes.
+        let mut order_task = TaskRecord::new_from_preset(
+            "t-order",
+            "clip.mp4",
+            &WorkflowPreset::builtin_presets()[0],
+        );
+        order_task.workflow_snapshot = snapshot.clone();
+        order_task.status = TaskStatus::Completed;
+        db.create_task(&order_task).unwrap();
+        cache
+            .write_step_doc(
+                "t-order",
+                &asr_node.id,
+                &SubtitleDocument::sample_two_cues(),
+            )
+            .unwrap();
+        cache
+            .write_step_doc(
+                "t-order",
+                &translate_node.id,
+                &SubtitleDocument::sample_two_cues(),
+            )
+            .unwrap();
+        let asr_cost = compute_actual_asr_step_cost(
+            &asr_node.id,
+            &asr_node.name,
+            1000,
+            &AsrPricingMode::LocalFree,
+        );
+        let translate_cost = compute_actual_asr_step_cost(
+            &translate_node.id,
+            &translate_node.name,
+            1000,
+            &AsrPricingMode::LocalFree,
+        );
+        let mut translate_run_record = NodeRunRecord {
+            task_id: "t-order".to_string(),
+            node_id: translate_node.id.clone(),
+            node_name: translate_node.name.clone(),
+            node_kind: translate_node.kind,
+            status: NodeStatus::Completed,
+            model_used: None,
+            backend_used: None,
+            config_hash: Some(translate_hash.clone()),
+            duration_ms: 10,
+            batches: 1,
+            retries: 0,
+            usage: None,
+            cost_summary: Some(translate_cost.clone()),
+            input_cache_path: None,
+            output_cache_path: None,
+            log_summary: None,
+            sanitized_error: None,
+            gpu_fallback_to_cpu: false,
+            asr_trace: None,
+            started_at: None,
+            updated_at: "2026-12-13T00:00:00Z".to_string(),
+        };
+        db.upsert_node_run(&translate_run_record).unwrap();
+        translate_run_record.node_id = asr_node.id.clone();
+        translate_run_record.node_name = asr_node.name.clone();
+        translate_run_record.node_kind = asr_node.kind;
+        translate_run_record.config_hash = Some(asr_hash.clone());
+        translate_run_record.cost_summary = Some(asr_cost.clone());
+        db.upsert_node_run(&translate_run_record).unwrap();
+
+        let runs = db.list_node_runs("t-order").unwrap();
+        let preserved =
+            collect_preserved_step_costs(&order_task.workflow_snapshot.nodes[..1], &runs);
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(
+            preserved[0].node_id, "asr",
+            "preserved costs must follow snapshot node ids, not run row order"
+        );
+
+        let outcome = runner.inspect_run_preflight("t-order", None, true).unwrap();
+        assert_eq!(outcome.invalidated_from, None);
+        assert_eq!(outcome.invalidation_reason, None);
+
+        // Inserting a brand-new node in front invalidates at that index with `TopologyChanged`.
+        let inserted_snapshot = WorkflowSnapshot::with_nodes(vec![
+            PipelineNode::extract_audio_default(),
+            asr_node.clone(),
+            translate_node.clone(),
+        ]);
+        let mut insert_task = TaskRecord::new_from_preset(
+            "t-insert",
+            "clip.mp4",
+            &WorkflowPreset::builtin_presets()[0],
+        );
+        insert_task.workflow_snapshot = inserted_snapshot;
+        insert_task.status = TaskStatus::Completed;
+        db.create_task(&insert_task).unwrap();
+        insert_test_run(
+            &db,
+            "t-insert",
+            &asr_node,
+            NodeKind::Asr,
+            asr_hash.clone(),
+            NodeStatus::Completed,
+        );
+        insert_test_run(
+            &db,
+            "t-insert",
+            &translate_node,
+            NodeKind::LlmTransform,
+            translate_hash.clone(),
+            NodeStatus::Completed,
+        );
+        let inserted = runner
+            .inspect_run_preflight("t-insert", None, true)
+            .unwrap();
+        assert_eq!(inserted.invalidated_from, Some(0));
+        assert_eq!(
+            inserted.invalidation_reason,
+            Some(InvalidationReason::TopologyChanged)
+        );
+
+        // Deleting the trailing node leaves a harmless leftover run: invalidation at the end, not 0.
+        let deleted_snapshot = WorkflowSnapshot::with_nodes(vec![asr_node.clone()]);
+        let mut delete_task = TaskRecord::new_from_preset(
+            "t-delete",
+            "clip.mp4",
+            &WorkflowPreset::builtin_presets()[0],
+        );
+        delete_task.workflow_snapshot = deleted_snapshot;
+        delete_task.status = TaskStatus::Completed;
+        db.create_task(&delete_task).unwrap();
+        cache
+            .write_step_doc(
+                "t-delete",
+                &asr_node.id,
+                &SubtitleDocument::sample_two_cues(),
+            )
+            .unwrap();
+        insert_test_run(
+            &db,
+            "t-delete",
+            &asr_node,
+            NodeKind::Asr,
+            asr_hash,
+            NodeStatus::Completed,
+        );
+        insert_test_run(
+            &db,
+            "t-delete",
+            &translate_node,
+            NodeKind::LlmTransform,
+            translate_hash,
+            NodeStatus::Completed,
+        );
+        let deleted = runner
+            .inspect_run_preflight("t-delete", None, true)
+            .unwrap();
+        assert_eq!(deleted.invalidated_from, Some(1));
+        assert_eq!(
+            deleted.invalidation_reason,
+            Some(InvalidationReason::TopologyChanged)
+        );
+    }
+
+    #[test]
+    fn preflight_classifies_distinct_invalidation_reasons() {
+        let (db, cache, runner, _tmp) = test_runner_fixture();
+
+        // A configured fallback gives the ASR node a routing signature suffix.
+        let mut settings = db.load_settings().unwrap();
+        settings.asr_fallback_model_ref = Some("local:probe-model".to_string());
+        db.save_settings(&settings).unwrap();
+
+        let asr_node = PipelineNode::asr_default();
+        let intrinsic = compute_node_config_hash(&asr_node, None, None, "zh-CN", 0);
+        let sig = crate::pipeline::hash::compute_asr_routing_signature(&settings, None, None);
+        let expected_asr_hash = compute_node_config_hash_with_asr_routing(
+            &asr_node,
+            None,
+            None,
+            "zh-CN",
+            0,
+            sig.as_deref(),
+        );
+
+        // 1. Global ASR routing drift: same intrinsic prefix, different routing suffix.
+        make_single_node_task(
+            &db,
+            "t-reason-global",
+            asr_node.clone(),
+            None,
+            0,
+            TaskStatus::Completed,
+        );
+        insert_test_run(
+            &db,
+            "t-reason-global",
+            &asr_node,
+            NodeKind::Asr,
+            format!("{intrinsic}:stale-routing"),
+            NodeStatus::Completed,
+        );
+        let global = runner
+            .inspect_run_preflight("t-reason-global", None, true)
+            .unwrap();
+        assert_eq!(
+            global.invalidation_reason,
+            Some(InvalidationReason::GlobalAsrChanged)
+        );
+        assert_eq!(global.invalidated_from, Some(0));
+
+        // 2. Node config edit: a different intrinsic digest on the same node.
+        make_single_node_task(
+            &db,
+            "t-reason-node",
+            asr_node.clone(),
+            Some("ja"),
+            0,
+            TaskStatus::Completed,
+        );
+        let english_hash = compute_node_config_hash(&asr_node, None, Some("en"), "zh-CN", 0);
+        insert_test_run(
+            &db,
+            "t-reason-node",
+            &asr_node,
+            NodeKind::Asr,
+            english_hash,
+            NodeStatus::Completed,
+        );
+        let node_edit = runner
+            .inspect_run_preflight("t-reason-node", None, true)
+            .unwrap();
+        assert_eq!(
+            node_edit.invalidation_reason,
+            Some(InvalidationReason::NodeConfigChanged)
+        );
+
+        // 3. Task params edit: the selected audio track changed for extract_audio.
+        let extract_node = PipelineNode::extract_audio_default();
+        make_single_node_task(
+            &db,
+            "t-reason-params",
+            extract_node.clone(),
+            None,
+            1,
+            TaskStatus::Completed,
+        );
+        let track_zero_hash = compute_node_config_hash(&extract_node, None, None, "", 0);
+        insert_test_run(
+            &db,
+            "t-reason-params",
+            &extract_node,
+            NodeKind::ExtractAudio,
+            track_zero_hash,
+            NodeStatus::Completed,
+        );
+        let params = runner
+            .inspect_run_preflight("t-reason-params", None, true)
+            .unwrap();
+        assert_eq!(
+            params.invalidation_reason,
+            Some(InvalidationReason::TaskParamsChanged)
+        );
+
+        // 4. Cache artifact deleted while hash and status still match.
+        make_single_node_task(
+            &db,
+            "t-reason-cache",
+            asr_node.clone(),
+            None,
+            0,
+            TaskStatus::Completed,
+        );
+        insert_test_run(
+            &db,
+            "t-reason-cache",
+            &asr_node,
+            NodeKind::Asr,
+            expected_asr_hash.clone(),
+            NodeStatus::Completed,
+        );
+        let missing = runner
+            .inspect_run_preflight("t-reason-cache", None, true)
+            .unwrap();
+        assert_eq!(
+            missing.invalidation_reason,
+            Some(InvalidationReason::CacheMissing)
+        );
+
+        // 5. Prior run never completed (cancelled/failed row with a matching hash).
+        make_single_node_task(
+            &db,
+            "t-reason-incomplete",
+            asr_node.clone(),
+            None,
+            0,
+            TaskStatus::Completed,
+        );
+        insert_test_run(
+            &db,
+            "t-reason-incomplete",
+            &asr_node,
+            NodeKind::Asr,
+            intrinsic.clone(),
+            NodeStatus::Cancelled,
+        );
+        let incomplete = runner
+            .inspect_run_preflight("t-reason-incomplete", None, true)
+            .unwrap();
+        assert_eq!(
+            incomplete.invalidation_reason,
+            Some(InvalidationReason::PreviousRunIncomplete)
+        );
+
+        // 6. Topology change: the run occupying this node id has a different kind.
+        make_single_node_task(
+            &db,
+            "t-reason-topology",
+            asr_node.clone(),
+            None,
+            0,
+            TaskStatus::Completed,
+        );
+        insert_test_run(
+            &db,
+            "t-reason-topology",
+            &asr_node,
+            NodeKind::LlmTransform,
+            intrinsic.clone(),
+            NodeStatus::Completed,
+        );
+        let topology = runner
+            .inspect_run_preflight("t-reason-topology", None, true)
+            .unwrap();
+        assert_eq!(
+            topology.invalidation_reason,
+            Some(InvalidationReason::TopologyChanged)
+        );
+
+        // 7. A fully valid cache reports no reason at all.
+        make_single_node_task(
+            &db,
+            "t-reason-valid",
+            asr_node.clone(),
+            None,
+            0,
+            TaskStatus::Completed,
+        );
+        cache
+            .write_step_doc(
+                "t-reason-valid",
+                &asr_node.id,
+                &SubtitleDocument::sample_two_cues(),
+            )
+            .unwrap();
+        insert_test_run(
+            &db,
+            "t-reason-valid",
+            &asr_node,
+            NodeKind::Asr,
+            expected_asr_hash,
+            NodeStatus::Completed,
+        );
+        let valid = runner
+            .inspect_run_preflight("t-reason-valid", None, true)
+            .unwrap();
+        assert_eq!(valid.invalidated_from, None);
+        assert_eq!(valid.invalidation_reason, None);
+    }
+
+    #[test]
+    fn llm_telemetry_emitter_throttles_progress_and_emits_partial_cost() {
+        use crate::models::{Currency, ModelPricing, PriceState};
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink_captured = Arc::clone(&captured);
+        let emit: EventSink = Arc::new(move |ev| {
+            sink_captured.lock().unwrap().push(ev);
+        });
+        let pricing = PricingContext::new(AsrPricingMode::LocalFree).with_default_llm(
+            Some("m1".to_string()),
+            Some(ModelPricing {
+                input_per_million: 1.0,
+                cached_input_per_million: None,
+                output_per_million: 2.0,
+                currency: Currency::Usd,
+            }),
+            false,
+        );
+        let emitter = LlmTelemetryEmitter::new(
+            "t-progress".to_string(),
+            "translate".to_string(),
+            "Translate".to_string(),
+            None,
+            "m1".to_string(),
+            pricing,
+            Vec::new(),
+            emit,
+        );
+
+        let usage = |prompt_tokens: u64, completion_tokens: u64| TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens: None,
+            reasoning_tokens: None,
+        };
+
+        emitter.handle(NodeProgressUpdate {
+            progress: 0.25,
+            completed_batches: 1,
+            total_batches: 4,
+            accumulated_usage: Some(usage(1_000, 100)),
+        });
+        // Immediate follow-up inside the 400ms window is throttled.
+        emitter.handle(NodeProgressUpdate {
+            progress: 0.5,
+            completed_batches: 2,
+            total_batches: 4,
+            accumulated_usage: Some(usage(2_000, 200)),
+        });
+        // Final batch always passes the throttle.
+        emitter.handle(NodeProgressUpdate {
+            progress: 1.0,
+            completed_batches: 4,
+            total_batches: 4,
+            accumulated_usage: Some(usage(4_000, 400)),
+        });
+
+        let events = captured.lock().unwrap();
+        let progress_updates: Vec<(Option<u32>, Option<u32>, Option<TokenUsage>)> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                PipelineEvent::NodeProgress {
+                    completed_batches,
+                    total_batches,
+                    partial_usage,
+                    ..
+                } => Some((*completed_batches, *total_batches, partial_usage.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            progress_updates.len(),
+            2,
+            "intermediate update must be throttled"
+        );
+        assert_eq!(progress_updates[0].0, Some(1));
+        assert_eq!(progress_updates[0].1, Some(4));
+        assert_eq!(
+            progress_updates[0].2.as_ref().map(|u| u.prompt_tokens),
+            Some(1_000)
+        );
+        assert_eq!(progress_updates[1].0, Some(4));
+
+        let cost_updates: Vec<TaskCostSummary> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                PipelineEvent::CostUpdated { cost_summary, .. } => Some(cost_summary.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cost_updates.len(), 2);
+        let live_step = cost_updates[0].steps.last().unwrap();
+        assert_eq!(live_step.node_id, "translate");
+        assert!(matches!(live_step.price_state, PriceState::Actual));
+        assert!(live_step.actual_cost.unwrap_or(0.0) > 0.0);
     }
 }

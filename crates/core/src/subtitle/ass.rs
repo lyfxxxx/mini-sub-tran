@@ -342,7 +342,7 @@ mod tests {
         assert!(style.primary.background_color.is_some());
 
         let boxed_ass = serialize_ass(&doc, &style, 1280, 720);
-        assert!(boxed_ass.contains("&H59000000"));
+        assert!(boxed_ass.contains("&H38271811"));
         assert!(boxed_ass.contains(",3,"));
 
         style.bilingual_order = BilingualOrder::SourceTop;

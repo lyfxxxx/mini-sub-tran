@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  MousePointerClick,
   PanelRightClose,
   PanelRightOpen,
   Plus,
@@ -58,7 +59,7 @@ function translatePresetDescription(preset: WorkflowPreset): string {
 const selectedPresetId = ref<string>('preset-default');
 const draft = ref<WorkflowPreset | null>(null);
 const selectedNodeId = ref<string | null>(null);
-const dockOpen = ref(true);
+const dockOpen = ref(false);
 const saving = ref(false);
 const deleting = ref(false);
 const savedToast = ref(false);
@@ -93,6 +94,7 @@ function loadDraftFromPreset(preset: WorkflowPreset): void {
   selectedPresetId.value = preset.id;
   draft.value = cloneData(preset);
   selectedNodeId.value = null;
+  dockOpen.value = false;
   savedToast.value = false;
 }
 
@@ -168,6 +170,7 @@ function createBlankPreset(): void {
   selectedPresetId.value = newPreset.id;
   draft.value = newPreset;
   selectedNodeId.value = null;
+  dockOpen.value = false;
   savedToast.value = false;
 }
 
@@ -187,6 +190,7 @@ function duplicateCurrentPreset(): void {
   selectedPresetId.value = copy.id;
   draft.value = copy;
   selectedNodeId.value = null;
+  dockOpen.value = false;
   savedToast.value = false;
 }
 
@@ -634,9 +638,16 @@ async function deleteCurrentPreset(): Promise<void> {
           </div>
         </template>
 
-        <div v-if="!selectedNode" class="flex flex-col items-center justify-center gap-2 py-10 text-center">
-          <ChevronRight class="w-5 h-5 text-ink-muted" aria-hidden="true" />
-          <p class="text-xs text-ink-muted">{{ t('dock.toggleNodeParams') }}</p>
+        <div
+          v-if="!selectedNode"
+          data-testid="preset-dock-empty"
+          class="flex flex-col items-center justify-center gap-2.5 py-12 px-4 text-center"
+        >
+          <span class="w-10 h-10 rounded-[12px] border border-hairline bg-surface-muted inline-flex items-center justify-center text-ink-secondary">
+            <MousePointerClick class="w-5 h-5" aria-hidden="true" />
+          </span>
+          <p class="text-sm font-medium text-ink">{{ t('dock.emptyNodeTitle') }}</p>
+          <p class="text-xs text-ink-muted leading-relaxed max-w-[26ch]">{{ t('dock.emptyNodeHint') }}</p>
         </div>
 
         <div

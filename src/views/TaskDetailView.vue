@@ -290,6 +290,7 @@ async function handleResume(allowOverwrite = false): Promise<void> {
             :key="`proofread-${task.id}`"
             :cues="proofreadDoc?.doc.cues"
             :task-id="task.id"
+            :duration-ms="task.media_probe?.duration_ms ?? null"
             :language="proofreadDoc?.doc.language ?? task.source_language"
             :has-word-timestamps="proofreadDoc?.doc.has_word_timestamps ?? false"
             :is-manual="proofreadDoc?.is_manual ?? false"

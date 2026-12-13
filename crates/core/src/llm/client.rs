@@ -18,7 +18,7 @@ use std::error::Error as StdError;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -53,6 +53,48 @@ pub struct NodeExecutionTelemetry {
     pub batches: u32,
     pub retries: u32,
     pub duration_ms: u64,
+}
+
+/// Incremental batch progress emitted while an LLM or SmartSplit step is running.
+#[derive(Debug, Clone)]
+pub struct NodeProgressUpdate {
+    pub progress: f32,
+    pub completed_batches: u32,
+    pub total_batches: u32,
+    pub accumulated_usage: Option<TokenUsage>,
+}
+
+/// Shared, lock-protected progress state so concurrent batch completions advance monotonically.
+#[derive(Default)]
+struct TransformProgress {
+    usage: TokenUsage,
+    completed_batches: u32,
+    total_batches: u32,
+}
+
+/// Folds one finished batch into the shared state and forwards a coherent snapshot to `on_update`.
+fn publish_batch_progress(
+    shared: &Arc<Mutex<TransformProgress>>,
+    on_update: &(impl Fn(NodeProgressUpdate) + Send + Sync),
+    completed_before_pass: u32,
+    completed_in_pass: usize,
+    batch_usage: &TokenUsage,
+    progress: f32,
+) {
+    let update = {
+        let mut guard = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        accumulate_usage(&mut guard.usage, batch_usage);
+        guard.completed_batches = completed_before_pass.saturating_add(completed_in_pass as u32);
+        NodeProgressUpdate {
+            progress,
+            completed_batches: guard.completed_batches,
+            total_batches: guard.total_batches,
+            accumulated_usage: Some(guard.usage.clone()),
+        }
+    };
+    on_update(update);
 }
 
 /// OpenAI Chat Completions compatible LLM client with prompt-cache usage parsing,
@@ -309,13 +351,43 @@ impl LlmClient {
         cancel: CancellationToken,
         on_progress: impl Fn(f32) + Send + Sync,
     ) -> CoreResult<(SubtitleDocument, NodeExecutionTelemetry)> {
+        self.execute_transform_node_with_telemetry(
+            doc,
+            node,
+            global_context,
+            target_lang,
+            cancel,
+            |update| on_progress(update.progress),
+        )
+        .await
+    }
+
+    /// Same as [`Self::execute_transform_node`] but also reports per-batch token telemetry.
+    ///
+    /// `completed_batches` advances monotonically across both reflection passes and
+    /// `total_batches` covers every logical batch of both passes, so the UI never sees progress
+    /// jump back when pass 2 starts.
+    pub async fn execute_transform_node_with_telemetry(
+        &self,
+        doc: &SubtitleDocument,
+        node: &LlmNodeConfig,
+        global_context: Option<&str>,
+        target_lang: &str,
+        cancel: CancellationToken,
+        on_update: impl Fn(NodeProgressUpdate) + Send + Sync,
+    ) -> CoreResult<(SubtitleDocument, NodeExecutionTelemetry)> {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
 
         let started = Instant::now();
         if doc.cues.is_empty() {
-            on_progress(1.0);
+            on_update(NodeProgressUpdate {
+                progress: 1.0,
+                completed_batches: 0,
+                total_batches: 0,
+                accumulated_usage: Some(TokenUsage::default()),
+            });
             return Ok((
                 doc.clone(),
                 NodeExecutionTelemetry {
@@ -331,6 +403,7 @@ impl LlmClient {
         let batch_size = node.batch_size.max(1) as usize;
         let concurrency = node.concurrency.max(1) as usize;
         let semaphore = Arc::new(Semaphore::new(concurrency));
+        let shared = Arc::new(Mutex::new(TransformProgress::default()));
 
         let pass_weight = match node.strategy {
             ExecutionStrategy::SinglePass => 1.0_f32,
@@ -353,7 +426,10 @@ impl LlmClient {
                 &semaphore,
                 None,
                 &cancel,
-                |p| on_progress((p * pass_weight).min(0.99)),
+                &shared,
+                0,
+                |p| (p * pass_weight).min(0.99),
+                &on_update,
             )
             .await?;
 
@@ -364,6 +440,12 @@ impl LlmClient {
         let final_map = match node.strategy {
             ExecutionStrategy::SinglePass => draft_map,
             ExecutionStrategy::TwoPassReflection => {
+                let pass1_completed = {
+                    let guard = shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.completed_batches
+                };
                 // Build intermediate cues carrying Pass 1 drafts in target/context hints for Pass 2 continuity.
                 let (refined_map, pass2_usage, pass2_batches, pass2_retries) = self
                     .run_transform_pass(
@@ -376,7 +458,10 @@ impl LlmClient {
                         &semaphore,
                         Some(&draft_map),
                         &cancel,
-                        |p| on_progress((0.5 + p * 0.5).min(0.99)),
+                        &shared,
+                        pass1_completed,
+                        |p| (0.5 + p * 0.5).min(0.99),
+                        &on_update,
                     )
                     .await?;
 
@@ -405,7 +490,17 @@ impl LlmClient {
             }
         }
 
-        on_progress(1.0);
+        {
+            let guard = shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            on_update(NodeProgressUpdate {
+                progress: 1.0,
+                completed_batches: guard.completed_batches,
+                total_batches: guard.total_batches,
+                accumulated_usage: Some(guard.usage.clone()),
+            });
+        }
 
         Ok((
             updated_doc,
@@ -431,7 +526,10 @@ impl LlmClient {
         semaphore: &Arc<Semaphore>,
         draft_texts: Option<&HashMap<u32, String>>,
         cancel: &CancellationToken,
-        on_pass_progress: impl Fn(f32) + Send + Sync,
+        shared: &Arc<Mutex<TransformProgress>>,
+        completed_before_pass: u32,
+        progress_map: impl Fn(f32) -> f32 + Send + Sync,
+        on_update: &(impl Fn(NodeProgressUpdate) + Send + Sync),
     ) -> CoreResult<(HashMap<u32, String>, TokenUsage, u32, u32)> {
         let second_column = match (draft_texts, node.io_mode) {
             (Some(drafts), _) => WindowSecondColumn::Drafts(drafts),
@@ -440,6 +538,16 @@ impl LlmClient {
         };
         let windows = build_batch_windows(cues, second_column, batch_size, MAX_BATCH_TEXT_TOKENS);
         let logical_count = windows.len().max(1);
+        // Register this pass' logical batches up front so `total_batches` already covers both
+        // reflection passes and the UI can show a stable denominator from the first update.
+        {
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.total_batches = guard
+                .total_batches
+                .saturating_add(u32::try_from(logical_count).unwrap_or(u32::MAX));
+        }
         let completed = AtomicUsize::new(0);
 
         let mut combined_map = HashMap::with_capacity(cues.len());
@@ -478,7 +586,14 @@ impl LlmClient {
             total_batches += batches;
             total_retries += retries;
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-            on_pass_progress((done as f32) / (logical_count as f32));
+            publish_batch_progress(
+                shared,
+                on_update,
+                completed_before_pass,
+                done,
+                &usage,
+                progress_map((done as f32) / (logical_count as f32)),
+            );
             remaining = &windows[1..];
         }
 
@@ -489,27 +604,19 @@ impl LlmClient {
             let prev_context = cues[prev_start..*start].to_vec();
             let sem = Arc::clone(semaphore);
             let cancel_ref = cancel;
-            let on_prog_ref = &on_pass_progress;
-            let completed_ref = &completed;
 
             futures.push(async move {
-                let res = self
-                    .execute_batch_recursive(
-                        batch_cues,
-                        &prev_context,
-                        node,
-                        global_context,
-                        target_lang,
-                        draft_texts,
-                        &sem,
-                        cancel_ref,
-                    )
-                    .await;
-                if res.is_ok() {
-                    let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                    on_prog_ref((done as f32) / (logical_count as f32));
-                }
-                res
+                self.execute_batch_recursive(
+                    batch_cues,
+                    &prev_context,
+                    node,
+                    global_context,
+                    target_lang,
+                    draft_texts,
+                    &sem,
+                    cancel_ref,
+                )
+                .await
             });
         }
 
@@ -523,6 +630,15 @@ impl LlmClient {
             accumulate_usage(&mut total_usage, &usage);
             total_batches += batches;
             total_retries += retries;
+            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            publish_batch_progress(
+                shared,
+                on_update,
+                completed_before_pass,
+                done,
+                &usage,
+                progress_map((done as f32) / (logical_count as f32)),
+            );
         }
 
         Ok((combined_map, total_usage, total_batches, total_retries))

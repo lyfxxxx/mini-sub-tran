@@ -360,10 +360,9 @@ describe('Phase 3 Task 3 UI component gates', () => {
     resolvePendingCost(realEstimate);
     await flushPromises();
 
+    expect(wrapper.find('[data-testid="new-task-empty-state"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="new-task-cost-summary"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="cost-total-range"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="new-task-cost-summary"]').text()).toContain(
-      useI18n().t('cost.noData'),
-    );
   });
 
   it('regression 2: TargetLanguageSelector emits empty string on blank custom selection or clear', async () => {
@@ -644,7 +643,9 @@ describe('Phase 3 Task 3 UI component gates', () => {
     expect(enlargedFontPx).toBeGreaterThan(initialFontPx);
 
     // Switch preview cue -> re-extracts frame at cue 2 midpoint
-    await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+    await wrapper.get('[data-testid="preview-cue-picker"]').trigger('click');
+    await nextTick();
+    await wrapper.get('[data-testid="preview-cue-option-2"]').trigger('click');
     await flushPromises();
     expect(extractSpy).toHaveBeenLastCalledWith('task-1', 5900);
 
@@ -1008,6 +1009,7 @@ describe('Phase 3 Task 3 UI component gates', () => {
       node_runs: [],
       has_manual_proofread_edits: false,
       invalidated_from: 0,
+      invalidation_reason: null,
     };
 
     setApiClient({
@@ -1100,6 +1102,9 @@ describe('Phase 3 Task 3 UI component gates', () => {
       step_index: 1,
       status: 'running',
       progress: 0.45,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: null,
     });
@@ -1115,6 +1120,9 @@ describe('Phase 3 Task 3 UI component gates', () => {
       step_index: 1,
       status: 'failed',
       progress: null,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: { error_code: 'ffmpeg_failed', params: { detail: 'stream decode error' } },
     });
@@ -2911,6 +2919,14 @@ describe('Readiness review fixes: asset state, model switching and primary-butto
     const wrapper = mount(NewTaskView);
     await flushPromises();
 
+    const fileInput = wrapper.get('[data-testid="media-file-input"]');
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [new File(['sample'], 'override_demo.mp4', { type: 'video/mp4' })],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
+    await flushPromises();
+
     const preview = wrapper.get('[data-testid="preview-node-asr"]');
     expect(preview.text()).toContain(useI18n().t('newTask.asrRouteNodeOverride'));
     expect(preview.text()).toContain(configStore.asrProviders[0].name);
@@ -2958,6 +2974,7 @@ describe('Motion system Task 3: shell, sidebar, and new-task micro-interactions'
       {
         id: 'run-1',
         title: 'running.mp4',
+        source_media_path: '/mock/media/running.mp4',
         status: 'running',
         target_language: 'zh-CN',
         source_language: 'en',
@@ -2969,6 +2986,7 @@ describe('Motion system Task 3: shell, sidebar, and new-task micro-interactions'
       {
         id: 'done-1',
         title: 'done.mp4',
+        source_media_path: '/mock/media/done.mp4',
         status: 'completed',
         target_language: 'zh-CN',
         source_language: 'en',
@@ -3058,6 +3076,9 @@ describe('Motion system Task 4: detail stage, dock, pipeline choreography, zero-
       step_index: 1,
       status: 'completed',
       progress: 1,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: null,
     });
@@ -3079,6 +3100,9 @@ describe('Motion system Task 4: detail stage, dock, pipeline choreography, zero-
       step_index: 2,
       status: 'running',
       progress: 0.2,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: null,
     });
@@ -3293,7 +3317,9 @@ describe('Motion system review fixes: template integrity and layer choreography'
     await flushPromises();
 
     const firstSrc = wrapper.get('[data-testid="preview-frame-img"]').attributes('src');
-    await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+    await wrapper.get('[data-testid="preview-cue-picker"]').trigger('click');
+    await nextTick();
+    await wrapper.get('[data-testid="preview-cue-option-2"]').trigger('click');
     await flushPromises();
     await new Promise((resolve) => setTimeout(resolve, 40));
 
@@ -3432,7 +3458,9 @@ describe('Motion system review fixes: frame teardown timing', () => {
       const teardownArmed = () =>
         timeoutSpy.mock.calls.some((call) => call[1] === 160);
 
-      await wrapper.get('[data-testid="preview-cue-select"]').setValue('2');
+      await wrapper.get('[data-testid="preview-cue-picker"]').trigger('click');
+      await nextTick();
+      await wrapper.get('[data-testid="preview-cue-option-2"]').trigger('click');
 
       // Wait for the swap: the outgoing layer is mounted but the fade has not started yet.
       for (let i = 0; i < 40 && fadingCount() === 0; i += 1) {

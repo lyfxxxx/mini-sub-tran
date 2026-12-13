@@ -13,7 +13,8 @@
     "enabled": "已启用",
     "disabled": "已停用",
     "optional": "可选",
-    "loading": "加载中..."
+    "loading": "加载中...",
+    "done": "完成"
   },
   "nav": {
     "newTask": "新建任务",
@@ -26,7 +27,24 @@
     "batchGroup": "批量任务 ({count})",
     "collapse": "收起",
     "expand": "展开",
-    "toggleTheme": "切换浅色 / 深色"
+    "toggleTheme": "切换浅色 / 深色",
+    "manageHistory": "批量管理",
+    "selectAll": "全选",
+    "clearSelection": "清空选择",
+    "selectedCount": "已选 {count} 项",
+    "deleteSelected": "删除 ({count})",
+    "revealSourceMedia": "在文件管理器中显示原文件",
+    "deleteTask": "删除任务",
+    "deleteModal": {
+      "singleTitle": "确定移除任务「{title}」？",
+      "batchTitle": "确定移除选中的 {count} 个任务？",
+      "safeNotice": "仅移除历史记录与本地临时缓存，不会删除原始音视频文件及已导出的字幕/合成视频。",
+      "runningWarning": "其中包含正在运行的任务，确认后将立即中止当前处理再清理记录。",
+      "confirm": "确认移除",
+      "deleting": "移除中...",
+      "deleted": "已移除 {count} 个任务",
+      "deletedWithFreed": "已移除 {count} 个任务，释放 {size} 缓存"
+    }
   },
   "readiness": {
     "dimensions": {
@@ -194,7 +212,15 @@
     "asrRouteLanguage": "{lang} 路由",
     "asrRouteDegraded": "路由失效已降级",
     "asrRouteProbePending": "AUTO 待探测",
-    "asrRouteFallback": "兜底模型"
+    "asrRouteFallback": "兜底模型",
+    "defaultsSummary": "默认模板：{preset} · 目标：{target} · {asr}",
+    "scopeAllFiles": "全部文件统一配置",
+    "scopeEditingFile": "独立配置：{file}",
+    "fileCustomizedBadge": "已独立配置",
+    "syncConfigToAll": "同步至全部文件",
+    "resetFileOverride": "恢复跟随默认",
+    "estimatedEta": "预计 {eta}",
+    "activeFileSubtotal": "当前文件：{cost}"
   },
   "batch": {
     "title": "批量任务队列",
@@ -322,6 +348,30 @@
         "degradedFallback": "降级回退",
         "defaultFallback": "兜底模型"
       }
+    },
+    "invalidation": {
+      "cacheHit": "复用缓存",
+      "willRerun": "将重跑",
+      "rerunAffected": "重跑受影响步骤",
+      "reasons": {
+        "node_config_changed": "从「{step}」起检测到节点参数或启用状态变更，点击续跑/重跑时仅重算受影响节点。",
+        "global_asr_changed": "全局 ASR 路由配置已变更，当前仍完整保留历史识别与后续产出，重跑将从「{step}」生效最新路由。",
+        "task_params_changed": "任务媒体参数或源音轨选择已变化，继续运行将从「{step}」重新提取。",
+        "topology_changed": "工作流节点增删或顺序调整生效于「{step}」，重跑将刷新下游步骤。",
+        "cache_missing": "本地缓存文件缺失，当前仍展示已保存结果；如需重新生成，请从「{step}」重跑。",
+        "previous_run_incomplete": "上次运行在「{step}」处未完成，继续运行将从此处接续。"
+      }
+    },
+    "durationBar": {
+      "title": "各阶段耗时分布",
+      "estimatedTag": "含预估",
+      "totalActual": "总计 {duration}",
+      "totalEstimated": "预计总耗时 {duration}"
+    },
+    "liveTelemetry": {
+      "elapsed": "已运行 {time}",
+      "etaRemaining": "剩余约 {eta}",
+      "batchProgress": "批次 {completed}/{total}"
     }
   },
   "proofread": {
@@ -365,7 +415,9 @@
     "qualityShortCps": "语速",
     "qualityShortLeak": "泄漏",
     "qualityShortScript": "译文",
-    "shortcutsHint": "⌘/Ctrl+S 保存 · ⌘/Ctrl+F 搜索 · Alt+↑/↓ 跳转告警 · Enter 下一条"
+    "shortcutsHint": "⌘/Ctrl+S 保存 · ⌘/Ctrl+F 搜索 · Alt+↑/↓ 跳转告警 · Enter 下一条",
+    "prevIssue": "上一条需关注字幕",
+    "nextIssue": "下一条需关注字幕"
   },
   "styleExport": {
     "title": "字幕样式预览与导出",
@@ -429,6 +481,13 @@
     "liveSyncBadge": "实时样式叠加",
     "prevCue": "上一句",
     "nextCue": "下一句",
+    "searchCuePlaceholder": "按 #编号、时间码或文本搜索全部字幕...",
+    "cuePickerCount": "已显示 {shown} / 共 {total} 条",
+    "cuePickerEmpty": "没有匹配的字幕条目",
+    "cuePickerLoadMore": "加载更多（剩余 {remaining} 条）",
+    "presetCardsTitle": "样式预设画廊",
+    "presetPreviewPrimary": "双语字幕",
+    "presetPreviewSecondary": "Subtitle",
     "originalRatioBadge": "原视频 {ratio} · {width}×{height}",
     "selectFormatTitle": "选择导出格式",
     "equalPeerHint": "5 种格式平级单选，右侧主按钮随选择动态切换",
@@ -769,7 +828,40 @@
     "wcagBtnBadge": "按钮对比度",
     "wcagTextBadge": "文字对比度",
     "decreaseConcurrency": "减少并发数",
-    "increaseConcurrency": "增加并发数"
+    "increaseConcurrency": "增加并发数",
+    "currencySection": "显示币种与实时汇率",
+    "displayCurrency": "费用显示币种",
+    "displayCurrencyHint": "当模型计价币种与显示币种不同时，自动按汇率折算并括号保留原币种金额",
+    "displayCurrencyAuto": "跟随界面语言（当前：{currency}）",
+    "exchangeRatesLabel": "参考汇率（基准 1 USD）",
+    "exchangeRatesHint": "数据源自公开汇率接口，离线时回退内置参考汇率",
+    "refreshRates": "立即刷新",
+    "refreshingRates": "刷新中...",
+    "ratesRefreshed": "实时汇率已更新",
+    "ratesRefreshFallback": "暂时无法连接在线汇率服务，已使用内置参考汇率",
+    "rateSourceLive": "实时汇率",
+    "rateSourceFallback": "内置回退",
+    "rateSourceManual": "手动锁定",
+    "ratesUpdatedAt": "更新于 {time}",
+    "manualRatesToggle": "手动指定汇率",
+    "manualRatesHint": "开启后将使用下方填写的固定汇率覆盖在线行情",
+    "manualRateFormula": "1 USD = {currency}",
+    "resetManualRates": "恢复在线汇率"
+  },
+  "currency": {
+    "names": {
+      "usd": "美元",
+      "cny": "人民币",
+      "eur": "欧元",
+      "jpy": "日元",
+      "gbp": "英镑",
+      "hkd": "港元",
+      "twd": "新台币",
+      "krw": "韩元",
+      "cad": "加元",
+      "aud": "澳元",
+      "sgd": "新加坡元"
+    }
   },
   "workflow": {
     "preset": {
@@ -808,8 +900,11 @@
     "template": {
       "classic": "经典白字黑描边",
       "cinema": "电影黄白双色",
-      "boxed": "半透明黑底框",
-      "minimal": "极简纯字"
+      "boxed": "播客暗底框",
+      "minimal": "极简清晰",
+      "broadcast": "新闻高对比",
+      "bilingual_study": "双语学习",
+      "vertical_short": "竖屏短视频"
     }
   },
   "errors": {
@@ -835,7 +930,9 @@
     "expand": "展开",
     "collapse": "收起",
     "resizerTitle": "左右拖动调节右栏宽度，双击恢复默认",
-    "resetWidthToast": "已恢复默认宽度"
+    "resetWidthToast": "已恢复默认宽度",
+    "emptyNodeTitle": "从左侧选择流程节点",
+    "emptyNodeHint": "点击任意阶段节点即可在此查看或调整模型、提示词与参数设置。"
   },
   "asr": {
     "engine": {
@@ -1032,5 +1129,14 @@
         "working": "删除中…"
       }
     }
+  },
+  "timeline": {
+    "trackAriaLabel": "字幕时间轴导航器",
+    "jumpPlaceholder": "#编号 或 MM:SS",
+    "jumpAriaLabel": "输入 #编号、MM:SS、HH:MM:SS 或秒数快速跳转",
+    "jumpAction": "跳转",
+    "prevCue": "上一条字幕",
+    "nextCue": "下一条字幕",
+    "cuePosition": "#{id} · {time}"
   }
 }

@@ -1,6 +1,6 @@
 use super::align::extract_json_value;
 use super::client::{
-    accumulate_usage, LlmClient, NodeExecutionTelemetry, WARMUP_MIN_BATCHES,
+    accumulate_usage, LlmClient, NodeExecutionTelemetry, NodeProgressUpdate, WARMUP_MIN_BATCHES,
     WARMUP_MIN_SYSTEM_PREFIX_BYTES,
 };
 use super::prompt::{append_global_context_block, interpolate_prompt_template, ChatMessage};
@@ -14,7 +14,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -77,6 +77,35 @@ pub async fn run_smart_split(
     SmartSplitOutcome,
     Option<NodeExecutionTelemetry>,
 )> {
+    run_smart_split_with_telemetry(
+        doc,
+        node,
+        client,
+        global_context,
+        target_lang,
+        cache_dir,
+        cancel,
+        |update| on_progress(update.progress),
+    )
+    .await
+}
+
+/// Same as [`run_smart_split`] but also reports per-batch token and batch-count telemetry.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_smart_split_with_telemetry(
+    doc: &SubtitleDocument,
+    node: &LlmNodeConfig,
+    client: &LlmClient,
+    global_context: Option<&str>,
+    target_lang: &str,
+    cache_dir: Option<&Path>,
+    cancel: CancellationToken,
+    on_update: impl Fn(NodeProgressUpdate) + Send + Sync,
+) -> CoreResult<(
+    SubtitleDocument,
+    SmartSplitOutcome,
+    Option<NodeExecutionTelemetry>,
+)> {
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
@@ -87,7 +116,12 @@ pub async fn run_smart_split(
             .iter()
             .all(|c| c.words.as_ref().is_some_and(|w| !w.is_empty()));
     if !doc.has_word_timestamps || !all_cues_have_words {
-        on_progress(1.0);
+        on_update(NodeProgressUpdate {
+            progress: 1.0,
+            completed_batches: 0,
+            total_batches: 0,
+            accumulated_usage: Some(TokenUsage::default()),
+        });
         return Ok((
             doc.clone(),
             SmartSplitOutcome::SkippedNoWordTimestamps,
@@ -104,7 +138,12 @@ pub async fn run_smart_split(
         .collect();
 
     if flat_words.is_empty() {
-        on_progress(1.0);
+        on_update(NodeProgressUpdate {
+            progress: 1.0,
+            completed_batches: 0,
+            total_batches: 0,
+            accumulated_usage: Some(TokenUsage::default()),
+        });
         return Ok((
             doc.clone(),
             SmartSplitOutcome::SkippedNoWordTimestamps,
@@ -132,12 +171,32 @@ pub async fn run_smart_split(
     let mut total_usage = TokenUsage::default();
     let mut executed_batches = 0u32;
     let mut total_retries = 0u32;
+    let completed = AtomicUsize::new(0);
+    let shared_usage = Arc::new(Mutex::new(TokenUsage::default()));
+
+    // Reports one settled batch (or cache hit) with the accumulated usage snapshot so far.
+    let emit = |done: usize, usage_delta: Option<&TokenUsage>, progress: f32| {
+        let update = {
+            let mut guard = shared_usage
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(delta) = usage_delta {
+                accumulate_usage(&mut guard, delta);
+            }
+            NodeProgressUpdate {
+                progress,
+                completed_batches: u32::try_from(done).unwrap_or(u32::MAX),
+                total_batches: u32::try_from(total_llm_batches).unwrap_or(u32::MAX),
+                accumulated_usage: Some(guard.clone()),
+            }
+        };
+        on_update(update);
+    };
 
     if total_llm_batches > 0 {
         let cache = SplitBatchCache::new(cache_dir);
         let concurrency = node.concurrency.max(1) as usize;
         let semaphore = Arc::new(Semaphore::new(concurrency));
-        let completed = AtomicUsize::new(0);
 
         // Cache hits are settled up front so warm-up only ever governs real requests.
         let mut pending: Vec<usize> = Vec::with_capacity(total_llm_batches);
@@ -151,7 +210,11 @@ pub async fn run_smart_split(
                 if let Ok(cues) = map_counts_to_word_cues(words, &counts, 1, max_line_chars) {
                     outputs[idx] = cues;
                     let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    on_progress(((done as f32) / (total_llm_batches as f32)).min(0.99));
+                    emit(
+                        done,
+                        None,
+                        ((done as f32) / (total_llm_batches as f32)).min(0.99),
+                    );
                     continue;
                 }
             }
@@ -185,7 +248,11 @@ pub async fn run_smart_split(
             executed_batches += batches;
             total_retries += retries;
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-            on_progress(((done as f32) / (total_llm_batches as f32)).min(0.99));
+            emit(
+                done,
+                Some(&usage),
+                ((done as f32) / (total_llm_batches as f32)).min(0.99),
+            );
         }
 
         let mut futures = FuturesUnordered::new();
@@ -198,8 +265,6 @@ pub async fn run_smart_split(
             let cache_key_for_task = cache.key(client.model_id(), &system_prompt, words);
             let prompt_ref = &system_prompt;
             let cancel_ref = &cancel;
-            let progress_ref = &on_progress;
-            let completed_ref = &completed;
 
             futures.push(async move {
                 let _permit = sem
@@ -218,8 +283,6 @@ pub async fn run_smart_split(
                 .await;
                 if let Ok((cues, _, _, _)) = &res {
                     store_split_cache(&cache_for_task, &cache_key_for_task, cues);
-                    let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                    progress_ref(((done as f32) / (total_llm_batches as f32)).min(0.99));
                 }
                 let (cues, usage, batches, retries) = res?;
                 Ok::<_, CoreError>((idx, cues, usage, batches, retries))
@@ -236,6 +299,12 @@ pub async fn run_smart_split(
             accumulate_usage(&mut total_usage, &usage);
             executed_batches += batches;
             total_retries += retries;
+            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            emit(
+                done,
+                Some(&usage),
+                ((done as f32) / (total_llm_batches as f32)).min(0.99),
+            );
         }
     }
 
@@ -250,7 +319,12 @@ pub async fn run_smart_split(
         cue.id = (idx + 1) as u32;
     }
 
-    on_progress(1.0);
+    on_update(NodeProgressUpdate {
+        progress: 1.0,
+        completed_batches: u32::try_from(completed.load(Ordering::Relaxed)).unwrap_or(u32::MAX),
+        total_batches: u32::try_from(total_llm_batches).unwrap_or(u32::MAX),
+        accumulated_usage: Some(total_usage.clone()),
+    });
 
     let new_doc = SubtitleDocument {
         cues: all_cues,

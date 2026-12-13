@@ -2,10 +2,12 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   BookmarkPlus,
+  ChevronDown,
   Download,
   Image as ImageIcon,
   Layers,
   RefreshCw,
+  Search,
   Sparkles,
 } from 'lucide-vue-next';
 import { apiClient } from '@/api/client';
@@ -19,19 +21,23 @@ import type {
   TrackStyle,
 } from '@/bindings';
 import ResizableRightDock from '@/components/ResizableRightDock.vue';
+import SubtitleTimelineNavigator from '@/components/SubtitleTimelineNavigator.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
+import { useEscapeToClose } from '@/composables/useEscapeToClose';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { useTaskStore } from '@/stores/useTaskStore';
 import { formatCueTimestamp, formatEncoderLabel } from '@/utils/format';
+import { formatTimelineHms } from '@/utils/timeline';
 import { cloneData, generateClientId } from '@/utils/workflow';
 
 const DEFAULT_PREVIEW_SCALE = 0.48;
 const MIN_PREVIEW_SCALE = 0.25;
 const DEFAULT_VIDEO_WIDTH = 1920;
 const DEFAULT_VIDEO_HEIGHT = 1080;
-const MAX_CUE_OPTIONS = 200;
+const FRAME_SCRUB_DEBOUNCE_MS = 180;
+const CUE_PICKER_PAGE_SIZE = 100;
 
 type ExportFormatId = 'srt' | 'ass' | 'soft_sub_mkv' | 'soft_sub_mp4' | 'hard_sub_mp4';
 type TrackMode = 'both' | 'primary' | 'secondary';
@@ -130,6 +136,13 @@ const precisePreviewUrl = ref<string | null>(null);
 const loadingFrame = ref(false);
 const renderingPrecise = ref(false);
 
+const cuePickerOpen = ref(false);
+const cueSearchQuery = ref('');
+const cuePickerLimit = ref(CUE_PICKER_PAGE_SIZE);
+const highlightedPickerIndex = ref(0);
+const cuePickerRef = ref<HTMLElement | null>(null);
+const cueSearchInputRef = ref<HTMLInputElement | null>(null);
+
 const exporting = ref(false);
 const exportedNotice = ref<string | null>(null);
 const selectedFormat = ref<ExportFormatId>('ass');
@@ -214,6 +227,12 @@ onActivated(() => {
 onBeforeUnmount(() => {
   stageResizeObserver?.disconnect();
   stageResizeObserver = null;
+  cancelPendingFrameDebounce();
+  ++frameLoadSeq;
+  ++preciseLoadSeq;
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('pointerdown', onDocumentPointerDown);
+  }
   teardownPreviousFrame();
 });
 
@@ -304,7 +323,24 @@ const canvasStyle = computed<Record<string, string>>(() => ({
 
 let frameLoadSeq = 0;
 let preciseLoadSeq = 0;
+let frameDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let nextCueFrameMode: 'immediate' | 'debounce' | 'skip' = 'immediate';
 let initializedTaskId: string | null = null;
+
+function cancelPendingFrameDebounce(): void {
+  if (frameDebounceTimer !== null) {
+    clearTimeout(frameDebounceTimer);
+    frameDebounceTimer = null;
+  }
+}
+
+function scheduleDebouncedFrameLoad(): void {
+  cancelPendingFrameDebounce();
+  frameDebounceTimer = setTimeout(() => {
+    frameDebounceTimer = null;
+    void loadRawFrame();
+  }, FRAME_SCRUB_DEBOUNCE_MS);
+}
 
 onMounted(async () => {
   const tasks: Promise<unknown>[] = [];
@@ -371,23 +407,40 @@ watch(
   { immediate: true },
 );
 
-const cueSelectOptions = computed(() => {
+const filteredPickerCues = computed<SubtitleCue[]>(() => {
   const cues = effectiveCues.value;
-  if (cues.length <= MAX_CUE_OPTIONS) {
+  const q = cueSearchQuery.value.trim().toLowerCase();
+  if (!q) {
     return cues;
   }
-  const head = cues.slice(0, MAX_CUE_OPTIONS);
-  if (
-    selectedCueId.value !== null &&
-    !head.some((c) => c.id === selectedCueId.value)
-  ) {
-    const selected = cues.find((c) => c.id === selectedCueId.value);
-    if (selected) {
-      return [...head, selected];
+  return cues.filter((cue) => {
+    if (`#${cue.id}`.includes(q) || String(cue.id) === q) {
+      return true;
     }
-  }
-  return head;
+    if (
+      formatCueTimestamp(cue.start_ms).toLowerCase().includes(q) ||
+      formatTimelineHms(cue.start_ms).toLowerCase().includes(q)
+    ) {
+      return true;
+    }
+    if (cue.source_text.toLowerCase().includes(q)) {
+      return true;
+    }
+    return (cue.target_text ?? '').toLowerCase().includes(q);
+  });
 });
+
+const visiblePickerCues = computed<SubtitleCue[]>(() =>
+  filteredPickerCues.value.slice(0, cuePickerLimit.value),
+);
+
+const hasMorePickerCues = computed(
+  () => visiblePickerCues.value.length < filteredPickerCues.value.length,
+);
+
+const remainingPickerCues = computed(() =>
+  Math.max(0, filteredPickerCues.value.length - visiblePickerCues.value.length),
+);
 
 const selectedCue = computed<SubtitleCue | null>(() => {
   if (!effectiveCues.value.length) {
@@ -418,31 +471,189 @@ const selectedCueTimecode = computed(() => {
   return `${formatCueTimestamp(cue.start_ms)} → ${formatCueTimestamp(cue.end_ms)}`;
 });
 
+const selectedCuePickerLabel = computed(() => {
+  const cue = selectedCue.value;
+  if (!cue) {
+    return t('styleExport.noPreviewCue');
+  }
+  const snippet = (cue.target_text?.trim() || cue.source_text.trim()).replace(/\s+/g, ' ');
+  return `#${cue.id} · ${formatCueTimestamp(cue.start_ms)} · ${snippet}`;
+});
+
 const selectedCueIndex = computed(() => {
-  const options = cueSelectOptions.value;
-  if (!options.length) {
+  const cues = effectiveCues.value;
+  if (!cues.length) {
     return -1;
   }
-  const index = options.findIndex((cue) => cue.id === selectedCueId.value);
+  const index = cues.findIndex((cue) => cue.id === selectedCueId.value);
   return index >= 0 ? index : 0;
 });
 
-const canStepPrev = computed(() => selectedCueIndex.value > 0);
-const canStepNext = computed(
-  () => selectedCueIndex.value >= 0 && selectedCueIndex.value < cueSelectOptions.value.length - 1,
+function closeCuePicker(): void {
+  cuePickerOpen.value = false;
+}
+
+function toggleCuePicker(): void {
+  if (cuePickerOpen.value) {
+    closeCuePicker();
+    return;
+  }
+  cueSearchQuery.value = '';
+  cuePickerLimit.value = CUE_PICKER_PAGE_SIZE;
+  cuePickerOpen.value = true;
+  const idx = filteredPickerCues.value.findIndex((cue) => cue.id === selectedCueId.value);
+  if (idx >= CUE_PICKER_PAGE_SIZE) {
+    cuePickerLimit.value = Math.ceil((idx + 1) / CUE_PICKER_PAGE_SIZE) * CUE_PICKER_PAGE_SIZE;
+  }
+  highlightedPickerIndex.value = idx >= 0 ? idx : 0;
+  void nextTick(() => {
+    cueSearchInputRef.value?.focus();
+  });
+}
+
+function selectCueFromPicker(cueId: number): void {
+  closeCuePicker();
+  cancelPendingFrameDebounce();
+  if (selectedCueId.value === cueId) {
+    void loadRawFrame();
+    return;
+  }
+  nextCueFrameMode = 'immediate';
+  selectedCueId.value = cueId;
+}
+
+function loadMorePickerCues(): void {
+  cuePickerLimit.value += CUE_PICKER_PAGE_SIZE;
+}
+
+function onPickerListScroll(event: Event): void {
+  const el = event.target as HTMLElement | null;
+  if (!el || !hasMorePickerCues.value) {
+    return;
+  }
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 40) {
+    loadMorePickerCues();
+  }
+}
+
+/** Keeps the keyboard-highlighted cue option visible without scrolling the whole panel (P2-9). */
+function scrollHighlightedPickerIntoView(): void {
+  const list = visiblePickerCues.value;
+  const targetCue = list[highlightedPickerIndex.value];
+  if (!targetCue) {
+    return;
+  }
+  void nextTick(() => {
+    cuePickerRef.value
+      ?.querySelector<HTMLElement>(`[data-testid="preview-cue-option-${targetCue.id}"]`)
+      ?.scrollIntoView?.({ block: 'nearest' });
+  });
+}
+
+function onPickerSearchKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeCuePicker();
+    return;
+  }
+  const list = visiblePickerCues.value;
+  if (list.length === 0) {
+    return;
+  }
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    highlightedPickerIndex.value = Math.min(list.length - 1, highlightedPickerIndex.value + 1);
+    scrollHighlightedPickerIntoView();
+    return;
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    highlightedPickerIndex.value = Math.max(0, highlightedPickerIndex.value - 1);
+    scrollHighlightedPickerIntoView();
+    return;
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    const chosen = list[highlightedPickerIndex.value] ?? list[0];
+    if (chosen) {
+      selectCueFromPicker(chosen.id);
+    }
+  }
+}
+
+function onDocumentPointerDown(event: PointerEvent): void {
+  if (!cuePickerOpen.value) {
+    return;
+  }
+  const root = cuePickerRef.value;
+  if (root && !root.contains(event.target as Node)) {
+    closeCuePicker();
+  }
+}
+
+useEscapeToClose(
+  () => cuePickerOpen.value,
+  () => {
+    closeCuePicker();
+  },
 );
 
+watch(cuePickerOpen, (open) => {
+  if (typeof document === 'undefined') {
+    return;
+  }
+  if (open) {
+    document.addEventListener('pointerdown', onDocumentPointerDown);
+  } else {
+    document.removeEventListener('pointerdown', onDocumentPointerDown);
+  }
+});
+
+watch(cueSearchQuery, () => {
+  cuePickerLimit.value = CUE_PICKER_PAGE_SIZE;
+  highlightedPickerIndex.value = 0;
+});
+
 function stepCue(delta: number): void {
-  const options = cueSelectOptions.value;
-  if (!options.length) {
+  const cues = effectiveCues.value;
+  if (!cues.length) {
     return;
   }
   const current = selectedCueIndex.value < 0 ? 0 : selectedCueIndex.value;
-  const nextIndex = Math.min(options.length - 1, Math.max(0, current + delta));
-  const nextCue = options[nextIndex];
+  const nextIndex = Math.min(cues.length - 1, Math.max(0, current + delta));
+  const nextCue = cues[nextIndex];
   if (nextCue && nextCue.id !== selectedCueId.value) {
+    nextCueFrameMode = 'debounce';
     selectedCueId.value = nextCue.id;
   }
+}
+
+function handleTimelineJump(payload: {
+  index: number;
+  cue: SubtitleCue;
+  ms: number;
+  commit: boolean;
+}): void {
+  ++preciseLoadSeq;
+  precisePreviewUrl.value = null;
+  renderingPrecise.value = false;
+
+  if (!payload.commit) {
+    cancelPendingFrameDebounce();
+    ++frameLoadSeq;
+    if (selectedCueId.value !== payload.cue.id) {
+      nextCueFrameMode = 'skip';
+      selectedCueId.value = payload.cue.id;
+    }
+    return;
+  }
+
+  if (selectedCueId.value === payload.cue.id) {
+    scheduleDebouncedFrameLoad();
+    return;
+  }
+  nextCueFrameMode = 'debounce';
+  selectedCueId.value = payload.cue.id;
 }
 
 const fontOptions = computed(() => {
@@ -518,6 +729,7 @@ const showLiveOverlay = computed(
 );
 
 async function loadRawFrame(): Promise<void> {
+  cancelPendingFrameDebounce();
   const task = effectiveTask.value;
   if (!task) {
     rawFrameUrl.value = null;
@@ -555,6 +767,17 @@ watch(
       exportedNotice.value = null;
       templateSavedToast.value = false;
       newTemplateName.value = '';
+      cuePickerOpen.value = false;
+      nextCueFrameMode = 'immediate';
+    }
+    const mode = nextCueFrameMode;
+    nextCueFrameMode = 'immediate';
+    if (mode === 'skip') {
+      return;
+    }
+    if (mode === 'debounce') {
+      scheduleDebouncedFrameLoad();
+      return;
     }
     void loadRawFrame();
   },
@@ -923,6 +1146,66 @@ const trackSections = computed<
 function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
   return trackMode.value === 'both' || trackMode.value === key;
 }
+
+function presetMiniLineStyle(track: TrackStyle): Record<string, string> {
+  const style: Record<string, string> = {
+    color: track.primary_color,
+    fontWeight: track.bold ? '700' : '400',
+    fontStyle: track.italic ? 'italic' : 'normal',
+    textShadow:
+      track.outline_width > 0
+        ? `-1px -1px 0 ${track.outline_color}, 1px 1px 0 ${track.outline_color}`
+        : 'none',
+  };
+  if (track.background_opacity > 0) {
+    style.backgroundColor = hexToRgba(
+      track.background_color || '#000000',
+      Math.max(0.45, track.background_opacity),
+    );
+  }
+  return style;
+}
+
+function presetPreviewLines(tpl: SubtitleStyleTemplate): {
+  topText: string | null;
+  topStyle: Record<string, string>;
+  bottomText: string | null;
+  bottomStyle: Record<string, string>;
+} {
+  const primaryText = t('styleExport.presetPreviewPrimary');
+  const secondaryText = t('styleExport.presetPreviewSecondary');
+  const primaryStyle = presetMiniLineStyle(tpl.primary);
+  const secondaryStyle = presetMiniLineStyle(tpl.secondary);
+
+  if (tpl.bilingual_order === 'target_only') {
+    return { topText: primaryText, topStyle: primaryStyle, bottomText: null, bottomStyle: {} };
+  }
+  if (tpl.bilingual_order === 'source_only') {
+    return { topText: secondaryText, topStyle: secondaryStyle, bottomText: null, bottomStyle: {} };
+  }
+  if (tpl.bilingual_order === 'source_top') {
+    return {
+      topText: secondaryText,
+      topStyle: secondaryStyle,
+      bottomText: primaryText,
+      bottomStyle: primaryStyle,
+    };
+  }
+  return {
+    topText: primaryText,
+    topStyle: primaryStyle,
+    bottomText: secondaryText,
+    bottomStyle: secondaryStyle,
+  };
+}
+
+const presetCards = computed(() =>
+  configStore.styleTemplates.map((tpl) => ({
+    tpl,
+    label: translateBuiltinName(tpl.i18n_key, tpl.name),
+    preview: presetPreviewLines(tpl),
+  })),
+);
 </script>
 
 <template>
@@ -1027,53 +1310,137 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
               </div>
             </div>
 
-            <!-- Cue stepper + timecode -->
-            <div class="flex items-center justify-between gap-2 flex-wrap shrink-0">
-              <div v-if="cueSelectOptions.length > 0" class="flex items-center gap-1.5 min-w-0 flex-1">
-                <button
-                  type="button"
-                  data-testid="preview-prev-cue-btn"
-                  :disabled="!canStepPrev"
-                  :aria-label="t('styleExport.prevCue')"
-                  :title="t('styleExport.prevCue')"
-                  class="inline-flex items-center justify-center w-7 h-7 rounded-[8px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] shrink-0"
-                  @click="stepCue(-1)"
+            <!-- Searchable full-cue combobox + timecode + timeline scrubber -->
+            <div class="space-y-1 shrink-0">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div
+                  v-if="effectiveCues.length > 0"
+                  ref="cuePickerRef"
+                  class="relative min-w-0 flex-1 sm:max-w-[360px]"
                 >
-                  ‹
-                </button>
-                <select
-                  v-model.number="selectedCueId"
-                  data-testid="preview-cue-select"
-                  class="min-w-0 flex-1 sm:max-w-[240px] rounded-[10px] border border-hairline bg-input-bg px-2.5 py-1.5 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                >
-                  <option
-                    v-for="cue in cueSelectOptions"
-                    :key="cue.id"
-                    :value="cue.id"
+                  <button
+                    type="button"
+                    data-testid="preview-cue-picker"
+                    role="combobox"
+                    aria-haspopup="listbox"
+                    :aria-expanded="cuePickerOpen"
+                    :aria-controls="cuePickerOpen ? 'preview-cue-listbox' : undefined"
+                    :aria-label="t('styleExport.previewCueSelect')"
+                    class="w-full min-w-0 h-8 rounded-[10px] border border-hairline bg-input-bg px-2.5 flex items-center justify-between gap-2 text-xs text-ink hover:border-hairline-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="toggleCuePicker"
                   >
-                    #{{ cue.id }} · {{ formatCueTimestamp(cue.start_ms) }} · {{ cue.target_text || cue.source_text }}
-                  </option>
-                </select>
-                <button
-                  type="button"
-                  data-testid="preview-next-cue-btn"
-                  :disabled="!canStepNext"
-                  :aria-label="t('styleExport.nextCue')"
-                  :title="t('styleExport.nextCue')"
-                  class="inline-flex items-center justify-center w-7 h-7 rounded-[8px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:bg-hover-bg disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] shrink-0"
-                  @click="stepCue(1)"
-                >
-                  ›
-                </button>
-              </div>
-              <p v-else class="text-xs text-ink-muted">{{ t('styleExport.noPreviewCue') }}</p>
+                    <span class="truncate text-left min-w-0 flex-1">{{ selectedCuePickerLabel }}</span>
+                    <ChevronDown
+                      class="w-3.5 h-3.5 text-ink-muted shrink-0 transition-transform duration-fast ease-out-expo"
+                      :class="cuePickerOpen ? 'rotate-180' : ''"
+                    />
+                  </button>
 
-              <span
-                v-if="selectedCueTimecode"
-                class="text-xs font-mono tabular-nums text-ink-muted whitespace-nowrap"
-              >
-                {{ selectedCueTimecode }}
-              </span>
+                  <div
+                    v-if="cuePickerOpen"
+                    data-testid="preview-cue-popover"
+                    class="absolute left-0 top-full mt-1 z-40 w-full min-w-[240px] max-w-[380px] rounded-[12px] border border-hairline bg-surface shadow-clarity p-2 space-y-1.5"
+                  >
+                    <div class="relative">
+                      <Search class="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        ref="cueSearchInputRef"
+                        v-model="cueSearchQuery"
+                        data-testid="preview-cue-search"
+                        type="search"
+                        :aria-label="t('styleExport.searchCuePlaceholder')"
+                        :placeholder="t('styleExport.searchCuePlaceholder')"
+                        class="w-full pl-8 pr-2.5 py-1.5 rounded-[8px] border border-hairline bg-input-bg text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        @keydown="onPickerSearchKeydown"
+                      />
+                    </div>
+
+                    <div class="flex items-center justify-between px-1 text-xs text-ink-muted tabular-nums">
+                      <span>
+                        {{
+                          t('styleExport.cuePickerCount', {
+                            shown: visiblePickerCues.length,
+                            total: filteredPickerCues.length,
+                          })
+                        }}
+                      </span>
+                    </div>
+
+                    <div
+                      id="preview-cue-listbox"
+                      role="listbox"
+                      :aria-label="t('styleExport.previewCueSelect')"
+                      class="max-h-56 overflow-y-auto thin-scroll space-y-0.5"
+                      @scroll="onPickerListScroll"
+                    >
+                      <button
+                        v-for="(cue, idx) in visiblePickerCues"
+                        :key="cue.id"
+                        type="button"
+                        role="option"
+                        :aria-selected="cue.id === selectedCueId"
+                        :data-testid="`preview-cue-option-${cue.id}`"
+                        class="w-full px-2 py-1.5 rounded-[8px] text-left text-xs flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        :class="
+                          cue.id === selectedCueId
+                            ? 'bg-active-bg text-active-fg font-semibold'
+                            : idx === highlightedPickerIndex
+                              ? 'bg-hover-bg text-ink'
+                              : 'text-ink hover:bg-hover-bg'
+                        "
+                        @click="selectCueFromPicker(cue.id)"
+                      >
+                        <span class="font-mono tabular-nums text-ink-muted shrink-0">#{{ cue.id }}</span>
+                        <span class="font-mono tabular-nums text-ink-muted shrink-0">
+                          {{ formatTimelineHms(cue.start_ms) }}
+                        </span>
+                        <span class="truncate min-w-0 flex-1">
+                          {{ cue.target_text || cue.source_text }}
+                        </span>
+                      </button>
+
+                      <p
+                        v-if="visiblePickerCues.length === 0"
+                        class="px-2 py-3 text-center text-xs text-ink-muted"
+                      >
+                        {{ t('styleExport.cuePickerEmpty') }}
+                      </p>
+
+                      <button
+                        v-if="hasMorePickerCues"
+                        type="button"
+                        data-testid="preview-cue-load-more"
+                        class="w-full px-2 py-1.5 rounded-[8px] border border-hairline bg-surface-muted text-xs text-ink-secondary hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        @click="loadMorePickerCues"
+                      >
+                        {{ t('styleExport.cuePickerLoadMore', { remaining: remainingPickerCues }) }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <p v-else class="text-xs text-ink-muted">{{ t('styleExport.noPreviewCue') }}</p>
+
+                <span
+                  v-if="selectedCueTimecode"
+                  class="text-xs font-mono tabular-nums text-ink-muted whitespace-nowrap"
+                >
+                  {{ selectedCueTimecode }}
+                </span>
+              </div>
+
+              <SubtitleTimelineNavigator
+                v-if="effectiveCues.length > 0"
+                variant="compact"
+                :cues="effectiveCues"
+                :total-duration-ms="effectiveTask.media_probe?.duration_ms ?? null"
+                :current-cue-id="selectedCueId"
+                :show-step-buttons="true"
+                :show-jump-input="false"
+                prev-button-test-id="preview-prev-cue-btn"
+                next-button-test-id="preview-next-cue-btn"
+                @jump="handleTimelineJump"
+                @step="stepCue"
+              />
             </div>
 
             <!-- Darkroom viewport: canvas is sized from the real source ratio -->
@@ -1338,6 +1705,55 @@ function isTrackSectionVisible(key: 'primary' | 'secondary'): boolean {
         </template>
 
         <div class="space-y-5">
+          <!-- Visual mini-cards for all built-in + custom templates -->
+          <div class="space-y-1.5">
+            <span class="text-xs font-medium text-ink-secondary">
+              {{ t('styleExport.presetCardsTitle') }}
+            </span>
+            <div
+              data-testid="style-preset-grid"
+              class="grid grid-cols-2 gap-2"
+            >
+              <button
+                v-for="card in presetCards"
+                :key="card.tpl.id"
+                type="button"
+                :data-testid="`style-preset-card-${card.tpl.id}`"
+                :aria-pressed="activeStyle.id === card.tpl.id"
+                class="min-w-0 rounded-[10px] border p-1.5 text-left space-y-1 interactive-press-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                :class="
+                  activeStyle.id === card.tpl.id
+                    ? 'border-accent bg-active-bg text-active-fg'
+                    : 'border-hairline bg-surface text-ink hover:bg-hover-bg'
+                "
+                @click="selectTemplate(card.tpl.id)"
+              >
+                <span
+                  aria-hidden="true"
+                  class="h-11 w-full rounded-[7px] bg-[#0f172a] border border-black/25 px-1.5 py-1 flex flex-col items-center justify-end overflow-hidden gap-0.5"
+                >
+                  <span
+                    v-if="card.preview.topText"
+                    class="text-xs leading-4 truncate max-w-full px-1 rounded-[4px]"
+                    :style="card.preview.topStyle"
+                  >
+                    {{ card.preview.topText }}
+                  </span>
+                  <span
+                    v-if="card.preview.bottomText"
+                    class="text-xs leading-4 truncate max-w-full px-1 rounded-[4px]"
+                    :style="card.preview.bottomStyle"
+                  >
+                    {{ card.preview.bottomText }}
+                  </span>
+                </span>
+                <span class="block w-full truncate text-xs font-medium text-center">
+                  {{ card.label }}
+                </span>
+              </button>
+            </div>
+          </div>
+
           <!-- Layout: bilingual order + alignment / margin / line gap -->
           <div class="space-y-3">
             <div class="space-y-1">

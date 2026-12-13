@@ -23,6 +23,7 @@ import EngineImportModal from '@/components/config-modules/EngineImportModal.vue
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
+import { ALL_CURRENCIES } from '@/utils/currency';
 import { formatBytes } from '@/utils/format';
 import {
   autoPreDetectEnabled,
@@ -1169,6 +1170,18 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
                 inputmode="decimal"
                 class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               />
+            </label>
+            <label class="space-y-1">
+              <span class="text-xs font-medium text-ink-secondary">{{ t('asr.modal.cloud.currency') }}</span>
+              <select
+                v-model="wizardCloud.currency"
+                data-testid="wizard-cloud-currency"
+                class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              >
+                <option v-for="curr in ALL_CURRENCIES" :key="curr.code" :value="curr.code">
+                  {{ curr.iso }} ({{ curr.symbol }})
+                </option>
+              </select>
             </label>
             <label class="space-y-1">
               <span class="text-xs font-medium text-ink-secondary">{{ t('asr.modal.cloud.proxy') }}</span>

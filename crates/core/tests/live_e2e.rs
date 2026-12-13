@@ -1,16 +1,16 @@
 use chrono::Utc;
 use mini_sub_core::{
     aggregate_batch_cost, burn_hardsub, compute_actual_asr_step_cost, compute_actual_step_cost,
-    compute_node_config_hash, detect_available_encoders, evaluate_subtitle_quality, extract_audio,
-    extract_frame, mux_softsub, probe_media, render_ass_frame_preview, resolve_default_cjk_font,
-    resolve_system_ffmpeg, resolve_system_ffprobe, sanitize_secret_text, serialize_ass,
-    serialize_srt, strip_markdown_fences, AppDatabase, AsrMode, AsrPricingMode, AsrProviderConfig,
-    CancellationToken, ChatMessage, Currency, CurrencyAmount, EventSink, HardwareEncoder,
-    InMemorySecretStore, LlmClient, LlmModelConfig, LlmProviderConfig, LocalAsrBackend,
-    LocalAsrConfig, ModelPricing, NodeRunRecord, NodeStatus, PipelineEvent, PipelineNode,
-    PipelineRunner, PriceState, SecretStore, StepCostSummary, SubtitleCue, SubtitleDocument,
-    SubtitleQualityReport, SubtitleStyleTemplate, SynthesisMode, TaskCacheStore, TaskCostSummary,
-    TaskRecord, TaskStatus, TokenUsage, WorkflowPreset, WorkflowSnapshot,
+    compute_node_config_hash, currency_code, detect_available_encoders, evaluate_subtitle_quality,
+    extract_audio, extract_frame, mux_softsub, probe_media, render_ass_frame_preview,
+    resolve_default_cjk_font, resolve_system_ffmpeg, resolve_system_ffprobe, sanitize_secret_text,
+    serialize_ass, serialize_srt, strip_markdown_fences, AppDatabase, AsrMode, AsrPricingMode,
+    AsrProviderConfig, CancellationToken, ChatMessage, Currency, CurrencyAmount, EventSink,
+    HardwareEncoder, InMemorySecretStore, LlmClient, LlmModelConfig, LlmProviderConfig,
+    LocalAsrBackend, LocalAsrConfig, ModelPricing, NodeRunRecord, NodeStatus, PipelineEvent,
+    PipelineNode, PipelineRunner, PriceState, SecretStore, StepCostSummary, SubtitleCue,
+    SubtitleDocument, SubtitleQualityReport, SubtitleStyleTemplate, SynthesisMode, TaskCacheStore,
+    TaskCostSummary, TaskRecord, TaskStatus, TokenUsage, WorkflowPreset, WorkflowSnapshot,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -207,7 +207,18 @@ impl LiveEnvConfig {
         {
             "usd" => Currency::Usd,
             "cny" => Currency::Cny,
-            other => panic!("unsupported LIVE_LLM_CURRENCY='{other}' (expected 'usd' or 'cny')"),
+            "eur" => Currency::Eur,
+            "jpy" => Currency::Jpy,
+            "gbp" => Currency::Gbp,
+            "hkd" => Currency::Hkd,
+            "twd" => Currency::Twd,
+            "krw" => Currency::Krw,
+            "cad" => Currency::Cad,
+            "aud" => Currency::Aud,
+            "sgd" => Currency::Sgd,
+            other => {
+                panic!("unsupported LIVE_LLM_CURRENCY='{other}' (expected a supported ISO code)")
+            }
         };
         let llm_pricing = if price_in.is_some() || price_out.is_some() {
             Some(ModelPricing {
@@ -753,6 +764,7 @@ fn seed_asr_step_cache(
         sanitized_error: None,
         gpu_fallback_to_cpu: false,
         asr_trace: None,
+        started_at: None,
         updated_at: Utc::now().to_rfc3339(),
     })
     .unwrap();
@@ -980,10 +992,7 @@ fn format_cost_value(cost_summary: Option<&StepCostSummary>) -> String {
         PriceState::LocalFree => "LocalFree (0)".to_string(),
         PriceState::Unconfigured => "Unconfigured".to_string(),
         PriceState::Actual => {
-            let cur = match summary.currency.unwrap_or(Currency::Usd) {
-                Currency::Usd => "USD",
-                Currency::Cny => "CNY",
-            };
+            let cur = currency_code(summary.currency.unwrap_or(Currency::Usd));
             format!("{cur} {:.6}", summary.actual_cost.unwrap_or(0.0))
         }
         PriceState::EstimatedRange { min, max } => format!("Est {min:.6}..{max:.6}"),
@@ -1001,10 +1010,7 @@ fn format_currency_totals(totals: &[CurrencyAmount], has_unconfigured_pricing: b
         totals
             .iter()
             .map(|c| {
-                let tag = match c.currency {
-                    Currency::Usd => "USD",
-                    Currency::Cny => "CNY",
-                };
+                let tag = currency_code(c.currency);
                 format!(
                     "{tag} {:.6} (cache savings {:.6})",
                     c.actual_spent, c.cache_savings
@@ -1643,6 +1649,7 @@ async fn live_e2e_real_llm_and_local_ffmpeg_full_pipeline() {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: None,
             updated_at: Utc::now().to_rfc3339(),
         })
         .unwrap();
@@ -2283,10 +2290,7 @@ async fn live_e2e_multilang_subtitle_quality_benchmark() {
                 .totals_by_currency
                 .iter()
                 .map(|c| {
-                    let cur = match c.currency {
-                        Currency::Usd => "USD",
-                        Currency::Cny => "CNY",
-                    };
+                    let cur = currency_code(c.currency);
                     format!("{cur} {:.6}", c.actual_spent)
                 })
                 .collect::<Vec<_>>()

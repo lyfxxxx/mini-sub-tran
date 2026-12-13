@@ -380,6 +380,43 @@ impl JobScheduler {
         cancelled_any
     }
 
+    /// Returns `true` while a pipeline run or export job is still registered for `task_id`.
+    pub fn is_task_active(&self, task_id: &str) -> bool {
+        if let Ok(tokens) = self.task_tokens.lock() {
+            if tokens.contains_key(task_id) {
+                return true;
+            }
+        }
+        if let Ok(export_map) = self.export_tokens_by_task.lock() {
+            if export_map
+                .get(task_id)
+                .is_some_and(|entries| !entries.is_empty())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Cancels every handle for `task_id` and waits up to `timeout` for them to deregister.
+    ///
+    /// Windows keeps file handles open until the cancelled jobs unregister, so callers wait here
+    /// before deleting a task's cache directory. Returns `true` once nothing remains registered.
+    pub async fn cancel_and_wait_task(&self, task_id: &str, timeout: std::time::Duration) -> bool {
+        self.cancel_task(task_id);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if !self.is_task_active(task_id) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        !self.is_task_active(task_id)
+    }
+
     /// Returns `true` while any submitted pipeline task or export job is still running.
     pub fn has_active_jobs(&self) -> bool {
         self.active_jobs.load(Ordering::SeqCst) > 0
@@ -640,6 +677,70 @@ mod tests {
         assert_eq!(scheduler.cloud_task_permits(), 3);
         assert!(!scheduler.has_active_jobs());
         assert!(!scheduler.cancel_task("nonexistent"));
+        assert!(!scheduler.is_task_active("nonexistent"));
+    }
+
+    #[tokio::test]
+    async fn cancel_and_wait_task_tracks_registration_and_waits_for_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDatabase::open_in_memory().unwrap());
+        let cache = Arc::new(TaskCacheStore::new(tmp.path().join("cache")));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let scheduler = JobScheduler::from_deps(
+            db,
+            cache,
+            secrets,
+            DEFAULT_CLOUD_CONCURRENCY,
+            noop_event_sink(),
+        );
+
+        // Nothing registered yet: an inactive task resolves immediately.
+        assert!(
+            scheduler
+                .cancel_and_wait_task("t-idle", std::time::Duration::from_millis(50))
+                .await
+        );
+        assert!(!scheduler.is_task_active("t-idle"));
+
+        let pipeline_token = CancellationToken::new();
+        let export_token = CancellationToken::new();
+        scheduler
+            .task_tokens
+            .lock()
+            .unwrap()
+            .insert("t-busy".to_string(), pipeline_token.clone());
+        scheduler.export_tokens_by_task.lock().unwrap().insert(
+            "t-busy".to_string(),
+            vec![("j1".to_string(), export_token.clone())],
+        );
+        assert!(scheduler.is_task_active("t-busy"));
+
+        // Timed-out wait still cancels both handles but reports the task as active.
+        assert!(
+            !scheduler
+                .cancel_and_wait_task("t-busy", std::time::Duration::from_millis(40))
+                .await
+        );
+        assert!(pipeline_token.is_cancelled());
+        assert!(export_token.is_cancelled());
+        assert!(scheduler.is_task_active("t-busy"));
+
+        // Simulate the job guards deregistering their handles once cancellation lands.
+        let task_tokens = Arc::clone(&scheduler.task_tokens);
+        let export_tokens = Arc::clone(&scheduler.export_tokens_by_task);
+        let cleanup = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            task_tokens.lock().unwrap().remove("t-busy");
+            export_tokens.lock().unwrap().remove("t-busy");
+        });
+
+        assert!(
+            scheduler
+                .cancel_and_wait_task("t-busy", std::time::Duration::from_secs(2))
+                .await
+        );
+        cleanup.await.unwrap();
+        assert!(!scheduler.is_task_active("t-busy"));
     }
 
     #[tokio::test]

@@ -12,14 +12,17 @@ import type {
   CurrencyAmount,
   AsrRouteTrace,
   ConfiguredLocalModel,
+  DeleteTaskResult,
   DirCheckDto,
   DownloadableAssetDto,
   DownloadAssetRequest,
   DownloadProgressEvent,
   EngineStatusDto,
+  ExchangeRatesSnapshot,
   GgmlHeaderInfo,
   HardwareProfileDto,
   ImportAssetResultDto,
+  InvalidationReason,
   NetworkRegionDto,
   ExportProgressEvent,
   LlmNodeConfig,
@@ -263,6 +266,7 @@ interface MockTaskState {
   proofreadDoc: SubtitleDocument;
   hasManualProofreadEdits: boolean;
   invalidatedFrom: number | null;
+  invalidationReason: InvalidationReason | null;
   cancelled: boolean;
   cacheBytes: number;
 }
@@ -493,13 +497,13 @@ function createBuiltinStyles(): SubtitleStyleTemplate[] {
         shadow_depth: 1.0,
         background_color: null,
         background_opacity: 0.0,
-        bold: false,
+        bold: true,
         italic: false,
       },
       secondary: {
         font_name: font,
-        font_size: 36,
-        primary_color: '#E5E7EB',
+        font_size: 34,
+        primary_color: '#D1D5DB',
         outline_color: '#000000',
         outline_width: 1.6,
         shadow_depth: 1.0,
@@ -515,16 +519,16 @@ function createBuiltinStyles(): SubtitleStyleTemplate[] {
       i18n_key: 'style.template.cinema',
       is_builtin: true,
       bilingual_order: 'target_top',
-      margin_bottom: 54,
+      margin_bottom: 56,
       line_spacing: 8,
       alignment: 2,
       primary: {
         font_name: font,
         font_size: 54,
         primary_color: '#FACC15',
-        outline_color: '#000000',
+        outline_color: '#111827',
         outline_width: 2.4,
-        shadow_depth: 1.5,
+        shadow_depth: 2.0,
         background_color: null,
         background_opacity: 0.0,
         bold: true,
@@ -532,67 +536,67 @@ function createBuiltinStyles(): SubtitleStyleTemplate[] {
       },
       secondary: {
         font_name: font,
-        font_size: 34,
-        primary_color: '#FFFFFF',
+        font_size: 32,
+        primary_color: '#F3F4F6',
         outline_color: '#000000',
-        outline_width: 1.8,
-        shadow_depth: 1.0,
+        outline_width: 1.4,
+        shadow_depth: 1.5,
         background_color: null,
         background_opacity: 0.0,
         bold: false,
-        italic: false,
+        italic: true,
       },
     },
     {
       id: 'style-boxed',
-      name: '半透明黑底框',
+      name: '播客暗底框',
       i18n_key: 'style.template.boxed',
       is_builtin: true,
       bilingual_order: 'target_top',
-      margin_bottom: 44,
-      line_spacing: 6,
+      margin_bottom: 52,
+      line_spacing: 12,
       alignment: 2,
       primary: {
         font_name: font,
-        font_size: 50,
+        font_size: 48,
         primary_color: '#FFFFFF',
-        outline_color: '#000000',
+        outline_color: '#111827',
         outline_width: 0.0,
         shadow_depth: 0.0,
-        background_color: '#000000',
-        background_opacity: 0.65,
-        bold: false,
+        background_color: '#111827',
+        background_opacity: 0.78,
+        bold: true,
         italic: false,
       },
       secondary: {
         font_name: font,
-        font_size: 34,
-        primary_color: '#E5E7EB',
-        outline_color: '#000000',
+        font_size: 32,
+        primary_color: '#CBD5E1',
+        outline_color: '#111827',
         outline_width: 0.0,
         shadow_depth: 0.0,
-        background_color: '#000000',
-        background_opacity: 0.65,
+        background_color: '#111827',
+        background_opacity: 0.62,
         bold: false,
         italic: false,
       },
     },
     {
       id: 'style-minimal',
-      name: '极简纯字',
+      name: '极简清晰',
       i18n_key: 'style.template.minimal',
       is_builtin: true,
       bilingual_order: 'target_top',
-      margin_bottom: 44,
-      line_spacing: 6,
+      margin_bottom: 54,
+      line_spacing: 10,
       alignment: 2,
       primary: {
         font_name: font,
-        font_size: 48,
-        primary_color: '#FFFFFF',
+        font_size: 50,
+        primary_color: '#F8FAFC',
         outline_color: '#000000',
-        outline_width: 1.0,
-        shadow_depth: 2.0,
+        outline_width: 0.6,
+        shadow_depth: 2.5,
         background_color: null,
         background_opacity: 0.0,
         bold: false,
@@ -600,14 +604,116 @@ function createBuiltinStyles(): SubtitleStyleTemplate[] {
       },
       secondary: {
         font_name: font,
-        font_size: 32,
-        primary_color: '#D1D5DB',
+        font_size: 34,
+        primary_color: '#E2E8F0',
         outline_color: '#000000',
-        outline_width: 0.8,
-        shadow_depth: 1.5,
+        outline_width: 0.4,
+        shadow_depth: 2.0,
         background_color: null,
         background_opacity: 0.0,
         bold: false,
+        italic: false,
+      },
+    },
+    {
+      id: 'style-broadcast',
+      name: '新闻高对比',
+      i18n_key: 'style.template.broadcast',
+      is_builtin: true,
+      bilingual_order: 'target_top',
+      margin_bottom: 56,
+      line_spacing: 8,
+      alignment: 2,
+      primary: {
+        font_name: font,
+        font_size: 48,
+        primary_color: '#FDE047',
+        outline_color: '#000000',
+        outline_width: 1.0,
+        shadow_depth: 0.0,
+        background_color: '#0F172A',
+        background_opacity: 0.85,
+        bold: true,
+        italic: false,
+      },
+      secondary: {
+        font_name: font,
+        font_size: 32,
+        primary_color: '#FFFFFF',
+        outline_color: '#000000',
+        outline_width: 0.8,
+        shadow_depth: 0.0,
+        background_color: '#0F172A',
+        background_opacity: 0.75,
+        bold: false,
+        italic: false,
+      },
+    },
+    {
+      id: 'style-bilingual-study',
+      name: '双语学习',
+      i18n_key: 'style.template.bilingual_study',
+      is_builtin: true,
+      bilingual_order: 'source_top',
+      margin_bottom: 52,
+      line_spacing: 10,
+      alignment: 2,
+      primary: {
+        font_name: font,
+        font_size: 38,
+        primary_color: '#93C5FD',
+        outline_color: '#0F172A',
+        outline_width: 0.0,
+        shadow_depth: 0.0,
+        background_color: '#0F172A',
+        background_opacity: 0.64,
+        bold: false,
+        italic: false,
+      },
+      secondary: {
+        font_name: font,
+        font_size: 44,
+        primary_color: '#FFFFFF',
+        outline_color: '#0F172A',
+        outline_width: 0.0,
+        shadow_depth: 0.0,
+        background_color: '#0F172A',
+        background_opacity: 0.76,
+        bold: true,
+        italic: false,
+      },
+    },
+    {
+      id: 'style-vertical-short',
+      name: '竖屏短视频',
+      i18n_key: 'style.template.vertical_short',
+      is_builtin: true,
+      bilingual_order: 'target_top',
+      margin_bottom: 96,
+      line_spacing: 10,
+      alignment: 2,
+      primary: {
+        font_name: font,
+        font_size: 56,
+        primary_color: '#FFFFFF',
+        outline_color: '#000000',
+        outline_width: 2.8,
+        shadow_depth: 2.0,
+        background_color: null,
+        background_opacity: 0.0,
+        bold: true,
+        italic: false,
+      },
+      secondary: {
+        font_name: font,
+        font_size: 36,
+        primary_color: '#FDE047',
+        outline_color: '#000000',
+        outline_width: 2.2,
+        shadow_depth: 1.5,
+        background_color: null,
+        background_opacity: 0.0,
+        bold: true,
         italic: false,
       },
     },
@@ -656,6 +762,32 @@ function createInitialSettings(): AppSettings {
       ja: { model_ref: 'local:mock-kotoba', lock_detected_language: true, enabled: true },
       en: { model_ref: 'cloud:groq-whisper', lock_detected_language: true, enabled: true },
     },
+    display_currency: null,
+    exchange_rates: null,
+    manual_exchange_rates: {},
+    use_manual_exchange_rates: false,
+  };
+}
+
+function createBuiltinExchangeRates(isFallback = true): ExchangeRatesSnapshot {
+  return {
+    base: 'usd',
+    rates: {
+      USD: 1.0,
+      CNY: 7.25,
+      EUR: 0.92,
+      JPY: 154.0,
+      GBP: 0.79,
+      HKD: 7.81,
+      TWD: 32.5,
+      KRW: 1390.0,
+      CAD: 1.38,
+      AUD: 1.52,
+      SGD: 1.34,
+    },
+    updated_at: '2026-12-13T00:00:00Z',
+    source: isFallback ? 'builtin' : 'frankfurter+open.er-api',
+    is_fallback: isFallback,
   };
 }
 
@@ -1167,29 +1299,66 @@ function computeMockNodeConfigHash(node: PipelineNode, task: TaskRecord): string
   });
 }
 
-function computeTaskInvalidatedFrom(state: MockTaskState): number | null {
+function computeTaskPreflight(state: MockTaskState): {
+  invalidated_from: number | null;
+  invalidation_reason: InvalidationReason | null;
+} {
   const nodes = state.task.workflow_snapshot.nodes;
+  const runsById = new Map(state.nodeRuns.map((run) => [run.node_id, run]));
+  const nodeIds = new Set(nodes.map((n) => n.id));
+
   for (let idx = 0; idx < nodes.length; idx++) {
     const node = nodes[idx];
-    const run = state.nodeRuns[idx];
+    const run = runsById.get(node.id);
     if (!run) {
-      return idx;
+      return {
+        invalidated_from: idx,
+        invalidation_reason:
+          state.nodeRuns.length === 0 || state.task.status === 'pending'
+            ? 'previous_run_incomplete'
+            : 'topology_changed',
+      };
     }
-    const expectedStatus = node.enabled ? 'completed' : 'skipped';
+    if (run.node_kind !== node.kind) {
+      return { invalidated_from: idx, invalidation_reason: 'topology_changed' };
+    }
     const expectedHash = computeMockNodeConfigHash(node, state.task);
-    if (
-      run.node_id !== node.id ||
-      run.node_kind !== node.kind ||
-      run.status !== expectedStatus ||
-      run.config_hash !== expectedHash
-    ) {
-      return idx;
+    if (!node.enabled) {
+      if (run.status === 'skipped' && run.config_hash === expectedHash) {
+        continue;
+      }
+      return {
+        invalidated_from: idx,
+        invalidation_reason:
+          run.status === 'completed' || run.status === 'skipped'
+            ? 'node_config_changed'
+            : 'previous_run_incomplete',
+      };
+    }
+    if (run.status !== 'completed') {
+      if (!(node.kind === 'smart_split' && run.status === 'skipped')) {
+        return {
+          invalidated_from: idx,
+          invalidation_reason:
+            run.status === 'skipped' ? 'node_config_changed' : 'previous_run_incomplete',
+        };
+      }
+    }
+    if (run.config_hash !== expectedHash) {
+      return {
+        invalidated_from: idx,
+        invalidation_reason:
+          node.kind === 'extract_audio' ? 'task_params_changed' : 'node_config_changed',
+      };
+    }
+    if (node.kind !== 'extract_audio' && !state.stepOutputs[node.id]) {
+      return { invalidated_from: idx, invalidation_reason: 'cache_missing' };
     }
   }
-  if (state.nodeRuns.length > nodes.length) {
-    return nodes.length;
+  if (state.nodeRuns.some((r) => !nodeIds.has(r.node_id))) {
+    return { invalidated_from: nodes.length, invalidation_reason: 'topology_changed' };
   }
-  return null;
+  return { invalidated_from: null, invalidation_reason: null };
 }
 
 function aggregateTaskCost(
@@ -1206,6 +1375,9 @@ function aggregateTaskCost(
   let cacheDenom = 0;
   let cacheNum = 0;
   let hasUnconfigured = false;
+  let durMinSum = 0;
+  let durMaxSum = 0;
+  let anyDuration = false;
 
   const byCurrency = new Map<Currency, CurrencyAmount>();
   const ensureCurr = (currency: Currency): CurrencyAmount => {
@@ -1224,6 +1396,14 @@ function aggregateTaskCost(
   };
 
   for (const step of steps) {
+    if (step.estimated_duration_ms_min !== null && step.estimated_duration_ms_min !== undefined) {
+      anyDuration = true;
+      durMinSum += step.estimated_duration_ms_min;
+    }
+    if (step.estimated_duration_ms_max !== null && step.estimated_duration_ms_max !== undefined) {
+      anyDuration = true;
+      durMaxSum += step.estimated_duration_ms_max;
+    }
     if (step.price_state.kind === 'unconfigured') {
       hasUnconfigured = true;
     }
@@ -1258,21 +1438,24 @@ function aggregateTaskCost(
 
   let totals: CurrencyAmount[] = Array.from(byCurrency.values());
   if (usdToCnyRate && usdToCnyRate > 0 && totals.length > 0) {
-    const cnyTotal: CurrencyAmount = {
-      currency: 'cny',
-      estimated_min: 0,
-      estimated_max: 0,
-      actual_spent: 0,
-      cache_savings: 0,
-    };
+    const folded = new Map<Currency, CurrencyAmount>();
     for (const item of totals) {
+      const targetCurr: Currency = item.currency === 'usd' ? 'cny' : item.currency;
       const mult = item.currency === 'usd' ? usdToCnyRate : 1;
-      cnyTotal.estimated_min += item.estimated_min * mult;
-      cnyTotal.estimated_max += item.estimated_max * mult;
-      cnyTotal.actual_spent += item.actual_spent * mult;
-      cnyTotal.cache_savings += item.cache_savings * mult;
+      const existing = folded.get(targetCurr) ?? {
+        currency: targetCurr,
+        estimated_min: 0,
+        estimated_max: 0,
+        actual_spent: 0,
+        cache_savings: 0,
+      };
+      existing.estimated_min += item.estimated_min * mult;
+      existing.estimated_max += item.estimated_max * mult;
+      existing.actual_spent += item.actual_spent * mult;
+      existing.cache_savings += item.cache_savings * mult;
+      folded.set(targetCurr, existing);
     }
-    totals = [cnyTotal];
+    totals = Array.from(folded.values());
   }
 
   return {
@@ -1287,6 +1470,8 @@ function aggregateTaskCost(
     overall_cache_hit_rate: cacheDenom > 0 ? Math.min(1, Math.max(0, cacheNum / cacheDenom)) : null,
     totals_by_currency: totals,
     has_unconfigured_pricing: hasUnconfigured,
+    estimated_total_duration_ms_min: anyDuration ? durMinSum : null,
+    estimated_total_duration_ms_max: anyDuration ? Math.max(durMinSum, durMaxSum) : null,
   };
 }
 
@@ -1306,6 +1491,8 @@ function computePreRunSummary(
       continue;
     }
     if (node.kind === 'extract_audio') {
+      const durMin = durationMs > 0 ? Math.max(500, Math.round(durationMs / 80)) : 0;
+      const durMax = durationMs > 0 ? Math.max(1500, Math.round(durationMs / 30)) : 0;
       steps.push({
         node_id: node.id,
         node_name: node.name,
@@ -1317,12 +1504,16 @@ function computePreRunSummary(
         actual_cost: 0,
         cache_hit_rate: null,
         cache_savings: null,
+        estimated_duration_ms_min: durMin,
+        estimated_duration_ms_max: Math.max(durMin, durMax),
       });
       continue;
     }
 
     if (node.kind === 'asr') {
       if (settings.active_asr_mode === 'local') {
+        const durMin = durationMs > 0 ? Math.max(500, Math.round(durationMs / 18)) : 0;
+        const durMax = durationMs > 0 ? Math.max(1500, Math.round(durationMs / 6)) : 0;
         steps.push({
           node_id: node.id,
           node_name: node.name,
@@ -1334,9 +1525,13 @@ function computePreRunSummary(
           actual_cost: 0,
           cache_hit_rate: null,
           cache_savings: null,
+          estimated_duration_ms_min: durMin,
+          estimated_duration_ms_max: Math.max(durMin, durMax),
         });
       } else if (activeCloudAsr && activeCloudAsr.price_per_minute !== null) {
         const cost = (durationMs / MS_PER_MINUTE) * activeCloudAsr.price_per_minute;
+        const durMin = durationMs > 0 ? 1500 + Math.round(durationMs / 40) : 0;
+        const durMax = durationMs > 0 ? 4000 + Math.round(durationMs / 15) : 0;
         steps.push({
           node_id: node.id,
           node_name: node.name,
@@ -1348,8 +1543,12 @@ function computePreRunSummary(
           actual_cost: null,
           cache_hit_rate: null,
           cache_savings: null,
+          estimated_duration_ms_min: durMin,
+          estimated_duration_ms_max: Math.max(durMin, durMax),
         });
       } else {
+        const durMin = durationMs > 0 ? 1500 + Math.round(durationMs / 40) : 0;
+        const durMax = durationMs > 0 ? 4000 + Math.round(durationMs / 15) : 0;
         steps.push({
           node_id: node.id,
           node_name: node.name,
@@ -1361,6 +1560,8 @@ function computePreRunSummary(
           actual_cost: null,
           cache_hit_rate: null,
           cache_savings: null,
+          estimated_duration_ms_min: durMin,
+          estimated_duration_ms_max: Math.max(durMin, durMax),
         });
       }
       continue;
@@ -1513,6 +1714,10 @@ function computePreRunSummary(
 
     const estMin = Math.round(promptMin + completionMin);
     const estMax = Math.max(estMin, Math.round(promptMax + completionMax));
+    const llmConc = Math.max(1, cfg.concurrency || 1);
+    const durMin = durationMs > 0 ? Math.max(300, Math.round((completionMin / 85 / llmConc) * 1000)) : 0;
+    const durMax =
+      durationMs > 0 ? Math.max(durMin, Math.round((completionMax / 30 / llmConc) * 1000)) : 0;
 
     const resolved = resolveLlmPricing(cfg.model_override_id, settings, providers.llm_providers);
     if (resolved.isLocalFree) {
@@ -1527,6 +1732,8 @@ function computePreRunSummary(
         actual_cost: 0,
         cache_hit_rate: null,
         cache_savings: null,
+        estimated_duration_ms_min: durMin,
+        estimated_duration_ms_max: durMax,
       });
     } else if (!resolved.pricing) {
       steps.push({
@@ -1540,6 +1747,8 @@ function computePreRunSummary(
         actual_cost: null,
         cache_hit_rate: null,
         cache_savings: null,
+        estimated_duration_ms_min: durMin,
+        estimated_duration_ms_max: durMax,
       });
     } else {
       const inPrice = Math.max(0, resolved.pricing.input_per_million);
@@ -1567,11 +1776,13 @@ function computePreRunSummary(
         actual_cost: null,
         cache_hit_rate: null,
         cache_savings: null,
+        estimated_duration_ms_min: durMin,
+        estimated_duration_ms_max: durMax,
       });
     }
   }
 
-  return aggregateTaskCost('pre_run', steps, settings.usd_to_cny_rate);
+  return aggregateTaskCost('pre_run', steps, null);
 }
 
 function buildSampleProbe(filePath: string): MediaProbe {
@@ -1934,6 +2145,8 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           actual_cost: 0,
           cache_hit_rate: null,
           cache_savings: null,
+          estimated_duration_ms_min: null,
+          estimated_duration_ms_max: null,
         },
       };
     }
@@ -1974,6 +2187,8 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           actual_cost: isCloud ? cloudCost : 0,
           cache_hit_rate: null,
           cache_savings: null,
+          estimated_duration_ms_min: null,
+          estimated_duration_ms_max: null,
         },
       };
     }
@@ -2022,6 +2237,8 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         actual_cost: 0,
         cache_hit_rate: cacheHitRate,
         cache_savings: null,
+        estimated_duration_ms_min: null,
+        estimated_duration_ms_max: null,
       };
     } else if (!resolved.pricing) {
       stepCost = {
@@ -2035,6 +2252,8 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         actual_cost: null,
         cache_hit_rate: cacheHitRate,
         cache_savings: null,
+        estimated_duration_ms_min: null,
+        estimated_duration_ms_max: null,
       };
     } else {
       const inPrice = resolved.pricing.input_per_million;
@@ -2056,6 +2275,8 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         actual_cost: actualCost,
         cache_hit_rate: cacheHitRate,
         cache_savings: cacheSavings,
+        estimated_duration_ms_min: null,
+        estimated_duration_ms_max: null,
       };
     }
 
@@ -2077,6 +2298,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
     taskState.cancelled = false;
     taskState.hasManualProofreadEdits = false;
     taskState.invalidatedFrom = null;
+    taskState.invalidationReason = null;
     task.status = 'running';
     task.updated_at = nowIso();
     emit(taskProgressListeners, {
@@ -2098,11 +2320,12 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       }
     }
 
-    // Preserve upstream step records strictly before startIndex matching current node order
+    // Preserve upstream step records strictly before startIndex matching by node_id
+    const runsById = new Map(taskState.nodeRuns.map((r) => [r.node_id, r]));
     const preservedRuns: NodeRunRecord[] = [];
     for (let idx = 0; idx < Math.min(startIndex, nodes.length); idx++) {
-      const existing = taskState.nodeRuns[idx];
-      if (existing && existing.node_id === nodes[idx].id) {
+      const existing = runsById.get(nodes[idx].id);
+      if (existing) {
         preservedRuns.push(existing);
       }
     }
@@ -2162,6 +2385,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           output_cache_path: null,
           log_summary: 'Skipped (disabled)',
           sanitized_error: null,
+          started_at: null,
           updated_at: nowIso(),
         };
         taskState.nodeRuns.push(skippedRun);
@@ -2172,18 +2396,25 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           step_index: i,
           status: 'skipped',
           progress: 1,
+          completed_batches: null,
+          total_batches: null,
+          partial_usage: null,
           record: skippedRun,
           error: null,
         });
         continue;
       }
 
+      const startedAt = nowIso();
       emit(nodeStatusListeners, {
         task_id: task.id,
         node_id: node.id,
         step_index: i,
         status: 'running',
         progress: 0.25,
+        completed_batches: null,
+        total_batches: null,
+        partial_usage: null,
         record: null,
         error: null,
       });
@@ -2201,6 +2432,34 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
 
       const inputSnapshot = currentDoc ? clone(currentDoc) : null;
       const result = applyStepTransform(node, inputSnapshot, task);
+      if (node.kind === 'smart_split' || node.kind === 'llm_transform') {
+        const partialUsage: TokenUsage | null = result.usage
+          ? {
+              prompt_tokens: Math.round(result.usage.prompt_tokens / 2),
+              completion_tokens: Math.round(result.usage.completion_tokens / 2),
+              cached_tokens:
+                result.usage.cached_tokens !== null
+                  ? Math.round(result.usage.cached_tokens / 2)
+                  : null,
+              reasoning_tokens:
+                result.usage.reasoning_tokens !== null
+                  ? Math.round(result.usage.reasoning_tokens / 2)
+                  : null,
+            }
+          : null;
+        emit(nodeStatusListeners, {
+          task_id: task.id,
+          node_id: node.id,
+          step_index: i,
+          status: 'running',
+          progress: 0.5,
+          completed_batches: 1,
+          total_batches: 2,
+          partial_usage: partialUsage,
+          record: null,
+          error: null,
+        });
+      }
       if (node.kind !== 'extract_audio') {
         currentDoc = clone(result.outputDoc);
       }
@@ -2228,6 +2487,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         log_summary: `Completed ${node.name}`,
         sanitized_error: null,
         asr_trace: node.kind === 'asr' ? buildMockAsrTrace(node, task) : null,
+        started_at: startedAt,
         updated_at: nowIso(),
       };
       taskState.nodeRuns.push(record);
@@ -2237,7 +2497,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       const costSummary = aggregateTaskCost(
         isFinalStep ? 'final' : 'post_asr',
         clone(completedStepCosts),
-        settings.usd_to_cny_rate,
+        null,
       );
       lastEmittedFinal = isFinalStep;
       task.cost_summary = costSummary;
@@ -2249,6 +2509,9 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         step_index: i,
         status: 'completed',
         progress: 1,
+        completed_batches: null,
+        total_batches: null,
+        partial_usage: null,
         record,
         error: null,
       });
@@ -2267,7 +2530,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       const finalSummary = aggregateTaskCost(
         'final',
         clone(completedStepCosts),
-        settings.usd_to_cny_rate,
+        null,
       );
       task.cost_summary = finalSummary;
       emit(costUpdatedListeners, {
@@ -2330,6 +2593,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       proofreadDoc: { cues: [], language: sourceLang, has_word_timestamps: false },
       hasManualProofreadEdits: false,
       invalidatedFrom: null,
+      invalidationReason: null,
       cancelled: false,
       cacheBytes: 128_000,
     };
@@ -2364,6 +2628,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         log_summary: `Completed ${node.name}`,
         sanitized_error: null,
         asr_trace: node.kind === 'asr' ? buildMockAsrTrace(node, task) : null,
+        started_at: updatedAt,
         updated_at: updatedAt,
       });
     });
@@ -2379,7 +2644,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       };
     }
     task.status = 'awaiting_review';
-    task.cost_summary = aggregateTaskCost('final', stepCosts, settings.usd_to_cny_rate);
+    task.cost_summary = aggregateTaskCost('final', stepCosts, null);
     tasks.set(id, state);
   }
 
@@ -2506,6 +2771,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           proofreadDoc: { cues: [], language: task.source_language, has_word_timestamps: false },
           hasManualProofreadEdits: false,
           invalidatedFrom: null,
+          invalidationReason: null,
           cancelled: false,
           cacheBytes: 64_000,
         };
@@ -2540,6 +2806,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           batch_id: s.task.batch_id,
           batch_name: s.batchName,
           title: s.task.title,
+          source_media_path: s.task.source_media_path,
           source_language: s.task.source_language,
           target_language: s.task.target_language,
           status: s.task.status,
@@ -2556,6 +2823,7 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         node_runs: state.nodeRuns,
         has_manual_proofread_edits: state.hasManualProofreadEdits,
         invalidated_from: state.invalidatedFrom,
+        invalidation_reason: state.invalidationReason,
       };
       return clone(dto);
     },
@@ -2611,8 +2879,14 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           providers,
         );
       }
-      state.invalidatedFrom =
-        state.task.status === 'pending' ? null : computeTaskInvalidatedFrom(state);
+      if (state.task.status === 'pending') {
+        state.invalidatedFrom = null;
+        state.invalidationReason = null;
+      } else {
+        const preflight = computeTaskPreflight(state);
+        state.invalidatedFrom = preflight.invalidated_from;
+        state.invalidationReason = preflight.invalidation_reason;
+      }
       state.task.updated_at = nowIso();
       return clone(state.task);
     },
@@ -2643,6 +2917,37 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       const startIndex = stepIndex ?? state.invalidatedFrom ?? 0;
       await runPipelineFrom(state, startIndex);
       return null;
+    },
+
+    async deleteTask(taskId) {
+      return this.deleteTasksBatch([taskId]);
+    },
+
+    async deleteTasksBatch(taskIds) {
+      const uniqueIds: string[] = [];
+      for (const raw of taskIds) {
+        const trimmed = raw.trim();
+        if (trimmed && !uniqueIds.includes(trimmed)) {
+          uniqueIds.push(trimmed);
+        }
+      }
+      const deletedIds: string[] = [];
+      let freedBytes = 0;
+      for (const id of uniqueIds) {
+        const state = tasks.get(id);
+        if (!state) {
+          continue;
+        }
+        state.cancelled = true;
+        freedBytes += state.cacheBytes;
+        tasks.delete(id);
+        deletedIds.push(id);
+      }
+      const result: DeleteTaskResult = {
+        deleted_ids: deletedIds,
+        freed_bytes: freedBytes,
+      };
+      return clone(result);
     },
 
     async getProofread(taskId) {
@@ -2894,6 +3199,24 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         cloud_concurrency: Math.max(1, next.cloud_concurrency),
       };
       return null;
+    },
+
+    async getExchangeRates() {
+      const base = createBuiltinExchangeRates(true);
+      if (settings.exchange_rates) {
+        return clone({
+          ...settings.exchange_rates,
+          rates: { ...base.rates, ...settings.exchange_rates.rates },
+        });
+      }
+      return base;
+    },
+
+    async refreshExchangeRates() {
+      const snapshot = createBuiltinExchangeRates(false);
+      snapshot.updated_at = nowIso();
+      settings.exchange_rates = clone(snapshot);
+      return clone(snapshot);
     },
 
     async getEngineStatus(): Promise<EngineStatusDto> {
@@ -3232,7 +3555,11 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
     },
 
     async revealInFileManager(path) {
-      if (!path.trim().startsWith('/mock/')) {
+      const trimmed = path.trim();
+      const matchesTaskMedia = Array.from(tasks.values()).some(
+        (s) => s.task.source_media_path.trim() === trimmed,
+      );
+      if (!trimmed.startsWith('/mock/') && !matchesTaskMedia) {
         throw new CoreClientError({
           error_code: 'invalid_workflow',
           params: { detail: `path '${path}' is outside the managed assets directories` },

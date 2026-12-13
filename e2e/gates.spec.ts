@@ -200,7 +200,8 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
       )
       .toBeGreaterThan(initialFontSize);
 
-    await page.getByTestId('preview-cue-select').selectOption('2');
+    await page.getByTestId('preview-cue-picker').click();
+    await page.getByTestId('preview-cue-option-2').click();
     await expect(primaryLine).toContainText('mini-sub-tran');
     await expect(secondaryLine).toContainText(
       'We built mini-sub-tran to keep bilingual subtitling fast and transparent.',
@@ -420,7 +421,7 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
         name: 'new-task',
         navigate: async () => {
           await page.getByTestId('nav-new-task').click();
-          await expect(page.getByTestId('start-tasks-btn')).toBeVisible();
+          await expect(page.getByTestId('new-task-empty-state')).toBeVisible();
         },
       },
       {

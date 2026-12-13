@@ -1,9 +1,10 @@
 use super::{clean_opt_str, to_payload};
 use crate::state::AppState;
 use mini_sub_core::{
-    resolve_ffmpeg_bin, AppSettings, AsrProviderConfig, CloudAsrClient, CoreError,
-    CoreErrorPayload, Currency, LlmClient, LlmModelConfig, LlmProviderConfig,
-    SubtitleStyleTemplate, TimestampGranularity, WorkflowPreset, WorkflowSnapshot,
+    builtin_fallback_rates, fetch_live_exchange_rates, resolve_ffmpeg_bin, AppSettings,
+    AsrProviderConfig, CloudAsrClient, CoreError, CoreErrorPayload, Currency,
+    ExchangeRatesSnapshot, LlmClient, LlmModelConfig, LlmProviderConfig, SubtitleStyleTemplate,
+    TimestampGranularity, WorkflowPreset, WorkflowSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -476,6 +477,76 @@ pub async fn save_settings(
     state.db.save_settings(&settings).map_err(to_payload)
 }
 
+/// Returns the effective USD-based rate table without any network call.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_exchange_rates(
+    state: State<'_, AppState>,
+) -> Result<ExchangeRatesSnapshot, CoreErrorPayload> {
+    get_exchange_rates_impl(&state).map_err(to_payload)
+}
+
+pub(crate) fn get_exchange_rates_impl(
+    state: &AppState,
+) -> mini_sub_core::CoreResult<ExchangeRatesSnapshot> {
+    let settings = state.db.load_settings()?;
+    Ok(match settings.exchange_rates {
+        Some(stored) => merge_with_fallback_codes(stored),
+        None => builtin_fallback_rates(),
+    })
+}
+
+/// Fetches live rates, persisting them on success and degrading to stored/builtin rates on failure.
+#[tauri::command]
+#[specta::specta]
+pub async fn refresh_exchange_rates(
+    state: State<'_, AppState>,
+) -> Result<ExchangeRatesSnapshot, CoreErrorPayload> {
+    refresh_exchange_rates_impl(&state)
+        .await
+        .map_err(to_payload)
+}
+
+pub(crate) async fn refresh_exchange_rates_impl(
+    state: &AppState,
+) -> mini_sub_core::CoreResult<ExchangeRatesSnapshot> {
+    let settings = state.db.load_settings()?;
+    match fetch_live_exchange_rates(settings.proxy_url.as_deref()).await {
+        Ok(snapshot) => {
+            let mut updated = settings;
+            updated.exchange_rates = Some(snapshot.clone());
+            state.db.save_settings(&updated)?;
+            Ok(snapshot)
+        }
+        Err(_) => Ok(degrade_stored_rates(settings.exchange_rates)),
+    }
+}
+
+/// Offline-refresh degradation: keep the cached rate table (so no code goes missing) but always
+/// re-flag the returned snapshot as a fallback, otherwise the UI would claim live rates updated.
+fn degrade_stored_rates(stored: Option<ExchangeRatesSnapshot>) -> ExchangeRatesSnapshot {
+    match stored {
+        Some(stored) => {
+            let mut degraded = merge_with_fallback_codes(stored);
+            degraded.is_fallback = true;
+            degraded
+        }
+        None => builtin_fallback_rates(),
+    }
+}
+
+/// Drops invalid rates and refills every missing code from the builtin table, so all 11 currencies
+/// are always present regardless of what was cached.
+fn merge_with_fallback_codes(mut snapshot: ExchangeRatesSnapshot) -> ExchangeRatesSnapshot {
+    snapshot
+        .rates
+        .retain(|code, rate| !code.trim().is_empty() && rate.is_finite() && *rate > 0.0);
+    for (code, rate) in builtin_fallback_rates().rates {
+        snapshot.rates.entry(code).or_insert(rate);
+    }
+    snapshot
+}
+
 pub(crate) fn build_provider_secret_ref(
     kind: ProviderKind,
     provider_id: &str,
@@ -496,4 +567,66 @@ pub(crate) fn build_provider_secret_ref(
         ProviderKind::Asr => "asr",
     };
     Ok(format!("{prefix}_{trimmed}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn live_snapshot(rates: &[(&str, f64)]) -> ExchangeRatesSnapshot {
+        ExchangeRatesSnapshot {
+            base: Currency::Usd,
+            rates: rates
+                .iter()
+                .map(|(code, rate)| ((*code).to_string(), *rate))
+                .collect::<BTreeMap<String, f64>>(),
+            updated_at: Some("2026-02-01T00:00:00Z".to_string()),
+            source: "frankfurter".to_string(),
+            is_fallback: false,
+        }
+    }
+
+    #[test]
+    fn degrade_stored_rates_flags_fallback_but_keeps_and_backfills_rates() {
+        // A partial but live snapshot: custom CNY/EUR, one garbage zero rate, rest missing.
+        let stored = live_snapshot(&[("USD", 1.0), ("CNY", 7.11), ("EUR", 0.95), ("GBP", 0.0)]);
+
+        let degraded = degrade_stored_rates(Some(stored));
+
+        // The degraded response must never claim to be live.
+        assert!(degraded.is_fallback);
+        // Stored provenance is preserved verbatim.
+        assert_eq!(degraded.source, "frankfurter");
+        assert_eq!(degraded.updated_at.as_deref(), Some("2026-02-01T00:00:00Z"));
+        // Stored valid rates are kept (not replaced by builtins).
+        assert_eq!(degraded.rates["CNY"], 7.11);
+        assert_eq!(degraded.rates["EUR"], 0.95);
+        // The invalid zero rate is dropped and refilled from the builtin table.
+        assert_eq!(degraded.rates["GBP"], 0.79);
+        // Every one of the 11 supported codes exists again.
+        for (code, rate) in builtin_fallback_rates().rates {
+            assert!(
+                degraded.rates.contains_key(&code),
+                "missing backfilled code {code}"
+            );
+            assert!(degraded.rates[&code] > 0.0, "non-positive rate for {code}");
+            if code != "CNY" && code != "EUR" && code != "USD" {
+                assert_eq!(degraded.rates[&code], rate, "backfill drift for {code}");
+            }
+        }
+        assert_eq!(degraded.rates.len(), 11);
+    }
+
+    #[test]
+    fn degrade_stored_rates_without_cache_returns_builtin_fallback() {
+        let degraded = degrade_stored_rates(None);
+        assert!(degraded.is_fallback);
+        assert_eq!(degraded.source, "builtin");
+        assert_eq!(degraded.rates.len(), 11);
+        assert_eq!(degraded.rates["HKD"], 7.81);
+        assert_eq!(degraded.rates["KRW"], 1390.0);
+        assert_eq!(degraded.rates["CAD"], 1.38);
+        assert_eq!(degraded.rates["AUD"], 1.52);
+    }
 }

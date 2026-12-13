@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
-import { Check, FolderOpen, HardDrive, Minus, Plus, Save, Trash2 } from 'lucide-vue-next';
+import { Check, FolderOpen, HardDrive, Loader2, Minus, Plus, RefreshCw, Save, Trash2 } from 'lucide-vue-next';
 import { isMockRuntime } from '@/api/client';
-import type { AppSettings, ExportFormat, ThemeMode } from '@/bindings';
+import type { AppSettings, Currency, ExportFormat, ThemeMode } from '@/bindings';
+import AccordionPanel from '@/components/AccordionPanel.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import NumericTick from '@/components/NumericTick.vue';
 import SegmentedControl from '@/components/SegmentedControl.vue';
@@ -20,15 +21,58 @@ import {
 } from '@/composables/useTheme';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
+import {
+  ALL_CURRENCIES,
+  MANUAL_RATE_CURRENCIES,
+  currencyIso,
+  defaultDisplayCurrencyForLocale,
+  resolveEffectiveRates,
+} from '@/utils/currency';
 import { formatBytes } from '@/utils/format';
 import { cloneData } from '@/utils/workflow';
 
 const HEX_COLOR_RE = /^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
-const { t, setUiLanguage } = useI18n();
+const { t, setUiLanguage, currentLocale } = useI18n();
 const { applyTheme, resolvedTheme } = useTheme();
 const appStore = useAppStore();
 const configStore = useConfigStore();
+
+function buildManualRatesMap(s: AppSettings): Record<string, string> {
+  const result: Record<string, string> = {};
+  const saved = s.manual_exchange_rates ?? {};
+  for (const meta of MANUAL_RATE_CURRENCIES) {
+    const raw = saved[meta.iso];
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      result[meta.iso] = String(raw);
+    } else if (
+      meta.iso === 'CNY' &&
+      s.usd_to_cny_rate !== null &&
+      Number.isFinite(s.usd_to_cny_rate) &&
+      s.usd_to_cny_rate > 0
+    ) {
+      result[meta.iso] = String(s.usd_to_cny_rate);
+    } else {
+      result[meta.iso] = '';
+    }
+  }
+  return result;
+}
+
+function buildManualRatesPayload(rawMap: Record<string, string>): Record<string, number> {
+  const payload: Record<string, number> = {};
+  for (const meta of MANUAL_RATE_CURRENCIES) {
+    const raw = (rawMap[meta.iso] ?? '').trim();
+    if (!raw) {
+      continue;
+    }
+    const parsed = Number.parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      payload[meta.iso] = parsed;
+    }
+  }
+  return payload;
+}
 
 const draft = reactive({
   ui_language: configStore.settings.ui_language,
@@ -38,10 +82,9 @@ const draft = reactive({
   default_export_dir: configStore.settings.default_export_dir ?? '',
   default_export_format: configStore.settings.default_export_format as ExportFormat,
   cloud_concurrency: configStore.settings.cloud_concurrency,
-  usd_to_cny_rate:
-    configStore.settings.usd_to_cny_rate !== null
-      ? String(configStore.settings.usd_to_cny_rate)
-      : '',
+  display_currency: (configStore.settings.display_currency ?? '') as '' | Currency,
+  use_manual_exchange_rates: Boolean(configStore.settings.use_manual_exchange_rates),
+  manual_exchange_rates: buildManualRatesMap(configStore.settings),
   minimize_to_tray_on_close: configStore.settings.minimize_to_tray_on_close,
 });
 
@@ -49,6 +92,7 @@ const customHexInput = ref(normalizeHexColor(configStore.settings.accent_color))
 const saving = ref(false);
 const clearingCache = ref(false);
 const savedToast = ref(false);
+const rateRefreshNotice = ref<string | null>(null);
 let activeSavePromise: Promise<void> | null = null;
 let pendingFlush = false;
 let pendingToast = false;
@@ -96,23 +140,88 @@ const wcagBadges = computed(() => {
   };
 });
 
-function normalizeUsdRate(raw: string): number | null {
-  const parsed = raw.trim() ? Number.parseFloat(raw) : null;
-  return parsed !== null && Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+function ratesPayloadEqual(a: Record<string, number>, b: Record<string, number>): boolean {
+  const keysA = Object.keys(a).sort();
+  const keysB = Object.keys(b).sort();
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  return keysA.every((key, i) => key === keysB[i] && Math.abs(a[key] - b[key]) < 1e-9);
 }
+
+const autoCurrencyIso = computed(() =>
+  currencyIso(defaultDisplayCurrencyForLocale(currentLocale.value)),
+);
+
+const effectivePreviewRates = computed(() =>
+  resolveEffectiveRates(
+    {
+      exchange_rates: configStore.exchangeRates ?? configStore.settings.exchange_rates ?? null,
+      manual_exchange_rates: buildManualRatesPayload(draft.manual_exchange_rates),
+      use_manual_exchange_rates: draft.use_manual_exchange_rates,
+      usd_to_cny_rate: configStore.settings.usd_to_cny_rate,
+    },
+    configStore.exchangeRates,
+  ),
+);
+
+const rateSourceBadge = computed(() => {
+  if (draft.use_manual_exchange_rates) {
+    return {
+      label: t('settings.rateSourceManual'),
+      tone: 'bg-accent-soft text-accent-text',
+    };
+  }
+  if (effectivePreviewRates.value.is_fallback) {
+    return {
+      label: t('settings.rateSourceFallback'),
+      tone: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+    };
+  }
+  return {
+    label: t('settings.rateSourceLive'),
+    tone: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+  };
+});
+
+const rateSummaryPreview = computed(() => {
+  const r = effectivePreviewRates.value.rates ?? {};
+  const fmt = (iso: string, digits: number) => {
+    const val = r[iso];
+    return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : '—';
+  };
+  return `1 USD = ${fmt('CNY', 2)} CNY · ${fmt('EUR', 2)} EUR · ${fmt('JPY', 1)} JPY`;
+});
+
+const ratesUpdatedAtText = computed(() => {
+  const raw = effectivePreviewRates.value.updated_at;
+  if (!raw) {
+    return '';
+  }
+  const parsed = new Date(raw);
+  const formatted = Number.isNaN(parsed.getTime()) ? raw : parsed.toLocaleString();
+  return t('settings.ratesUpdatedAt', { time: formatted });
+});
 
 const hasUnsavedChanges = computed(() => {
   const saved = configStore.settings;
   const draftExportDir = draft.default_export_dir.trim() || null;
   const savedExportDir = (saved.default_export_dir ?? '').trim() || null;
   const draftConcurrency = Math.max(1, Number(draft.cloud_concurrency) || 1);
-  const draftRate = normalizeUsdRate(draft.usd_to_cny_rate);
+  const draftDisplayCurrency = draft.display_currency || null;
+  const savedDisplayCurrency = saved.display_currency ?? null;
+  const draftUseManual = Boolean(draft.use_manual_exchange_rates);
+  const savedUseManual = Boolean(saved.use_manual_exchange_rates);
+  const draftManualPayload = buildManualRatesPayload(draft.manual_exchange_rates);
+  const savedManualPayload = buildManualRatesPayload(buildManualRatesMap(saved));
   return (
     draft.default_target_language.trim() !== saved.default_target_language ||
     draftExportDir !== savedExportDir ||
     draft.default_export_format !== saved.default_export_format ||
     draftConcurrency !== saved.cloud_concurrency ||
-    draftRate !== saved.usd_to_cny_rate ||
+    draftDisplayCurrency !== savedDisplayCurrency ||
+    draftUseManual !== savedUseManual ||
+    !ratesPayloadEqual(draftManualPayload, savedManualPayload) ||
     draft.minimize_to_tray_on_close !== saved.minimize_to_tray_on_close
   );
 });
@@ -127,7 +236,9 @@ function hydrateDraftFromSettings(s: AppSettings): void {
   draft.default_export_dir = s.default_export_dir ?? '';
   draft.default_export_format = s.default_export_format;
   draft.cloud_concurrency = s.cloud_concurrency;
-  draft.usd_to_cny_rate = s.usd_to_cny_rate !== null ? String(s.usd_to_cny_rate) : '';
+  draft.display_currency = (s.display_currency ?? '') as '' | Currency;
+  draft.use_manual_exchange_rates = Boolean(s.use_manual_exchange_rates);
+  draft.manual_exchange_rates = buildManualRatesMap(s);
   draft.minimize_to_tray_on_close = s.minimize_to_tray_on_close;
 }
 
@@ -160,6 +271,7 @@ async function persistSettings(showToast = false): Promise<void> {
         pendingFlush = false;
         const wantToast = pendingToast;
         pendingToast = false;
+        const manualPayload = buildManualRatesPayload(draft.manual_exchange_rates);
         await configStore.saveSettings({
           ...cloneData(configStore.settings),
           ui_language: draft.ui_language,
@@ -169,7 +281,17 @@ async function persistSettings(showToast = false): Promise<void> {
           default_export_dir: draft.default_export_dir.trim() || null,
           default_export_format: draft.default_export_format,
           cloud_concurrency: Math.max(1, draft.cloud_concurrency || 1),
-          usd_to_cny_rate: normalizeUsdRate(draft.usd_to_cny_rate),
+          display_currency: draft.display_currency || null,
+          use_manual_exchange_rates: draft.use_manual_exchange_rates,
+          manual_exchange_rates: manualPayload,
+          exchange_rates:
+            configStore.exchangeRates && !configStore.exchangeRates.is_fallback
+              ? configStore.exchangeRates
+              : (configStore.settings.exchange_rates ?? configStore.exchangeRates ?? null),
+          usd_to_cny_rate:
+            draft.use_manual_exchange_rates && manualPayload.CNY
+              ? manualPayload.CNY
+              : configStore.settings.usd_to_cny_rate,
           minimize_to_tray_on_close: draft.minimize_to_tray_on_close,
         });
         if (wantToast && !pendingFlush) {
@@ -241,6 +363,26 @@ async function chooseExportDir(): Promise<void> {
     }
   } catch (err) {
     appStore.setError(err);
+  }
+}
+
+async function handleRefreshExchangeRates(): Promise<void> {
+  rateRefreshNotice.value = null;
+  appStore.clearError();
+  try {
+    const snap = await configStore.refreshExchangeRates();
+    rateRefreshNotice.value = snap.is_fallback
+      ? t('settings.ratesRefreshFallback')
+      : t('settings.ratesRefreshed');
+  } catch (err) {
+    appStore.setError(err);
+  }
+}
+
+function resetManualRates(): void {
+  draft.use_manual_exchange_rates = false;
+  for (const meta of MANUAL_RATE_CURRENCIES) {
+    draft.manual_exchange_rates[meta.iso] = '';
   }
 }
 
@@ -536,23 +678,6 @@ async function clearAllCache(): Promise<void> {
 
             <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
               <div class="min-w-0 max-w-[65ch]">
-                <div class="text-sm font-medium text-ink">{{ t('settings.usdToCnyRate') }}</div>
-                <div class="text-xs text-ink-muted mt-0.5 truncate">{{ t('models.currency') }}</div>
-              </div>
-              <div class="sm:w-[300px] shrink-0 flex sm:justify-end">
-                <input
-                  v-model="draft.usd_to_cny_rate"
-                  type="text"
-                  inputmode="decimal"
-                  placeholder="7.2"
-                  :aria-label="t('settings.usdToCnyRate')"
-                  class="w-[140px] rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm tabular-nums text-right text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                />
-              </div>
-            </div>
-
-            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
-              <div class="min-w-0 max-w-[65ch]">
                 <div class="text-sm font-medium text-ink">{{ t('settings.traySection') }}</div>
                 <div class="text-xs text-ink-muted mt-0.5">{{ t('settings.minimizeToTray') }}</div>
               </div>
@@ -573,7 +698,158 @@ async function clearAllCache(): Promise<void> {
           </div>
         </section>
 
-        <!-- Unit card 3: task cache -->
+        <!-- Unit card 3: currency & exchange rates -->
+        <section data-testid="settings-currency-section" class="clarity-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-border-soft flex items-center justify-between gap-3">
+            <h2 class="text-sm font-semibold text-ink min-w-0 truncate">{{ t('settings.currencySection') }}</h2>
+            <span class="text-xs px-2 py-0.5 rounded-full bg-surface-muted text-ink-secondary shrink-0">
+              {{ t('settings.manualSaveBadge') }}
+            </span>
+          </div>
+
+          <div class="divide-y divide-border-soft">
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('settings.displayCurrency') }}</div>
+                <div class="text-xs text-ink-muted mt-0.5">{{ t('settings.displayCurrencyHint') }}</div>
+              </div>
+              <div class="sm:w-[300px] shrink-0">
+                <select
+                  v-model="draft.display_currency"
+                  data-testid="settings-display-currency"
+                  :aria-label="t('settings.displayCurrency')"
+                  class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                >
+                  <option value="">
+                    {{ t('settings.displayCurrencyAuto', { currency: autoCurrencyIso }) }}
+                  </option>
+                  <option v-for="curr in ALL_CURRENCIES" :key="curr.code" :value="curr.code">
+                    {{ curr.iso }} ({{ curr.symbol }}) · {{ t(`currency.names.${curr.code}`) }}
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch] space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-sm font-medium text-ink">{{ t('settings.exchangeRatesLabel') }}</span>
+                  <span
+                    data-testid="settings-rate-source-badge"
+                    class="text-xs px-2 py-0.5 rounded-full font-medium shrink-0"
+                    :class="rateSourceBadge.tone"
+                  >
+                    {{ rateSourceBadge.label }}
+                  </span>
+                </div>
+                <div class="text-xs text-ink-secondary tabular-nums">{{ rateSummaryPreview }}</div>
+                <div class="text-xs text-ink-muted">
+                  <span>{{ t('settings.exchangeRatesHint') }}</span>
+                  <span v-if="ratesUpdatedAtText"> · {{ ratesUpdatedAtText }}</span>
+                </div>
+                <p
+                  v-if="rateRefreshNotice"
+                  data-testid="settings-rate-refresh-notice"
+                  class="text-xs text-accent-text"
+                >
+                  {{ rateRefreshNotice }}
+                </p>
+              </div>
+              <div class="sm:w-[300px] shrink-0 flex sm:justify-end">
+                <button
+                  type="button"
+                  data-testid="settings-refresh-rates-btn"
+                  :disabled="configStore.loadingExchangeRates"
+                  class="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] interactive-press-sm"
+                  @click="handleRefreshExchangeRates"
+                >
+                  <Loader2 v-if="configStore.loadingExchangeRates" class="w-3.5 h-3.5 animate-spin" />
+                  <RefreshCw v-else class="w-3.5 h-3.5" />
+                  <span>
+                    {{
+                      configStore.loadingExchangeRates
+                        ? t('settings.refreshingRates')
+                        : t('settings.refreshRates')
+                    }}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 space-y-3">
+              <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+                <div class="min-w-0 max-w-[65ch]">
+                  <div class="text-sm font-medium text-ink">{{ t('settings.manualRatesToggle') }}</div>
+                  <div class="text-xs text-ink-muted mt-0.5">{{ t('settings.manualRatesHint') }}</div>
+                </div>
+                <div class="sm:w-[300px] shrink-0 flex sm:justify-end">
+                  <label class="inline-flex items-center gap-2.5 cursor-pointer text-xs text-ink">
+                    <span class="clarity-switch">
+                      <input
+                        v-model="draft.use_manual_exchange_rates"
+                        data-testid="settings-manual-rates-toggle"
+                        type="checkbox"
+                        :aria-label="t('settings.manualRatesToggle')"
+                      />
+                      <span class="clarity-switch-track" aria-hidden="true" />
+                    </span>
+                    <span>{{ t('settings.manualRatesToggle') }}</span>
+                  </label>
+                </div>
+              </div>
+
+              <AccordionPanel :open="draft.use_manual_exchange_rates">
+                <div
+                  data-testid="settings-manual-rates-panel"
+                  class="pt-3 border-t border-border-soft space-y-3"
+                >
+                  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    <label
+                      v-for="curr in MANUAL_RATE_CURRENCIES"
+                      :key="curr.iso"
+                      class="flex items-center justify-between gap-2 rounded-[10px] border border-hairline bg-surface-muted/40 px-3 py-2"
+                    >
+                      <div class="min-w-0">
+                        <div class="text-xs font-medium text-ink">
+                          {{ curr.iso }} ({{ curr.symbol }})
+                        </div>
+                        <div class="text-xs text-ink-muted truncate">
+                          {{ t('settings.manualRateFormula', { currency: curr.iso }) }}
+                        </div>
+                      </div>
+                      <input
+                        v-model="draft.manual_exchange_rates[curr.iso]"
+                        :data-testid="`settings-manual-rate-${curr.iso}`"
+                        type="text"
+                        inputmode="decimal"
+                        :placeholder="
+                          effectivePreviewRates.rates?.[curr.iso]
+                            ? String(effectivePreviewRates.rates[curr.iso])
+                            : ''
+                        "
+                        :aria-label="`${curr.iso} ${t('settings.exchangeRatesLabel')}`"
+                        class="w-24 rounded-[8px] border border-hairline bg-input-bg px-2.5 py-1.5 text-xs tabular-nums text-right text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                      />
+                    </label>
+                  </div>
+
+                  <div class="flex justify-end">
+                    <button
+                      type="button"
+                      data-testid="settings-reset-manual-rates-btn"
+                      class="px-3 py-1.5 rounded-[8px] border border-hairline text-xs font-medium text-ink-secondary hover:bg-hover-bg hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                      @click="resetManualRates"
+                    >
+                      {{ t('settings.resetManualRates') }}
+                    </button>
+                  </div>
+                </div>
+              </AccordionPanel>
+            </div>
+          </div>
+        </section>
+
+        <!-- Unit card 4: task cache -->
         <section class="clarity-card overflow-hidden">
           <div class="px-5 py-3.5 border-b border-border-soft flex items-center justify-between gap-3">
             <h2 class="text-sm font-semibold text-ink min-w-0 truncate">{{ t('settings.cacheSection') }}</h2>

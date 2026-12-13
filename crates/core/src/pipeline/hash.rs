@@ -23,10 +23,12 @@ pub fn compute_node_config_hash(
     )
 }
 
-/// Same as [`compute_node_config_hash`] but folds the global ASR routing signature into the ASR key.
+/// Same as [`compute_node_config_hash`] but appends the global ASR routing signature to the ASR key.
 ///
 /// The five-argument variant stays byte-identical (used by the pure `compute_invalidated_from`), so
-/// only the runner opts in. Passing `None` reproduces the legacy digest exactly.
+/// only the runner opts in. Passing `None` reproduces the legacy digest exactly. When a signature is
+/// supplied for an ASR node the result is `"{intrinsic_sha256}:{sig}"`, so preflight can split on
+/// `':'` and tell a purely global routing drift apart from a genuine node config edit.
 pub fn compute_node_config_hash_with_asr_routing(
     node: &PipelineNode,
     global_context: Option<&str>,
@@ -34,6 +36,27 @@ pub fn compute_node_config_hash_with_asr_routing(
     target_lang: &str,
     audio_track_index: usize,
     asr_routing_sig: Option<&str>,
+) -> String {
+    let intrinsic = compute_intrinsic_config_hash(
+        node,
+        global_context,
+        source_lang,
+        target_lang,
+        audio_track_index,
+    );
+    match (node.kind, asr_routing_sig) {
+        (NodeKind::Asr, Some(sig)) => format!("{intrinsic}:{sig}"),
+        _ => intrinsic,
+    }
+}
+
+/// Computes the intrinsic (routing-independent) SHA-256 digest for a node configuration.
+fn compute_intrinsic_config_hash(
+    node: &PipelineNode,
+    global_context: Option<&str>,
+    source_lang: Option<&str>,
+    target_lang: &str,
+    audio_track_index: usize,
 ) -> String {
     let mut payload = String::with_capacity(256);
     payload.push_str("v1|id=");
@@ -55,12 +78,6 @@ pub fn compute_node_config_hash_with_asr_routing(
             // A node-level ASR override changes the engine/model that produces the transcript, so
             // switching it must invalidate the cached step instead of reusing stale cues.
             append_asr_config(&mut payload, node.asr_config.as_ref());
-            // Only opt-in callers append the routing signature, keeping the legacy digest stable so
-            // an upgrade does not invalidate every cached transcript.
-            if let Some(sig) = asr_routing_sig {
-                payload.push_str("|asr_routing=");
-                append_len_prefixed(&mut payload, sig);
-            }
         }
         NodeKind::SmartSplit | NodeKind::LlmTransform => {
             payload.push_str("|target_lang=");
@@ -613,5 +630,47 @@ mod tests {
             compute_node_config_hash(&extract, None, None, "", 0),
             compute_node_config_hash_with_asr_routing(&extract, None, None, "", 0, Some(&sig))
         );
+    }
+
+    #[test]
+    fn routed_asr_hash_appends_signature_after_intrinsic_digest() {
+        let asr = PipelineNode::asr_default();
+        let legacy = compute_node_config_hash(&asr, None, Some("ja"), "zh-CN", 0);
+        let routed = compute_node_config_hash_with_asr_routing(
+            &asr,
+            None,
+            Some("ja"),
+            "zh-CN",
+            0,
+            Some("sig-a"),
+        );
+
+        assert_eq!(
+            routed.split(':').next(),
+            Some(legacy.as_str()),
+            "the intrinsic prefix must stay byte-identical to the legacy digest"
+        );
+        assert_eq!(routed.rsplit(':').next(), Some("sig-a"));
+
+        let rerouted = compute_node_config_hash_with_asr_routing(
+            &asr,
+            None,
+            Some("ja"),
+            "zh-CN",
+            0,
+            Some("sig-b"),
+        );
+        assert_ne!(routed, rerouted);
+        assert_eq!(
+            routed.split(':').next(),
+            rerouted.split(':').next(),
+            "changing only the routing signature must not alter the intrinsic prefix"
+        );
+
+        // The opt-out path is exactly the intrinsic digest (no suffix).
+        let plain =
+            compute_node_config_hash_with_asr_routing(&asr, None, Some("ja"), "zh-CN", 0, None);
+        assert_eq!(plain, legacy);
+        assert!(!plain.contains(':'));
     }
 }

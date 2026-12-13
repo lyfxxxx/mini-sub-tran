@@ -13,7 +13,8 @@
     "enabled": "Enabled",
     "disabled": "Disabled",
     "optional": "Optional",
-    "loading": "Loading..."
+    "loading": "Loading...",
+    "done": "Done"
   },
   "nav": {
     "newTask": "New Task",
@@ -26,7 +27,24 @@
     "batchGroup": "Batch ({count})",
     "collapse": "Collapse",
     "expand": "Expand",
-    "toggleTheme": "Toggle light / dark"
+    "toggleTheme": "Toggle light / dark",
+    "manageHistory": "Manage",
+    "selectAll": "Select all",
+    "clearSelection": "Clear",
+    "selectedCount": "{count} selected",
+    "deleteSelected": "Delete ({count})",
+    "revealSourceMedia": "Reveal source file in file manager",
+    "deleteTask": "Delete task",
+    "deleteModal": {
+      "singleTitle": "Remove \"{title}\" from history?",
+      "batchTitle": "Remove {count} selected tasks?",
+      "safeNotice": "Only removes the task history and temporary cache. Original media files and exported subtitles/videos remain untouched.",
+      "runningWarning": "One or more selected tasks are still running and will be cancelled before cleanup.",
+      "confirm": "Confirm removal",
+      "deleting": "Removing...",
+      "deleted": "Removed {count} task(s)",
+      "deletedWithFreed": "Removed {count} task(s) and freed {size}"
+    }
   },
   "readiness": {
     "dimensions": {
@@ -194,7 +212,15 @@
     "asrRouteLanguage": "{lang} route",
     "asrRouteDegraded": "Route degraded",
     "asrRouteProbePending": "AUTO pending probe",
-    "asrRouteFallback": "Fallback model"
+    "asrRouteFallback": "Fallback model",
+    "defaultsSummary": "Preset: {preset} · Target: {target} · {asr}",
+    "scopeAllFiles": "All files (shared)",
+    "scopeEditingFile": "Customizing: {file}",
+    "fileCustomizedBadge": "Customized",
+    "syncConfigToAll": "Apply to all files",
+    "resetFileOverride": "Reset to shared",
+    "estimatedEta": "ETA {eta}",
+    "activeFileSubtotal": "Selected file: {cost}"
   },
   "batch": {
     "title": "Batch Queue",
@@ -322,6 +348,30 @@
         "degradedFallback": "Degraded fallback",
         "defaultFallback": "Default fallback"
       }
+    },
+    "invalidation": {
+      "cacheHit": "Cached",
+      "willRerun": "Will rerun",
+      "rerunAffected": "Rerun affected steps",
+      "reasons": {
+        "node_config_changed": "Node parameters or toggle state changed starting at \"{step}\". Upstream cached outputs stay preserved.",
+        "global_asr_changed": "Global ASR routing changed since this run. Completed outputs remain intact; rerunning applies the updated route from \"{step}\".",
+        "task_params_changed": "Source media parameters or audio track selection changed. Rerunning starts fresh from \"{step}\".",
+        "topology_changed": "Workflow nodes were added, removed, or reordered at \"{step}\". Rerunning updates downstream steps.",
+        "cache_missing": "Local step cache files are missing, while saved results remain intact. Rerun from \"{step}\" to rebuild disk artifacts.",
+        "previous_run_incomplete": "The previous run stopped before finishing \"{step}\". Resuming continues from this step."
+      }
+    },
+    "durationBar": {
+      "title": "Stage Duration Breakdown",
+      "estimatedTag": "Estimated",
+      "totalActual": "Total {duration}",
+      "totalEstimated": "Est. {duration}"
+    },
+    "liveTelemetry": {
+      "elapsed": "Elapsed {time}",
+      "etaRemaining": "~{eta} left",
+      "batchProgress": "Batch {completed}/{total}"
     }
   },
   "proofread": {
@@ -365,7 +415,9 @@
     "qualityShortCps": "Speed",
     "qualityShortLeak": "Leak",
     "qualityShortScript": "Script",
-    "shortcutsHint": "⌘/Ctrl+S save · ⌘/Ctrl+F search · Alt+↑/↓ next issue · Enter next cue"
+    "shortcutsHint": "⌘/Ctrl+S save · ⌘/Ctrl+F search · Alt+↑/↓ next issue · Enter next cue",
+    "prevIssue": "Previous flagged cue",
+    "nextIssue": "Next flagged cue"
   },
   "styleExport": {
     "title": "Subtitle Style Preview & Export",
@@ -429,6 +481,13 @@
     "liveSyncBadge": "Live style overlay",
     "prevCue": "Previous cue",
     "nextCue": "Next cue",
+    "searchCuePlaceholder": "Search all cues by #id, timecode, or text...",
+    "cuePickerCount": "Showing {shown} of {total}",
+    "cuePickerEmpty": "No matching cues",
+    "cuePickerLoadMore": "Load more ({remaining} remaining)",
+    "presetCardsTitle": "Style Presets",
+    "presetPreviewPrimary": "Bilingual",
+    "presetPreviewSecondary": "Subtitle",
     "originalRatioBadge": "Source {ratio} · {width}×{height}",
     "selectFormatTitle": "Choose export format",
     "equalPeerHint": "Five peer options; the primary button follows your choice",
@@ -769,7 +828,40 @@
     "wcagBtnBadge": "Button contrast",
     "wcagTextBadge": "Text contrast",
     "decreaseConcurrency": "Decrease concurrency",
-    "increaseConcurrency": "Increase concurrency"
+    "increaseConcurrency": "Increase concurrency",
+    "currencySection": "Display Currency & Exchange Rates",
+    "displayCurrency": "Display Currency",
+    "displayCurrencyHint": "Converts foreign-currency model costs using the active rate while keeping native amounts in parentheses",
+    "displayCurrencyAuto": "Follow UI language (currently {currency})",
+    "exchangeRatesLabel": "Reference Rates (Base 1 USD)",
+    "exchangeRatesHint": "Fetched from public FX endpoints and falls back to built-in reference rates offline",
+    "refreshRates": "Refresh now",
+    "refreshingRates": "Refreshing...",
+    "ratesRefreshed": "Live exchange rates updated",
+    "ratesRefreshFallback": "Unable to reach live FX services; built-in fallback rates remain active",
+    "rateSourceLive": "Live FX",
+    "rateSourceFallback": "Built-in Fallback",
+    "rateSourceManual": "Manual Override",
+    "ratesUpdatedAt": "Updated {time}",
+    "manualRatesToggle": "Manual exchange rate overrides",
+    "manualRatesHint": "When enabled, fixed rates entered below override fetched FX quotes",
+    "manualRateFormula": "1 USD = {currency}",
+    "resetManualRates": "Restore live rates"
+  },
+  "currency": {
+    "names": {
+      "usd": "US Dollar",
+      "cny": "Chinese Yuan",
+      "eur": "Euro",
+      "jpy": "Japanese Yen",
+      "gbp": "British Pound",
+      "hkd": "Hong Kong Dollar",
+      "twd": "New Taiwan Dollar",
+      "krw": "South Korean Won",
+      "cad": "Canadian Dollar",
+      "aud": "Australian Dollar",
+      "sgd": "Singapore Dollar"
+    }
   },
   "workflow": {
     "preset": {
@@ -808,8 +900,11 @@
     "template": {
       "classic": "Classic White & Black Outline",
       "cinema": "Cinema Gold & White",
-      "boxed": "Translucent Black Box",
-      "minimal": "Minimal Shadow"
+      "boxed": "Podcast Dark Box",
+      "minimal": "Minimal Clean",
+      "broadcast": "Broadcast High Contrast",
+      "bilingual_study": "Bilingual Study",
+      "vertical_short": "Vertical Short Clip"
     }
   },
   "errors": {
@@ -835,7 +930,9 @@
     "expand": "Expand",
     "collapse": "Collapse",
     "resizerTitle": "Drag to resize the panel, double-click to reset",
-    "resetWidthToast": "Width reset to default"
+    "resetWidthToast": "Width reset to default",
+    "emptyNodeTitle": "Select a workflow node on the left",
+    "emptyNodeHint": "Click any pipeline stage to inspect or configure its model, prompt, and parameters."
   },
   "asr": {
     "engine": {
@@ -1032,5 +1129,14 @@
         "working": "Deleting…"
       }
     }
+  },
+  "timeline": {
+    "trackAriaLabel": "Subtitle timeline navigator",
+    "jumpPlaceholder": "#id or MM:SS",
+    "jumpAriaLabel": "Jump to #id, MM:SS, HH:MM:SS, or seconds",
+    "jumpAction": "Jump",
+    "prevCue": "Previous cue",
+    "nextCue": "Next cue",
+    "cuePosition": "#{id} · {time}"
   }
 }

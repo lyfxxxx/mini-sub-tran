@@ -13,7 +13,8 @@
     "enabled": "已啟用",
     "disabled": "已停用",
     "optional": "可選",
-    "loading": "載入中..."
+    "loading": "載入中...",
+    "done": "完成"
   },
   "nav": {
     "newTask": "新增任務",
@@ -26,7 +27,24 @@
     "batchGroup": "批次任務 ({count})",
     "collapse": "收合",
     "expand": "展開",
-    "toggleTheme": "切換淺色 / 深色"
+    "toggleTheme": "切換淺色 / 深色",
+    "manageHistory": "批次管理",
+    "selectAll": "全選",
+    "clearSelection": "清空選取",
+    "selectedCount": "已選 {count} 項",
+    "deleteSelected": "刪除 ({count})",
+    "revealSourceMedia": "在檔案管理員中顯示來源檔案",
+    "deleteTask": "刪除任務",
+    "deleteModal": {
+      "singleTitle": "確定移除任務「{title}」？",
+      "batchTitle": "確定移除選取的 {count} 個任務？",
+      "safeNotice": "僅移除歷史記錄與本機暫存快取，不會刪除原始影音檔案及已匯出的字幕/合成影片。",
+      "runningWarning": "其中包含正在執行的任務，確認後將立即中止目前處理再清理記錄。",
+      "confirm": "確認移除",
+      "deleting": "移除中...",
+      "deleted": "已移除 {count} 個任務",
+      "deletedWithFreed": "已移除 {count} 個任務，釋放 {size} 快取"
+    }
   },
   "readiness": {
     "dimensions": {
@@ -194,7 +212,15 @@
     "asrRouteLanguage": "{lang} 路由",
     "asrRouteDegraded": "路由失效已降級",
     "asrRouteProbePending": "AUTO 待偵測",
-    "asrRouteFallback": "兜底模型"
+    "asrRouteFallback": "兜底模型",
+    "defaultsSummary": "預設範本：{preset} · 目標：{target} · {asr}",
+    "scopeAllFiles": "全部檔案統一設定",
+    "scopeEditingFile": "獨立設定：{file}",
+    "fileCustomizedBadge": "已獨立設定",
+    "syncConfigToAll": "同步至全部檔案",
+    "resetFileOverride": "恢復跟隨預設",
+    "estimatedEta": "預計 {eta}",
+    "activeFileSubtotal": "目前檔案：{cost}"
   },
   "batch": {
     "title": "批次任務佇列",
@@ -322,6 +348,30 @@
         "degradedFallback": "降級回退",
         "defaultFallback": "兜底模型"
       }
+    },
+    "invalidation": {
+      "cacheHit": "重用快取",
+      "willRerun": "將重跑",
+      "rerunAffected": "重跑受影響步驟",
+      "reasons": {
+        "node_config_changed": "從「{step}」起偵測到節點參數或啟用狀態變更，續跑/重跑時僅重算受影響節點。",
+        "global_asr_changed": "全域 ASR 路由設定已變更，目前仍保留完整歷史結果，重跑將自「{step}」起套用新路由。",
+        "task_params_changed": "任務媒體參數或來源音軌設定已變更，繼續執行將自「{step}」重新提取。",
+        "topology_changed": "工作流程節點增刪或順序調整生效於「{step}」，重跑將更新下游步驟。",
+        "cache_missing": "本機快取檔案遺失，目前仍保留已儲存結果；如需重建，請從「{step}」重跑。",
+        "previous_run_incomplete": "上次執行在「{step}」處中斷未完成，繼續執行將從此處接續。"
+      }
+    },
+    "durationBar": {
+      "title": "各階段耗時分佈",
+      "estimatedTag": "含預估",
+      "totalActual": "總計 {duration}",
+      "totalEstimated": "預計總耗時 {duration}"
+    },
+    "liveTelemetry": {
+      "elapsed": "已執行 {time}",
+      "etaRemaining": "剩餘約 {eta}",
+      "batchProgress": "批次 {completed}/{total}"
     }
   },
   "proofread": {
@@ -365,7 +415,9 @@
     "qualityShortCps": "語速",
     "qualityShortLeak": "洩漏",
     "qualityShortScript": "譯文",
-    "shortcutsHint": "⌘/Ctrl+S 儲存 · ⌘/Ctrl+F 搜尋 · Alt+↑/↓ 跳轉告警 · Enter 下一條"
+    "shortcutsHint": "⌘/Ctrl+S 儲存 · ⌘/Ctrl+F 搜尋 · Alt+↑/↓ 跳轉告警 · Enter 下一條",
+    "prevIssue": "上一條需關注字幕",
+    "nextIssue": "下一條需關注字幕"
   },
   "styleExport": {
     "title": "字幕樣式預覽與匯出",
@@ -429,6 +481,13 @@
     "liveSyncBadge": "即時樣式疊加",
     "prevCue": "上一句",
     "nextCue": "下一句",
+    "searchCuePlaceholder": "依 #編號、時間碼或文字搜尋全部字幕...",
+    "cuePickerCount": "已顯示 {shown} / 共 {total} 條",
+    "cuePickerEmpty": "沒有符合的字幕條目",
+    "cuePickerLoadMore": "載入更多（剩餘 {remaining} 條）",
+    "presetCardsTitle": "樣式預設圖庫",
+    "presetPreviewPrimary": "雙語字幕",
+    "presetPreviewSecondary": "Subtitle",
     "originalRatioBadge": "原影片 {ratio} · {width}×{height}",
     "selectFormatTitle": "選擇匯出格式",
     "equalPeerHint": "5 種格式同級單選，右側主按鈕隨選擇動態切換",
@@ -769,7 +828,40 @@
     "wcagBtnBadge": "按鈕對比度",
     "wcagTextBadge": "文字對比度",
     "decreaseConcurrency": "減少並行數",
-    "increaseConcurrency": "增加並行數"
+    "increaseConcurrency": "增加並行數",
+    "currencySection": "顯示幣別與即時匯率",
+    "displayCurrency": "費用顯示幣別",
+    "displayCurrencyHint": "當模型計價幣別與顯示幣別不同時，會自動換算並在括號中保留原幣別金額",
+    "displayCurrencyAuto": "跟隨介面語言（目前：{currency}）",
+    "exchangeRatesLabel": "參考匯率（基準 1 USD）",
+    "exchangeRatesHint": "資料來自公開匯率服務，離線時自動回退至內建參考匯率",
+    "refreshRates": "立即重新整理",
+    "refreshingRates": "更新中...",
+    "ratesRefreshed": "即時匯率已更新",
+    "ratesRefreshFallback": "暫時無法連線至線上匯率服務，已改用內建參考匯率",
+    "rateSourceLive": "即時匯率",
+    "rateSourceFallback": "內建回退",
+    "rateSourceManual": "手動鎖定",
+    "ratesUpdatedAt": "更新於 {time}",
+    "manualRatesToggle": "手動指定匯率",
+    "manualRatesHint": "啟用後將以下方填寫的固定匯率覆蓋即時行情",
+    "manualRateFormula": "1 USD = {currency}",
+    "resetManualRates": "恢復線上匯率"
+  },
+  "currency": {
+    "names": {
+      "usd": "美元",
+      "cny": "人民幣",
+      "eur": "歐元",
+      "jpy": "日圓",
+      "gbp": "英鎊",
+      "hkd": "港幣",
+      "twd": "新台幣",
+      "krw": "韓元",
+      "cad": "加幣",
+      "aud": "澳幣",
+      "sgd": "新加坡元"
+    }
   },
   "workflow": {
     "preset": {
@@ -808,8 +900,11 @@
     "template": {
       "classic": "經典白字黑描邊",
       "cinema": "電影黃白雙色",
-      "boxed": "半透明黑底框",
-      "minimal": "極簡純字"
+      "boxed": "播客暗底框",
+      "minimal": "極簡清晰",
+      "broadcast": "新聞高對比",
+      "bilingual_study": "雙語學習",
+      "vertical_short": "直式短影音"
     }
   },
   "errors": {
@@ -835,7 +930,9 @@
     "expand": "展開",
     "collapse": "收合",
     "resizerTitle": "左右拖曳調整右欄寬度，雙擊恢復預設",
-    "resetWidthToast": "已恢復預設寬度"
+    "resetWidthToast": "已恢復預設寬度",
+    "emptyNodeTitle": "從左側選擇流程節點",
+    "emptyNodeHint": "點擊任意階段節點即可在此檢視或調整模型、提示詞與參數設定。"
   },
   "asr": {
     "engine": {
@@ -1032,5 +1129,14 @@
         "working": "刪除中…"
       }
     }
+  },
+  "timeline": {
+    "trackAriaLabel": "字幕時間軸導覽器",
+    "jumpPlaceholder": "#編號 或 MM:SS",
+    "jumpAriaLabel": "輸入 #編號、MM:SS、HH:MM:SS 或秒數快速跳轉",
+    "jumpAction": "跳轉",
+    "prevCue": "上一條字幕",
+    "nextCue": "下一條字幕",
+    "cuePosition": "#{id} · {time}"
   }
 }
