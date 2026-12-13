@@ -4,6 +4,7 @@ import { apiClient, isMockRuntime } from '@/api/client';
 import type {
   CoreErrorPayload,
   CostUpdatedEvent,
+  DeleteTaskResult,
   NodeStatus,
   NodeStatusEvent,
   ProofreadDocDto,
@@ -13,6 +14,8 @@ import type {
   TaskProgressEvent,
   UpdateTaskSnapshotRequest,
 } from '@/bindings';
+import { useAppStore } from '@/stores/useAppStore';
+import { useConfigStore } from '@/stores/useConfigStore';
 
 export interface LiveNodeState {
   status: NodeStatus;
@@ -296,6 +299,46 @@ export const useTaskStore = defineStore('task', () => {
     }
   }
 
+  function applyTaskDeletionOutcome(result: DeleteTaskResult): DeleteTaskResult {
+    const appStore = useAppStore();
+    const deletedSet = new Set(result.deleted_ids);
+
+    if (
+      (activeTaskId.value && deletedSet.has(activeTaskId.value)) ||
+      (appStore.selectedTaskId && deletedSet.has(appStore.selectedTaskId))
+    ) {
+      clear();
+      appStore.navigateTo('new-task', { taskId: null });
+    }
+    return result;
+  }
+
+  async function finalizeTaskDeletion(result: DeleteTaskResult): Promise<DeleteTaskResult> {
+    const appStore = useAppStore();
+    const configStore = useConfigStore();
+    applyTaskDeletionOutcome(result);
+    await appStore.refreshHistory();
+    if (
+      appStore.activeView === 'batch' &&
+      appStore.selectedBatchId &&
+      !appStore.history.some((item) => item.batch_id === appStore.selectedBatchId)
+    ) {
+      appStore.navigateTo('new-task', { batchId: null });
+    }
+    void configStore.refreshCacheStats().catch(() => undefined);
+    return result;
+  }
+
+  async function deleteTask(taskId: string): Promise<DeleteTaskResult> {
+    const result = await apiClient.deleteTask(taskId);
+    return finalizeTaskDeletion(result);
+  }
+
+  async function deleteTasksBatch(taskIds: string[]): Promise<DeleteTaskResult> {
+    const result = await apiClient.deleteTasksBatch(taskIds);
+    return finalizeTaskDeletion(result);
+  }
+
   function handleCostUpdatedEvent(ev: CostUpdatedEvent): void {
     if (activeTaskId.value !== ev.task_id || activeTaskDetail.value?.task.id !== ev.task_id) {
       return;
@@ -326,6 +369,8 @@ export const useTaskStore = defineStore('task', () => {
     saveProofread,
     pauseActiveTask,
     rerunFromStep,
+    deleteTask,
+    deleteTasksBatch,
     handleTaskProgressEvent,
     handleNodeStatusEvent,
     handleCostUpdatedEvent,

@@ -6,11 +6,13 @@ import type {
   AsrProviderDto,
   CacheStatsDto,
   ConfiguredLocalModel,
+  Currency,
   DirCheckDto,
   DownloadableAssetDto,
   DownloadPhase,
   DownloadProgressEvent,
   EngineStatusDto,
+  ExchangeRatesSnapshot,
   GgmlHeaderInfo,
   HardwareProfileDto,
   ImportAssetResultDto,
@@ -40,6 +42,7 @@ import {
   type ReadinessSnapshot,
 } from '@/utils/readiness';
 import { cloneData } from '@/utils/workflow';
+import { defaultDisplayCurrencyForLocale, resolveEffectiveRates } from '@/utils/currency';
 
 /** Per-asset download progress mirrored from `download-progress-event`. */
 /** Result of a connectivity probe: the raw result plus whether it describes the saved provider. */
@@ -84,6 +87,10 @@ export function defaultSettingsFallback(): AppSettings {
     hf_mirror_base: null,
     proxy_url: null,
     usd_to_cny_rate: null,
+    display_currency: null,
+    exchange_rates: null,
+    manual_exchange_rates: {},
+    use_manual_exchange_rates: false,
     minimize_to_tray_on_close: true,
     onboarding_completed: false,
     llm_skip_mode: false,
@@ -114,11 +121,20 @@ export const useConfigStore = defineStore('config', () => {
   const hardwareProfile = ref<HardwareProfileDto | null>(null);
   const testingProviderIds = ref<Record<string, boolean>>({});
   const providerTestErrors = ref<Record<string, string>>({});
+  const exchangeRates = ref<ExchangeRatesSnapshot | null>(null);
+  const loadingExchangeRates = ref(false);
   const loading = ref(false);
   const bootstrapped = ref(false);
 
   const { applyTheme } = useTheme();
-  const { setUiLanguage } = useI18n();
+  const { setUiLanguage, currentLocale } = useI18n();
+
+  const effectiveDisplayCurrency = computed<Currency>(
+    () => settings.value.display_currency ?? defaultDisplayCurrencyForLocale(currentLocale.value),
+  );
+  const effectiveExchangeRates = computed<ExchangeRatesSnapshot>(() =>
+    resolveEffectiveRates(settings.value, exchangeRates.value),
+  );
 
   let settingsSaveChain: Promise<void> = Promise.resolve();
   let settingsSaveSeq = 0;
@@ -349,6 +365,23 @@ export const useConfigStore = defineStore('config', () => {
   async function loadSystemFonts(): Promise<SystemFont[]> {
     systemFonts.value = await apiClient.listSystemFonts();
     return systemFonts.value;
+  }
+
+  async function loadExchangeRates(): Promise<ExchangeRatesSnapshot> {
+    const snap = await apiClient.getExchangeRates();
+    exchangeRates.value = snap;
+    return snap;
+  }
+
+  async function refreshExchangeRates(): Promise<ExchangeRatesSnapshot> {
+    loadingExchangeRates.value = true;
+    try {
+      const snap = await apiClient.refreshExchangeRates();
+      exchangeRates.value = snap;
+      return snap;
+    } finally {
+      loadingExchangeRates.value = false;
+    }
   }
 
   async function refreshCacheStats(): Promise<CacheStatsDto> {
@@ -694,6 +727,9 @@ export const useConfigStore = defineStore('config', () => {
         ]);
 
       settings.value = loadedSettings;
+      if (loadedSettings.exchange_rates) {
+        exchangeRates.value = loadedSettings.exchange_rates;
+      }
       workflowPresets.value = presetsDto;
       styleTemplates.value = stylesDto;
       llmProviders.value = providersDto.llm_providers;
@@ -709,6 +745,7 @@ export const useConfigStore = defineStore('config', () => {
 
       void detectRegion();
       void loadHardwareProfile().catch(() => undefined);
+      void loadExchangeRates().catch(() => undefined);
 
       const appStore = useAppStore();
       const state = readiness.value;
@@ -743,7 +780,7 @@ export const useConfigStore = defineStore('config', () => {
   async function loadAll(): Promise<void> {
     loading.value = true;
     try {
-      const [loadedSettings, presets, styles, providersDto, engines, cache, catalog] =
+      const [loadedSettings, presets, styles, providersDto, engines, cache, catalog, loadedRates] =
         await Promise.all([
           apiClient.getSettings(),
           apiClient.listWorkflowPresets(),
@@ -752,9 +789,11 @@ export const useConfigStore = defineStore('config', () => {
           apiClient.getEngineStatus(),
           apiClient.getCacheStats(),
           apiClient.listDownloadableAssets(),
+          apiClient.getExchangeRates().catch(() => null),
         ]);
 
       settings.value = loadedSettings;
+      exchangeRates.value = loadedRates ?? loadedSettings.exchange_rates ?? null;
       downloadCatalog.value = catalog;
       workflowPresets.value = presets;
       styleTemplates.value = styles;
@@ -783,6 +822,10 @@ export const useConfigStore = defineStore('config', () => {
     hardwareProfile,
     testingProviderIds,
     providerTestErrors,
+    exchangeRates,
+    loadingExchangeRates,
+    effectiveDisplayCurrency,
+    effectiveExchangeRates,
     loading,
     bootstrapped,
     readiness,
@@ -790,6 +833,8 @@ export const useConfigStore = defineStore('config', () => {
     loadSettings,
     saveSettings,
     patchSettings,
+    loadExchangeRates,
+    refreshExchangeRates,
     loadWorkflowPresets,
     saveWorkflowPreset,
     deleteWorkflowPreset,

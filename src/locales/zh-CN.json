@@ -13,7 +13,8 @@
     "enabled": "已启用",
     "disabled": "已停用",
     "optional": "可选",
-    "loading": "加载中..."
+    "loading": "加载中...",
+    "done": "完成"
   },
   "nav": {
     "newTask": "新建任务",
@@ -26,7 +27,22 @@
     "batchGroup": "批量任务 ({count})",
     "collapse": "收起",
     "expand": "展开",
-    "toggleTheme": "切换浅色 / 深色"
+    "toggleTheme": "切换浅色 / 深色",
+    "manageHistory": "批量管理",
+    "selectAll": "全选",
+    "clearSelection": "清空选择",
+    "selectedCount": "已选 {count} 项",
+    "deleteSelected": "删除 ({count})",
+    "revealSourceMedia": "在文件管理器中显示原文件",
+    "deleteTask": "删除任务",
+    "deleteModal": {
+      "singleTitle": "确定移除任务「{title}」？",
+      "batchTitle": "确定移除选中的 {count} 个任务？",
+      "safeNotice": "仅移除历史记录与本地临时缓存，不会删除原始音视频文件及已导出的字幕/合成视频。",
+      "runningWarning": "其中包含正在运行的任务，确认后将立即中止当前处理再清理记录。",
+      "confirm": "确认移除",
+      "deleting": "移除中..."
+    }
   },
   "readiness": {
     "dimensions": {
@@ -769,7 +785,40 @@
     "wcagBtnBadge": "按钮对比度",
     "wcagTextBadge": "文字对比度",
     "decreaseConcurrency": "减少并发数",
-    "increaseConcurrency": "增加并发数"
+    "increaseConcurrency": "增加并发数",
+    "currencySection": "显示币种与实时汇率",
+    "displayCurrency": "费用显示币种",
+    "displayCurrencyHint": "当模型计价币种与显示币种不同时，自动按汇率折算并括号保留原币种金额",
+    "displayCurrencyAuto": "跟随界面语言（当前：{currency}）",
+    "exchangeRatesLabel": "参考汇率（基准 1 USD）",
+    "exchangeRatesHint": "数据源自公开汇率接口，离线时回退内置参考汇率",
+    "refreshRates": "立即刷新",
+    "refreshingRates": "刷新中...",
+    "ratesRefreshed": "实时汇率已更新",
+    "ratesRefreshFallback": "暂时无法连接在线汇率服务，已使用内置参考汇率",
+    "rateSourceLive": "实时汇率",
+    "rateSourceFallback": "内置回退",
+    "rateSourceManual": "手动锁定",
+    "ratesUpdatedAt": "更新于 {time}",
+    "manualRatesToggle": "手动指定汇率",
+    "manualRatesHint": "开启后将使用下方填写的固定汇率覆盖在线行情",
+    "manualRateFormula": "1 USD = {currency}",
+    "resetManualRates": "恢复在线汇率"
+  },
+  "currency": {
+    "names": {
+      "usd": "美元",
+      "cny": "人民币",
+      "eur": "欧元",
+      "jpy": "日元",
+      "gbp": "英镑",
+      "hkd": "港元",
+      "twd": "新台币",
+      "krw": "韩元",
+      "cad": "加元",
+      "aud": "澳元",
+      "sgd": "新加坡元"
+    }
   },
   "workflow": {
     "preset": {
@@ -838,7 +887,9 @@
     "expand": "展开",
     "collapse": "收起",
     "resizerTitle": "左右拖动调节右栏宽度，双击恢复默认",
-    "resetWidthToast": "已恢复默认宽度"
+    "resetWidthToast": "已恢复默认宽度",
+    "emptyNodeTitle": "从左侧选择流程节点",
+    "emptyNodeHint": "点击任意阶段节点即可在此查看或调整模型、提示词与参数设置。"
   },
   "asr": {
     "engine": {

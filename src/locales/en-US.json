@@ -13,7 +13,8 @@
     "enabled": "Enabled",
     "disabled": "Disabled",
     "optional": "Optional",
-    "loading": "Loading..."
+    "loading": "Loading...",
+    "done": "Done"
   },
   "nav": {
     "newTask": "New Task",
@@ -26,7 +27,22 @@
     "batchGroup": "Batch ({count})",
     "collapse": "Collapse",
     "expand": "Expand",
-    "toggleTheme": "Toggle light / dark"
+    "toggleTheme": "Toggle light / dark",
+    "manageHistory": "Manage",
+    "selectAll": "Select all",
+    "clearSelection": "Clear",
+    "selectedCount": "{count} selected",
+    "deleteSelected": "Delete ({count})",
+    "revealSourceMedia": "Reveal source file in file manager",
+    "deleteTask": "Delete task",
+    "deleteModal": {
+      "singleTitle": "Remove \"{title}\" from history?",
+      "batchTitle": "Remove {count} selected tasks?",
+      "safeNotice": "Only removes the task history and temporary cache. Original media files and exported subtitles/videos remain untouched.",
+      "runningWarning": "One or more selected tasks are still running and will be cancelled before cleanup.",
+      "confirm": "Confirm removal",
+      "deleting": "Removing..."
+    }
   },
   "readiness": {
     "dimensions": {
@@ -769,7 +785,40 @@
     "wcagBtnBadge": "Button contrast",
     "wcagTextBadge": "Text contrast",
     "decreaseConcurrency": "Decrease concurrency",
-    "increaseConcurrency": "Increase concurrency"
+    "increaseConcurrency": "Increase concurrency",
+    "currencySection": "Display Currency & Exchange Rates",
+    "displayCurrency": "Display Currency",
+    "displayCurrencyHint": "Converts foreign-currency model costs using the active rate while keeping native amounts in parentheses",
+    "displayCurrencyAuto": "Follow UI language (currently {currency})",
+    "exchangeRatesLabel": "Reference Rates (Base 1 USD)",
+    "exchangeRatesHint": "Fetched from public FX endpoints and falls back to built-in reference rates offline",
+    "refreshRates": "Refresh now",
+    "refreshingRates": "Refreshing...",
+    "ratesRefreshed": "Live exchange rates updated",
+    "ratesRefreshFallback": "Unable to reach live FX services; built-in fallback rates remain active",
+    "rateSourceLive": "Live FX",
+    "rateSourceFallback": "Built-in Fallback",
+    "rateSourceManual": "Manual Override",
+    "ratesUpdatedAt": "Updated {time}",
+    "manualRatesToggle": "Manual exchange rate overrides",
+    "manualRatesHint": "When enabled, fixed rates entered below override fetched FX quotes",
+    "manualRateFormula": "1 USD = {currency}",
+    "resetManualRates": "Restore live rates"
+  },
+  "currency": {
+    "names": {
+      "usd": "US Dollar",
+      "cny": "Chinese Yuan",
+      "eur": "Euro",
+      "jpy": "Japanese Yen",
+      "gbp": "British Pound",
+      "hkd": "Hong Kong Dollar",
+      "twd": "New Taiwan Dollar",
+      "krw": "South Korean Won",
+      "cad": "Canadian Dollar",
+      "aud": "Australian Dollar",
+      "sgd": "Singapore Dollar"
+    }
   },
   "workflow": {
     "preset": {
@@ -838,7 +887,9 @@
     "expand": "Expand",
     "collapse": "Collapse",
     "resizerTitle": "Drag to resize the panel, double-click to reset",
-    "resetWidthToast": "Width reset to default"
+    "resetWidthToast": "Width reset to default",
+    "emptyNodeTitle": "Select a workflow node on the left",
+    "emptyNodeHint": "Click any pipeline stage to inspect or configure its model, prompt, and parameters."
   },
   "asr": {
     "engine": {

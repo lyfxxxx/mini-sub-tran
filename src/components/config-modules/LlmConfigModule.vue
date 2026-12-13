@@ -6,6 +6,7 @@ import type { Currency, LlmModelConfig, LlmProviderDto } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
+import { ALL_CURRENCIES } from '@/utils/currency';
 import { READINESS_STATUS_TONE } from '@/utils/readiness';
 
 const props = withDefaults(
@@ -497,6 +498,7 @@ const saveButtonClass = computed(() => props.host === 'workbench' && !skipMode.v
                 <th class="py-1.5 pr-2 font-medium">{{ t('models.inputPrice') }}</th>
                 <th class="py-1.5 pr-2 font-medium">{{ t('models.cachedInputPrice') }}</th>
                 <th class="py-1.5 pr-2 font-medium">{{ t('models.outputPrice') }}</th>
+                <th class="py-1.5 pr-2 font-medium">{{ t('models.currency') }}</th>
                 <th class="py-1.5 pr-2 font-medium">{{ t('models.supportsThinking') }}</th>
                 <th class="py-1.5 pr-2 font-medium">{{ t('models.isLocalFree') }}</th>
                 <th class="py-1.5 font-medium" />
@@ -546,6 +548,19 @@ const saveButtonClass = computed(() => props.host === 'workbench' && !skipMode.v
                     :disabled="model.is_local_free"
                     class="w-[72px] rounded-[7px] border border-hairline bg-input-bg px-2 py-1 text-xs tabular-nums text-ink disabled:opacity-50"
                   />
+                </td>
+                <td class="py-1.5 pr-2">
+                  <select
+                    v-model="model.currency"
+                    :data-testid="`llm-model-currency-${index}`"
+                    :disabled="model.is_local_free"
+                    :aria-label="t('models.currency')"
+                    class="w-[96px] rounded-[7px] border border-hairline bg-input-bg px-2 py-1 text-xs text-ink disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  >
+                    <option v-for="curr in ALL_CURRENCIES" :key="curr.code" :value="curr.code">
+                      {{ curr.iso }} ({{ curr.symbol }})
+                    </option>
+                  </select>
                 </td>
                 <td class="py-1.5 pr-2">
                   <input

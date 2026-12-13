@@ -335,3 +335,5 @@ export function aggregateBatchStats(
     hasActualSpend,
   };
 }
+
+export { formatDurationRange } from '@/utils/currency';

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted } from 'vue';
 import { AlertCircle, Settings2, X } from 'lucide-vue-next';
+import AppTooltip from '@/components/AppTooltip.vue';
 import SidebarNav from '@/components/SidebarNav.vue';
 import ToastBanner from '@/components/ToastBanner.vue';
 import BatchView from '@/views/BatchView.vue';
@@ -118,5 +119,6 @@ onUnmounted(() => {
       </div>
     </main>
     </template>
+    <AppTooltip />
   </div>
 </template>

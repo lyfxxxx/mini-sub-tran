@@ -33,8 +33,12 @@ import { SUPPORTED_MAJOR_LANGUAGES, useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import {
+  formatDualCurrency,
+  formatDualCurrencyRange,
+  formatMixedTotals,
+} from '@/utils/currency';
+import {
   fileBasename,
-  formatCurrency,
   formatMediaDuration,
   formatTokenCount,
   sumEstimatedTokens,
@@ -488,24 +492,12 @@ const costTotalRangeText = computed(() => {
     return t('cost.noData');
   }
   if (summary.totals_by_currency.length > 0) {
-    return summary.totals_by_currency
-      .map((amt) => {
-        if (summary.stage === 'final' || amt.actual_spent > 0) {
-          const actual = formatCurrency(amt.actual_spent, amt.currency);
-          if (amt.estimated_max > 0) {
-            return `${actual} + ${t('cost.estimatedRange', {
-              min: formatCurrency(amt.estimated_min, amt.currency),
-              max: formatCurrency(amt.estimated_max, amt.currency),
-            })}`;
-          }
-          return actual;
-        }
-        return t('cost.estimatedRange', {
-          min: formatCurrency(amt.estimated_min, amt.currency),
-          max: formatCurrency(amt.estimated_max, amt.currency),
-        });
-      })
-      .join(' + ');
+    return formatMixedTotals(
+      summary.totals_by_currency,
+      summary.stage,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    );
   }
   if (summary.has_unconfigured_pricing) {
     return t('cost.unconfigured');
@@ -584,12 +576,22 @@ function formatStepCost(step: StepCostSummary): string {
   }
   const currency = step.currency ?? 'usd';
   if (state.kind === 'estimated_range') {
-    return t('cost.estimatedRange', {
-      min: formatCurrency(state.min, currency),
-      max: formatCurrency(state.max, currency),
-    });
+    return formatDualCurrencyRange(
+      state.min,
+      state.max,
+      currency,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    );
   }
-  return t('cost.actual', { amount: formatCurrency(step.actual_cost ?? 0, currency) });
+  return t('cost.actual', {
+    amount: formatDualCurrency(
+      step.actual_cost ?? 0,
+      currency,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    ),
+  });
 }
 
 function skippedAmount(step: StepCostSummary | undefined): string {
@@ -599,10 +601,20 @@ function skippedAmount(step: StepCostSummary | undefined): string {
   const state = step.price_state;
   const currency = step.currency ?? 'usd';
   if (state.kind === 'estimated_range') {
-    return `${formatCurrency(state.min, currency)}+`;
+    return `${formatDualCurrency(
+      state.min,
+      currency,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    )}+`;
   }
   if (state.kind === 'actual') {
-    return formatCurrency(step.actual_cost ?? 0, currency);
+    return formatDualCurrency(
+      step.actual_cost ?? 0,
+      currency,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    );
   }
   if (state.kind === 'local_free') {
     return t('cost.localFree');

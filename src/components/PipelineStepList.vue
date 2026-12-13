@@ -39,8 +39,12 @@ import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { useTaskStore, type LiveNodeState } from '@/stores/useTaskStore';
 import {
+  formatDualCurrency,
+  formatDualCurrencyRange,
+  formatMixedTotals,
+} from '@/utils/currency';
+import {
   formatCueTimestamp,
-  formatCurrency,
   formatPercent,
   formatStepDuration,
   formatTokenCount,
@@ -228,18 +232,12 @@ const costTotalKpiText = computed(() => {
     return '—';
   }
   if (summary.totals_by_currency.length > 0) {
-    return summary.totals_by_currency
-      .map((amt) => {
-        if (summary.stage === 'final' || amt.actual_spent > 0) {
-          const actual = formatCurrency(amt.actual_spent, amt.currency);
-          if (amt.estimated_max > 0) {
-            return `${actual} + ${formatCurrency(amt.estimated_min, amt.currency)}–${formatCurrency(amt.estimated_max, amt.currency)}`;
-          }
-          return actual;
-        }
-        return `${formatCurrency(amt.estimated_min, amt.currency)}–${formatCurrency(amt.estimated_max, amt.currency)}`;
-      })
-      .join(' + ');
+    return formatMixedTotals(
+      summary.totals_by_currency,
+      summary.stage,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    );
   }
   if (summary.has_unconfigured_pricing) {
     return t('cost.unconfigured');
@@ -531,12 +529,20 @@ function formatStepCostLabel(step: StepCostSummary): string {
   }
   const cur = step.currency ?? 'usd';
   if (ps.kind === 'estimated_range') {
-    return t('cost.estimatedRange', {
-      min: formatCurrency(ps.min, cur),
-      max: formatCurrency(ps.max, cur),
-    });
+    return formatDualCurrencyRange(
+      ps.min,
+      ps.max,
+      cur,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    );
   }
-  return formatCurrency(step.actual_cost ?? 0, cur);
+  return formatDualCurrency(
+    step.actual_cost ?? 0,
+    cur,
+    configStore.effectiveDisplayCurrency,
+    configStore.effectiveExchangeRates,
+  );
 }
 
 function formatStepTokenLabel(step: StepCostSummary): string | null {
@@ -970,7 +976,16 @@ defineExpose({
                       :key="`savings-${amt.currency}`"
                       class="text-xs text-emerald-700 dark:text-emerald-300 tabular-nums"
                     >
-                      {{ t('cost.cacheSavings', { amount: formatCurrency(amt.cache_savings, amt.currency) }) }}
+                      {{
+                        t('cost.cacheSavings', {
+                          amount: formatDualCurrency(
+                            amt.cache_savings,
+                            amt.currency,
+                            configStore.effectiveDisplayCurrency,
+                            configStore.effectiveExchangeRates,
+                          ),
+                        })
+                      }}
                     </span>
                   </div>
                 </div>

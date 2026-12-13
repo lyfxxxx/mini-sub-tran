@@ -25,8 +25,10 @@ import { useI18n } from '@/composables/useI18n';
 import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import {
+  formatMixedTotals,
+} from '@/utils/currency';
+import {
   aggregateBatchStats,
-  formatCurrency,
   formatMediaDuration,
   formatTokenCount,
   statusBadgeClass,
@@ -148,9 +150,7 @@ const batchTasks = computed(() =>
     .filter((t): t is NonNullable<typeof t> => Boolean(t)),
 );
 
-const batchStats = computed(() =>
-  aggregateBatchStats(batchTasks.value, configStore.settings.usd_to_cny_rate),
-);
+const batchStats = computed(() => aggregateBatchStats(batchTasks.value, null));
 
 /** Flattened KPI strings keep `NumericTick` on a single text node. */
 const batchCostText = computed(() => {
@@ -158,20 +158,15 @@ const batchCostText = computed(() => {
   if (stats.totalsByCurrency.length === 0) {
     return t('cost.localFree');
   }
-  return stats.totalsByCurrency
-    .map((amt) => {
-      if (amt.estimated_max > 0) {
-        return t('cost.estimatedRange', {
-          min: formatCurrency(amt.estimated_min, amt.currency),
-          max: formatCurrency(amt.estimated_max, amt.currency),
-        });
-      }
-      if (amt.actual_spent > 0) {
-        return formatCurrency(amt.actual_spent, amt.currency);
-      }
-      return '\u2014';
-    })
-    .join(' + ');
+  if (!stats.totalsByCurrency.some((amt) => amt.estimated_max > 0 || amt.actual_spent > 0)) {
+    return '\u2014';
+  }
+  return formatMixedTotals(
+    stats.totalsByCurrency,
+    stats.hasActualSpend ? 'post_asr' : 'pre_run',
+    configStore.effectiveDisplayCurrency,
+    configStore.effectiveExchangeRates,
+  );
 });
 
 const batchActualSpentText = computed(() => {
@@ -179,9 +174,12 @@ const batchActualSpentText = computed(() => {
   if (stats.totalsByCurrency.length === 0) {
     return t('cost.localFree');
   }
-  return stats.totalsByCurrency
-    .map((amt) => formatCurrency(amt.actual_spent, amt.currency))
-    .join(' + ');
+  return formatMixedTotals(
+    stats.totalsByCurrency,
+    'actual_only',
+    configStore.effectiveDisplayCurrency,
+    configStore.effectiveExchangeRates,
+  );
 });
 
 const batchTokensText = computed(() => {

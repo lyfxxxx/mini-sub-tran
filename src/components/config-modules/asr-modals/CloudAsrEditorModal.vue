@@ -7,6 +7,7 @@ import { getModelBindings } from '@/utils/readiness';
 import { useEscapeToClose } from '@/composables/useEscapeToClose';
 import { useI18n } from '@/composables/useI18n';
 import { useConfigStore } from '@/stores/useConfigStore';
+import { ALL_CURRENCIES } from '@/utils/currency';
 
 const props = defineProps<{
   open: boolean;
@@ -25,6 +26,13 @@ const deleting = ref(false);
 const errorText = ref<string | null>(null);
 const testResult = ref<string | null>(null);
 const testFailed = ref(false);
+
+interface DraftProbe {
+  snapshot: string;
+  granularity: ProviderTestResult['timestamp_granularity'];
+}
+
+const draftProbe = ref<DraftProbe | null>(null);
 
 /** 12-column manual form: nothing is pre-filled except sensible transport defaults. */
 const form = reactive({
@@ -153,13 +161,6 @@ const canSubmit = computed(
     form.model.trim().length > 0 &&
     (form.hasApiKey || form.apiKey.trim().length > 0),
 );
-
-interface DraftProbe {
-  snapshot: string;
-  granularity: ProviderTestResult['timestamp_granularity'];
-}
-
-const draftProbe = ref<DraftProbe | null>(null);
 
 /** Identity of the form state a probe covered; any later edit invalidates it. */
 function draftSnapshot(): string {
@@ -372,8 +373,9 @@ useEscapeToClose(
               data-testid="cloud-asr-currency"
               class="w-full rounded-[10px] border border-hairline bg-surface px-3 py-2 text-sm text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             >
-              <option value="usd">USD</option>
-              <option value="cny">CNY</option>
+              <option v-for="curr in ALL_CURRENCIES" :key="curr.code" :value="curr.code">
+                {{ curr.iso }} ({{ curr.symbol }})
+              </option>
             </select>
           </label>
           <label class="space-y-1 sm:col-span-2">

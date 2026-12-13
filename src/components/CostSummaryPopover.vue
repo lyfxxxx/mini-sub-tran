@@ -5,8 +5,13 @@ import AccordionPanel from '@/components/AccordionPanel.vue';
 import NumericTick from '@/components/NumericTick.vue';
 import type { PipelineNode, StepCostSummary, TaskCostSummary } from '@/bindings';
 import { useI18n } from '@/composables/useI18n';
+import { useConfigStore } from '@/stores/useConfigStore';
 import {
-  formatCurrency,
+  formatDualCurrency,
+  formatDualCurrencyRange,
+  formatMixedTotals,
+} from '@/utils/currency';
+import {
   formatPercent,
   formatTokenCount,
   resolveStepI18nKey,
@@ -26,6 +31,7 @@ const props = withDefaults(
 );
 
 const { t, translateBuiltinName } = useI18n();
+const configStore = useConfigStore();
 const expanded = ref(props.defaultExpanded);
 
 const actualTotalTokens = computed(() => {
@@ -58,24 +64,12 @@ const costTotalRangeText = computed(() => {
     return t('cost.noData');
   }
   if (summary.totals_by_currency.length > 0) {
-    return summary.totals_by_currency
-      .map((amt) => {
-        if (summary.stage === 'final' || amt.actual_spent > 0) {
-          const actual = formatCurrency(amt.actual_spent, amt.currency);
-          if (amt.estimated_max > 0) {
-            return `${actual} + ${t('cost.estimatedRange', {
-              min: formatCurrency(amt.estimated_min, amt.currency),
-              max: formatCurrency(amt.estimated_max, amt.currency),
-            })}`;
-          }
-          return actual;
-        }
-        return t('cost.estimatedRange', {
-          min: formatCurrency(amt.estimated_min, amt.currency),
-          max: formatCurrency(amt.estimated_max, amt.currency),
-        });
-      })
-      .join(' + ');
+    return formatMixedTotals(
+      summary.totals_by_currency,
+      summary.stage,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    );
   }
   if (summary.has_unconfigured_pricing) {
     return t('cost.unconfigured');
@@ -118,13 +112,21 @@ function formatStepPrice(step: StepCostSummary): string {
   }
   const currency = step.currency ?? 'usd';
   if (ps.kind === 'estimated_range') {
-    return t('cost.estimatedRange', {
-      min: formatCurrency(ps.min, currency),
-      max: formatCurrency(ps.max, currency),
-    });
+    return formatDualCurrencyRange(
+      ps.min,
+      ps.max,
+      currency,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    );
   }
   return t('cost.actual', {
-    amount: formatCurrency(step.actual_cost ?? 0, currency),
+    amount: formatDualCurrency(
+      step.actual_cost ?? 0,
+      currency,
+      configStore.effectiveDisplayCurrency,
+      configStore.effectiveExchangeRates,
+    ),
   });
 }
 
