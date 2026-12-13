@@ -135,7 +135,7 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
     await appStore.refreshHistory();
 
     expect(configStore.workflowPresets).toHaveLength(3);
-    expect(configStore.styleTemplates).toHaveLength(4);
+    expect(configStore.styleTemplates).toHaveLength(7);
     expect(appStore.history.length).toBeGreaterThanOrEqual(2);
 
     await configStore.saveSettings({
@@ -225,6 +225,7 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
       batch_id: null,
       batch_name: null,
       title: 'Newer.mp4',
+      source_media_path: '/mock/media/Newer.mp4',
       source_language: 'en',
       target_language: 'zh-CN',
       status: 'completed' as const,
@@ -387,6 +388,9 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
       step_index: 1,
       status: 'running',
       progress: 0.42,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: null,
     });
@@ -402,6 +406,9 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
       step_index: 1,
       status: 'failed',
       progress: null,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: { error_code: 'ffmpeg_failed', params: { detail: 'codec failure' } },
     });
@@ -425,6 +432,9 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
       step_index: 4,
       status: 'running',
       progress: 0.25,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: null,
     });
@@ -461,6 +471,9 @@ describe('Pinia stores & offline Tauri mock adapter', () => {
       step_index: 4,
       status: 'failed',
       progress: null,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: { error_code: 'other', params: { detail: 'old error' } },
     });

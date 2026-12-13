@@ -808,8 +808,11 @@
     "template": {
       "classic": "クラシック白文字黒縁",
       "cinema": "シネマ黄白二色",
-      "boxed": "半透明黒背景ボックス",
-      "minimal": "ミニマルシャドウ"
+      "boxed": "ポッドキャスト暗背景ボックス",
+      "minimal": "ミニマルクリア",
+      "broadcast": "ニュース高コントラスト",
+      "bilingual_study": "バイリンガル学習",
+      "vertical_short": "縦型ショート動画"
     }
   },
   "errors": {

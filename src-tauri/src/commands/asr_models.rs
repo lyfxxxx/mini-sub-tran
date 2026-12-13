@@ -835,6 +835,18 @@ pub(crate) fn reveal_in_file_manager_impl(
     state: &AppState,
     path: &str,
 ) -> mini_sub_core::CoreResult<()> {
+    let canonical = validate_reveal_path(state, path)?;
+    spawn_reveal(&canonical)
+}
+
+/// Resolves the canonical target of a reveal request, rejecting anything outside the whitelist.
+///
+/// Persisted task source media is accepted as an **exact** file match only: a sibling file in the
+/// same directory is never implicitly whitelisted.
+pub(crate) fn validate_reveal_path(
+    state: &AppState,
+    path: &str,
+) -> mini_sub_core::CoreResult<PathBuf> {
     let settings = state.db.load_settings()?;
     let whitelist = reveal_whitelist(state, &settings);
     let target = PathBuf::from(path.trim());
@@ -849,13 +861,22 @@ pub(crate) fn reveal_in_file_manager_impl(
             .map(|candidate| canonical == candidate || canonical.starts_with(&candidate))
             .unwrap_or(false)
     });
-    if !allowed {
-        return Err(CoreError::InvalidWorkflow(format!(
-            "path '{}' is outside the managed assets directories",
-            canonical.display()
-        )));
+    if allowed {
+        return Ok(canonical);
     }
-    spawn_reveal(&canonical)
+    let matches_task_media = state
+        .db
+        .list_task_source_media_paths()?
+        .iter()
+        .filter_map(|raw| std::fs::canonicalize(raw.trim()).ok())
+        .any(|task_canonical| task_canonical == canonical);
+    if matches_task_media {
+        return Ok(canonical);
+    }
+    Err(CoreError::InvalidWorkflow(format!(
+        "path '{}' is outside the managed assets directories",
+        canonical.display()
+    )))
 }
 
 /// Directories the "reveal in file manager" command may open.
@@ -1384,5 +1405,37 @@ mod tests {
             "unexpected error: {err:?}"
         );
         assert!(reveal_in_file_manager_impl(&state, "   ").is_err());
+    }
+
+    #[test]
+    fn validate_reveal_path_accepts_exact_task_media_but_rejects_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(&tmp);
+        let media_dir = tmp.path().join("imported-media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let media = media_dir.join("episode-01.mp4");
+        std::fs::write(&media, b"source media").unwrap();
+        let sibling = media_dir.join("unrelated.txt");
+        std::fs::write(&sibling, b"must stay private").unwrap();
+
+        // Persist a task whose source media lives outside the managed assets tree.
+        let preset = mini_sub_core::WorkflowPreset::builtin_presets()[0].clone();
+        let task = mini_sub_core::TaskRecord::new_from_preset(
+            "task-reveal",
+            media.to_string_lossy().into_owned(),
+            &preset,
+        );
+        db_of(&state).create_task(&task).unwrap();
+
+        // Exact persisted media path is allowed (canonicalized, not parent-directory based).
+        let canonical = validate_reveal_path(&state, &media.to_string_lossy()).unwrap();
+        assert_eq!(canonical, std::fs::canonicalize(&media).unwrap());
+
+        // A sibling file in the exact same directory must still be rejected.
+        let err = validate_reveal_path(&state, &sibling.to_string_lossy()).unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidWorkflow(ref msg) if msg.contains("outside")),
+            "unexpected error: {err:?}"
+        );
     }
 }

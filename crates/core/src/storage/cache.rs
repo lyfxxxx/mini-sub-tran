@@ -111,6 +111,12 @@ impl TaskCacheStore {
         dir_size_bytes(&self.cache_root)
     }
 
+    /// Returns the byte size of one validated per-task cache directory (`0` when absent).
+    pub fn task_cache_bytes(&self, task_id: &str) -> CoreResult<u64> {
+        let dir = self.validated_task_dir(task_id)?;
+        dir_size_bytes(&dir)
+    }
+
     /// Removes all cached task directories and files inside `cache_root`.
     pub fn clear_all(&self) -> CoreResult<()> {
         let entries = match fs::read_dir(&self.cache_root) {
@@ -304,6 +310,27 @@ mod tests {
         // `task_dir` for valid id joins cleanly, and invalid id stays confined under cache_root
         assert_eq!(store.task_dir("t1"), tmp.path().join("t1"));
         assert!(store.task_dir("../escape").starts_with(tmp.path()));
+    }
+
+    #[test]
+    fn task_cache_bytes_tracks_one_task_and_resets_after_clear_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = TaskCacheStore::new(tmp.path().to_path_buf());
+        let doc = SubtitleDocument::sample_two_cues();
+
+        assert_eq!(store.task_cache_bytes("t1").unwrap(), 0);
+
+        store.write_step_doc("t1", "step_asr", &doc).unwrap();
+        store.write_proofread("t1", &doc, true).unwrap();
+        store.write_step_doc("t2", "step_asr", &doc).unwrap();
+
+        let t1_bytes = store.task_cache_bytes("t1").unwrap();
+        assert!(t1_bytes > 0);
+        assert!(t1_bytes < store.total_cache_bytes().unwrap());
+
+        store.clear_task("t1").unwrap();
+        assert_eq!(store.task_cache_bytes("t1").unwrap(), 0);
+        assert!(store.task_cache_bytes("t2").unwrap() > 0);
     }
 
     #[test]

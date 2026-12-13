@@ -808,8 +808,11 @@
     "template": {
       "classic": "经典白字黑描边",
       "cinema": "电影黄白双色",
-      "boxed": "半透明黑底框",
-      "minimal": "极简纯字"
+      "boxed": "播客暗底框",
+      "minimal": "极简清晰",
+      "broadcast": "新闻高对比",
+      "bilingual_study": "双语学习",
+      "vertical_short": "竖屏短视频"
     }
   },
   "errors": {

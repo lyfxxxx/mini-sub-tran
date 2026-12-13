@@ -106,6 +106,7 @@ describe('first-run onboarding & returning-user behaviour', () => {
       {
         id: 'legacy-task',
         title: 'legacy.mp4',
+        source_media_path: '/mock/media/legacy.mp4',
         status: 'completed',
         target_language: 'zh-CN',
         source_language: 'en',

@@ -8,13 +8,37 @@ pub const SUPPORTED_MAJOR_LANGUAGES: [&str; 8] =
     ["zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es"];
 
 /// Billing currency for model and ASR unit prices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum Currency {
     #[default]
     Usd,
     Cny,
+    Eur,
+    Jpy,
+    Gbp,
+    Hkd,
+    Twd,
+    Krw,
+    Cad,
+    Aud,
+    Sgd,
+}
+
+/// Cached USD-based exchange rates used for display conversion.
+///
+/// Keys in `rates` are canonical uppercase ISO 4217 codes and mean `1 USD = rates[CODE]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ExchangeRatesSnapshot {
+    pub base: Currency,
+    pub rates: BTreeMap<String, f64>,
+    pub updated_at: Option<String>,
+    pub source: String,
+    pub is_fallback: bool,
 }
 
 /// Optional unit prices per 1M tokens for an LLM model.
@@ -250,6 +274,18 @@ pub struct AppSettings {
     /// Optional per-language routes keyed by the normalized language key (`zh`, `ja`, …).
     #[serde(default)]
     pub asr_language_routes: BTreeMap<String, AsrLanguageRoute>,
+    /// Preferred cost display currency; `None` lets the frontend infer it from the UI locale.
+    #[serde(default)]
+    pub display_currency: Option<Currency>,
+    /// Last successfully fetched live exchange rates (USD-based).
+    #[serde(default)]
+    pub exchange_rates: Option<ExchangeRatesSnapshot>,
+    /// Manual per-currency overrides keyed by uppercase ISO code (`"CNY"`, `"EUR"`, …).
+    #[serde(default)]
+    pub manual_exchange_rates: BTreeMap<String, f64>,
+    /// When `true`, `manual_exchange_rates` is layered over the live/fallback snapshot.
+    #[serde(default)]
+    pub use_manual_exchange_rates: bool,
 }
 
 impl Default for AppSettings {
@@ -285,6 +321,10 @@ impl Default for AppSettings {
             asr_fallback_model_ref: None,
             asr_auto_pre_detect: true,
             asr_language_routes: BTreeMap::new(),
+            display_currency: None,
+            exchange_rates: None,
+            manual_exchange_rates: BTreeMap::new(),
+            use_manual_exchange_rates: false,
         }
     }
 }
@@ -348,6 +388,36 @@ mod tests {
         assert!(!settings.onboarding_completed);
         assert!(!settings.llm_skip_mode);
         assert!(settings.verified_provider_fingerprints.is_empty());
+        assert_eq!(settings.display_currency, None);
+        assert_eq!(settings.exchange_rates, None);
+        assert!(settings.manual_exchange_rates.is_empty());
+        assert!(!settings.use_manual_exchange_rates);
+    }
+
+    #[test]
+    fn currency_enum_exposes_eleven_snake_case_iso_variants() {
+        let all = [
+            (Currency::Usd, "usd"),
+            (Currency::Cny, "cny"),
+            (Currency::Eur, "eur"),
+            (Currency::Jpy, "jpy"),
+            (Currency::Gbp, "gbp"),
+            (Currency::Hkd, "hkd"),
+            (Currency::Twd, "twd"),
+            (Currency::Krw, "krw"),
+            (Currency::Cad, "cad"),
+            (Currency::Aud, "aud"),
+            (Currency::Sgd, "sgd"),
+        ];
+        for (currency, expected) in all {
+            let json = serde_json::to_string(&currency).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let decoded: Currency = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, currency);
+        }
+        assert_eq!(Currency::default(), Currency::Usd);
+        // `PartialOrd`/`Ord` keep declaration order stable for `BTreeMap` keys.
+        assert!(Currency::Usd < Currency::Cny);
     }
 
     #[test]

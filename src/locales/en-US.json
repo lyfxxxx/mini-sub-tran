@@ -808,8 +808,11 @@
     "template": {
       "classic": "Classic White & Black Outline",
       "cinema": "Cinema Gold & White",
-      "boxed": "Translucent Black Box",
-      "minimal": "Minimal Shadow"
+      "boxed": "Podcast Dark Box",
+      "minimal": "Minimal Clean",
+      "broadcast": "Broadcast High Contrast",
+      "bilingual_study": "Bilingual Study",
+      "vertical_short": "Vertical Short Clip"
     }
   },
   "errors": {

@@ -51,6 +51,11 @@ pub struct StepCostSummary {
     pub actual_cost: Option<f64>,
     pub cache_hit_rate: Option<f64>,
     pub cache_savings: Option<f64>,
+    /// Estimated wall-clock duration interval for this step, in milliseconds.
+    #[serde(default)]
+    pub estimated_duration_ms_min: Option<u64>,
+    #[serde(default)]
+    pub estimated_duration_ms_max: Option<u64>,
 }
 
 /// Aggregated cost figures in a single currency.
@@ -74,6 +79,11 @@ pub struct TaskCostSummary {
     pub overall_cache_hit_rate: Option<f64>,
     pub totals_by_currency: Vec<CurrencyAmount>,
     pub has_unconfigured_pricing: bool,
+    /// Aggregated estimated wall-clock duration interval for the whole task, in milliseconds.
+    #[serde(default)]
+    pub estimated_total_duration_ms_min: Option<u64>,
+    #[serde(default)]
+    pub estimated_total_duration_ms_max: Option<u64>,
 }
 
 /// Aggregated cost summary across a batch of tasks.
@@ -107,9 +117,28 @@ mod tests {
             actual_cost: None,
             cache_hit_rate: None,
             cache_savings: None,
+            estimated_duration_ms_min: Some(1_200),
+            estimated_duration_ms_max: Some(3_400),
         };
         let json = serde_json::to_string(&summary).unwrap();
         let decoded: StepCostSummary = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, summary);
+
+        // Historical JSON without duration fields must keep deserializing.
+        let legacy = r#"{
+            "node_id": "translate",
+            "node_name": "Translate",
+            "price_state": {"kind": "actual"},
+            "currency": "usd",
+            "estimated_tokens_min": null,
+            "estimated_tokens_max": null,
+            "usage": null,
+            "actual_cost": null,
+            "cache_hit_rate": null,
+            "cache_savings": null
+        }"#;
+        let legacy_summary: StepCostSummary = serde_json::from_str(legacy).unwrap();
+        assert_eq!(legacy_summary.estimated_duration_ms_min, None);
+        assert_eq!(legacy_summary.estimated_duration_ms_max, None);
     }
 }

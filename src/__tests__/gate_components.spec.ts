@@ -1008,6 +1008,7 @@ describe('Phase 3 Task 3 UI component gates', () => {
       node_runs: [],
       has_manual_proofread_edits: false,
       invalidated_from: 0,
+      invalidation_reason: null,
     };
 
     setApiClient({
@@ -1100,6 +1101,9 @@ describe('Phase 3 Task 3 UI component gates', () => {
       step_index: 1,
       status: 'running',
       progress: 0.45,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: null,
     });
@@ -1115,6 +1119,9 @@ describe('Phase 3 Task 3 UI component gates', () => {
       step_index: 1,
       status: 'failed',
       progress: null,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: { error_code: 'ffmpeg_failed', params: { detail: 'stream decode error' } },
     });
@@ -2958,6 +2965,7 @@ describe('Motion system Task 3: shell, sidebar, and new-task micro-interactions'
       {
         id: 'run-1',
         title: 'running.mp4',
+        source_media_path: '/mock/media/running.mp4',
         status: 'running',
         target_language: 'zh-CN',
         source_language: 'en',
@@ -2969,6 +2977,7 @@ describe('Motion system Task 3: shell, sidebar, and new-task micro-interactions'
       {
         id: 'done-1',
         title: 'done.mp4',
+        source_media_path: '/mock/media/done.mp4',
         status: 'completed',
         target_language: 'zh-CN',
         source_language: 'en',
@@ -3058,6 +3067,9 @@ describe('Motion system Task 4: detail stage, dock, pipeline choreography, zero-
       step_index: 1,
       status: 'completed',
       progress: 1,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: null,
     });
@@ -3079,6 +3091,9 @@ describe('Motion system Task 4: detail stage, dock, pipeline choreography, zero-
       step_index: 2,
       status: 'running',
       progress: 0.2,
+      completed_batches: null,
+      total_batches: null,
+      partial_usage: null,
       record: null,
       error: null,
     });

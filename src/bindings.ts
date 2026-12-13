@@ -105,6 +105,28 @@ async rerunFromStep(taskId: string, stepIndex: number | null, allowOverwriteProo
 }
 },
 /**
+ * Deletes one task and its cached artifacts, leaving source media and exported files untouched.
+ */
+async deleteTask(taskId: string) : Promise<Result<DeleteTaskResult, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_task", { taskId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Deletes several tasks in one transaction, pruning batch membership and per-task caches only.
+ */
+async deleteTasksBatch(taskIds: string[]) : Promise<Result<DeleteTaskResult, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_tasks_batch", { taskIds }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Loads the task's independent proofreading subtitle document (or latest automatic step output).
  */
 async getProofread(taskId: string) : Promise<Result<ProofreadDocDto, CoreErrorPayload>> {
@@ -301,6 +323,28 @@ async saveSettings(settings: AppSettings) : Promise<Result<null, CoreErrorPayloa
 async deleteProvider(kind: ProviderKind, providerId: string) : Promise<Result<null, CoreErrorPayload>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("delete_provider", { kind, providerId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Returns the effective USD-based rate table without any network call.
+ */
+async getExchangeRates() : Promise<Result<ExchangeRatesSnapshot, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_exchange_rates") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Fetches live rates, persisting them on success and degrading to stored/builtin rates on failure.
+ */
+async refreshExchangeRates() : Promise<Result<ExchangeRatesSnapshot, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("refresh_exchange_rates") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -602,7 +646,23 @@ asr_auto_pre_detect?: boolean;
 /**
  * Optional per-language routes keyed by the normalized language key (`zh`, `ja`, …).
  */
-asr_language_routes?: Partial<{ [key in string]: AsrLanguageRoute }> }
+asr_language_routes?: Partial<{ [key in string]: AsrLanguageRoute }>; 
+/**
+ * Preferred cost display currency; `None` lets the frontend infer it from the UI locale.
+ */
+display_currency?: Currency | null; 
+/**
+ * Last successfully fetched live exchange rates (USD-based).
+ */
+exchange_rates?: ExchangeRatesSnapshot | null; 
+/**
+ * Manual per-currency overrides keyed by uppercase ISO code (`"CNY"`, `"EUR"`, …).
+ */
+manual_exchange_rates?: Partial<{ [key in string]: number }>; 
+/**
+ * When `true`, `manual_exchange_rates` is layered over the live/fallback snapshot.
+ */
+use_manual_exchange_rates?: boolean }
 /**
  * One per-language ASR route pointing at a local model or a cloud provider.
  */
@@ -726,11 +786,15 @@ export type CreateTasksResponse = { batch_id: string | null; task_ids: string[];
 /**
  * Billing currency for model and ASR unit prices.
  */
-export type Currency = "usd" | "cny"
+export type Currency = "usd" | "cny" | "eur" | "jpy" | "gbp" | "hkd" | "twd" | "krw" | "cad" | "aud" | "sgd"
 /**
  * Aggregated cost figures in a single currency.
  */
 export type CurrencyAmount = { currency: Currency; estimated_min: number; estimated_max: number; actual_spent: number; cache_savings: number }
+/**
+ * Outcome of a task or batch deletion: which rows disappeared and how much cache was reclaimed.
+ */
+export type DeleteTaskResult = { deleted_ids: string[]; freed_bytes: number }
 /**
  * Storage directory probe result for the "change download location" modal.
  */
@@ -785,6 +849,12 @@ export type EngineStatusDto = { ffmpeg_available: boolean; ffmpeg_path: string |
  */
 local_model_file_exists: Partial<{ [key in string]: boolean }>; dedicated_probe_available: boolean; dedicated_probe_path: string | null; effective_whisper_cli_dir: string; effective_model_download_dir: string; whisper_cli_version: string | null }
 /**
+ * Cached USD-based exchange rates used for display conversion.
+ * 
+ * Keys in `rates` are canonical uppercase ISO 4217 codes and mean `1 USD = rates[CODE]`.
+ */
+export type ExchangeRatesSnapshot = { base: Currency; rates: Partial<{ [key in string]: number }>; updated_at: string | null; source: string; is_fallback: boolean }
+/**
  * Execution strategy for LLM transform nodes.
  */
 export type ExecutionStrategy = "single_pass" | "two_pass_reflection"
@@ -832,6 +902,13 @@ export type ImportAssetResultDto = { engine_status: EngineStatusDto;
  * `true` when importing `ffmpeg` also registered the `ffprobe` found in the same folder.
  */
 auto_linked_ffprobe: boolean }
+/**
+ * Why a previously completed pipeline run is no longer reusable.
+ * 
+ * The variant distinguishes snapshot edits from global ASR routing drift, deleted local cache
+ * artifacts, and incomplete prior runs so the UI can render the right recovery hint.
+ */
+export type InvalidationReason = "node_config_changed" | "global_asr_changed" | "task_params_changed" | "topology_changed" | "cache_missing" | "previous_run_incomplete"
 /**
  * Single line exceeding `max_chars` characters.
  */
@@ -912,7 +989,11 @@ gpu_fallback_to_cpu?: boolean;
 /**
  * ASR routing provenance (decision, engine, forwarded language, Pre-LID samples).
  */
-asr_trace?: AsrRouteTrace | null; updated_at: string }
+asr_trace?: AsrRouteTrace | null; 
+/**
+ * RFC 3339 timestamp captured when the node started running (`None` for historical rows).
+ */
+started_at?: string | null; updated_at: string }
 /**
  * Lifecycle state of an individual pipeline node execution.
  */
@@ -920,7 +1001,7 @@ export type NodeStatus = "pending" | "running" | "completed" | "skipped" | "fail
 /**
  * Step-level execution status, progress ratio, run telemetry, and sanitized error notification.
  */
-export type NodeStatusEvent = { task_id: string; node_id: string; step_index: number | null; status: NodeStatus; progress: number | null; record: NodeRunRecord | null; error: CoreErrorPayload | null }
+export type NodeStatusEvent = { task_id: string; node_id: string; step_index: number | null; status: NodeStatus; progress: number | null; completed_batches: number | null; total_batches: number | null; partial_usage: TokenUsage | null; record: NodeRunRecord | null; error: CoreErrorPayload | null }
 /**
  * A single linear step in a workflow preset or task snapshot.
  */
@@ -988,7 +1069,11 @@ api_key: string | null }
 /**
  * Per-node token, prompt-cache, and cost summary.
  */
-export type StepCostSummary = { node_id: string; node_name: string; price_state: PriceState; currency: Currency | null; estimated_tokens_min: number | null; estimated_tokens_max: number | null; usage: TokenUsage | null; actual_cost: number | null; cache_hit_rate: number | null; cache_savings: number | null }
+export type StepCostSummary = { node_id: string; node_name: string; price_state: PriceState; currency: Currency | null; estimated_tokens_min: number | null; estimated_tokens_max: number | null; usage: TokenUsage | null; actual_cost: number | null; cache_hit_rate: number | null; cache_savings: number | null; 
+/**
+ * Estimated wall-clock duration interval for this step, in milliseconds.
+ */
+estimated_duration_ms_min?: number | null; estimated_duration_ms_max?: number | null }
 /**
  * Read-only inspection payload for a single pipeline step, including LLM input-vs-output docs.
  */
@@ -1024,15 +1109,23 @@ export type SystemFont = { family: string; path: string; supports_cjk_hint: bool
 /**
  * Full cost and token summary across all steps of one task.
  */
-export type TaskCostSummary = { stage: CostEstimateStage; steps: StepCostSummary[]; total_usage: TokenUsage; overall_cache_hit_rate: number | null; totals_by_currency: CurrencyAmount[]; has_unconfigured_pricing: boolean }
+export type TaskCostSummary = { stage: CostEstimateStage; steps: StepCostSummary[]; total_usage: TokenUsage; overall_cache_hit_rate: number | null; totals_by_currency: CurrencyAmount[]; has_unconfigured_pricing: boolean; 
+/**
+ * Aggregated estimated wall-clock duration interval for the whole task, in milliseconds.
+ */
+estimated_total_duration_ms_min?: number | null; estimated_total_duration_ms_max?: number | null }
 /**
  * Full task detail payload for the single-task workspace view.
  */
-export type TaskDetailDto = { task: TaskRecord; node_runs: NodeRunRecord[]; has_manual_proofread_edits: boolean; invalidated_from: number | null }
+export type TaskDetailDto = { task: TaskRecord; node_runs: NodeRunRecord[]; has_manual_proofread_edits: boolean; invalidated_from: number | null; invalidation_reason: InvalidationReason | null }
 /**
  * Lightweight task summary row used for history sidebar rendering without loading subtitle documents.
  */
-export type TaskHistoryItem = { id: string; batch_id: string | null; batch_name: string | null; title: string; source_language: string | null; target_language: string; status: TaskStatus; created_at: string; updated_at: string }
+export type TaskHistoryItem = { id: string; batch_id: string | null; batch_name: string | null; title: string; 
+/**
+ * Absolute source media path, used for the sidebar reveal action.
+ */
+source_media_path: string; source_language: string | null; target_language: string; status: TaskStatus; created_at: string; updated_at: string }
 /**
  * Task-level status & review-readiness notification emitted to the frontend.
  */

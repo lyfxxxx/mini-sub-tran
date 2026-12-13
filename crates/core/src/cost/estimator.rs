@@ -13,7 +13,7 @@ use crate::models::{
     TokenUsage, TransformIoMode, WorkflowSnapshot,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const PRE_RUN_RAW_TOKENS_PER_MIN_MIN: f64 = 120.0;
 const PRE_RUN_RAW_TOKENS_PER_MIN_MAX: f64 = 240.0;
@@ -21,6 +21,31 @@ const PRE_RUN_CUES_PER_MIN_MIN: f64 = 11.0;
 const PRE_RUN_CUES_PER_MIN_MAX: f64 = 26.0;
 const PRE_RUN_WORDS_PER_MIN_MIN: f64 = 110.0;
 const PRE_RUN_WORDS_PER_MIN_MAX: f64 = 210.0;
+
+/// FFmpeg demux speed factors used to estimate the extract-audio stage.
+const EXTRACT_AUDIO_DEMUX_DIVISOR_MIN: u64 = 80;
+const EXTRACT_AUDIO_DEMUX_DIVISOR_MAX: u64 = 30;
+const EXTRACT_AUDIO_FLOOR_MS_MIN: u64 = 500;
+const EXTRACT_AUDIO_FLOOR_MS_MAX: u64 = 1_500;
+
+/// Local ASR realtime factors (`audio duration / processing time`).
+const ASR_GPU_REALTIME_MIN: f64 = 6.0;
+const ASR_GPU_REALTIME_MAX: f64 = 18.0;
+const ASR_CPU_REALTIME_MIN: f64 = 0.8;
+const ASR_CPU_REALTIME_MAX: f64 = 3.0;
+const ASR_UNKNOWN_REALTIME_MIN: f64 = 1.5;
+const ASR_UNKNOWN_REALTIME_MAX: f64 = 8.0;
+const ASR_LOCAL_FLOOR_MS_MIN: u64 = 500;
+const ASR_LOCAL_FLOOR_MS_MAX: u64 = 1_500;
+/// Cloud ASR realtime factors plus per-request chunk/upload overhead.
+const ASR_CLOUD_REALTIME_MIN: f64 = 15.0;
+const ASR_CLOUD_REALTIME_MAX: f64 = 40.0;
+const ASR_CLOUD_OVERHEAD_MS_MIN: u64 = 1_500;
+const ASR_CLOUD_OVERHEAD_MS_MAX: u64 = 4_000;
+
+/// LLM streaming throughput envelope, in output tokens per second per request.
+const LLM_OUTPUT_TOKENS_PER_SEC_MIN: f64 = 30.0;
+const LLM_OUTPUT_TOKENS_PER_SEC_MAX: f64 = 85.0;
 
 const CHAT_MESSAGE_FRAMING_TOKENS: f64 = 8.0;
 /// Compact protocol cost per cue. Each cue is one `"<n>":"<text>"` pair (batches renumber cues
@@ -152,6 +177,9 @@ pub struct PricingContext {
     /// Mirrors `AppSettings::asr_auto_pre_detect`; a dynamic AUTO route bills the fallback price.
     pub asr_auto_pre_detect: bool,
     pub usd_to_cny_rate: Option<f64>,
+    /// `None` when the hardware profile was not detected yet; drives local ASR duration bounds.
+    #[serde(default)]
+    pub hardware_has_gpu: Option<bool>,
 }
 
 impl PricingContext {
@@ -201,6 +229,18 @@ impl PricingContext {
         self
     }
 
+    /// Records whether the detected hardware exposes GPU acceleration.
+    ///
+    /// Only a detected profile is trusted; an undetected profile leaves the duration estimate on
+    /// the conservative "unknown hardware" path.
+    pub fn with_hardware_profile(
+        mut self,
+        profile: Option<&crate::system::HardwareProfileDto>,
+    ) -> Self {
+        self.hardware_has_gpu = profile.filter(|p| p.detected).map(|p| p.has_gpu_accel);
+        self
+    }
+
     /// Builds a [`PricingContext`] from persisted settings and provider configurations.
     pub fn from_settings_and_providers(
         settings: &AppSettings,
@@ -246,7 +286,9 @@ impl PricingContext {
                     )
                 })
                 .collect(),
-            usd_to_cny_rate: settings.usd_to_cny_rate,
+            // Raw source currencies stay intact in `totals_by_currency`; the UI converts for
+            // display with the live/manual exchange-rate snapshot instead.
+            usd_to_cny_rate: None,
             ..Self::default()
         };
 
@@ -368,14 +410,20 @@ pub fn estimate_pre_run_with_context(
 
     for node in snapshot.nodes.iter().filter(|n| n.enabled) {
         let step = match node.kind {
-            NodeKind::ExtractAudio => local_free_step(&node.id, &node.name),
+            NodeKind::ExtractAudio => extract_audio_step(&node.id, &node.name, duration_ms),
             NodeKind::Asr => {
                 let pricing = asr_pricing_for_step(
                     node.asr_config.as_ref(),
                     pricing_ctx,
                     context.source_language.as_deref(),
                 );
-                estimate_asr_step(&node.id, &node.name, duration_ms, &pricing)
+                estimate_asr_step(
+                    &node.id,
+                    &node.name,
+                    duration_ms,
+                    &pricing,
+                    pricing_ctx.hardware_has_gpu,
+                )
             }
             NodeKind::SmartSplit | NodeKind::LlmTransform => {
                 let Some(cfg) = node.llm_config.as_ref() else {
@@ -457,14 +505,22 @@ pub fn refine_post_asr_with_context(
         }
 
         let step = match node.kind {
-            NodeKind::ExtractAudio => local_free_step(&node.id, &node.name),
+            NodeKind::ExtractAudio => {
+                extract_audio_step(&node.id, &node.name, inferred_duration_ms)
+            }
             NodeKind::Asr => {
                 let pricing = asr_pricing_for_step(
                     node.asr_config.as_ref(),
                     pricing_ctx,
                     context.source_language.as_deref(),
                 );
-                estimate_asr_step(&node.id, &node.name, inferred_duration_ms, &pricing)
+                estimate_asr_step(
+                    &node.id,
+                    &node.name,
+                    inferred_duration_ms,
+                    &pricing,
+                    pricing_ctx.hardware_has_gpu,
+                )
             }
             NodeKind::SmartSplit | NodeKind::LlmTransform => {
                 let Some(cfg) = node.llm_config.as_ref() else {
@@ -526,6 +582,8 @@ pub fn compute_actual_step_cost(
             actual_cost: Some(0.0),
             cache_hit_rate,
             cache_savings: None,
+            estimated_duration_ms_min: None,
+            estimated_duration_ms_max: None,
         };
     }
 
@@ -541,6 +599,8 @@ pub fn compute_actual_step_cost(
             actual_cost: None,
             cache_hit_rate,
             cache_savings: None,
+            estimated_duration_ms_min: None,
+            estimated_duration_ms_max: None,
         };
     };
 
@@ -576,6 +636,8 @@ pub fn compute_actual_step_cost(
         actual_cost: Some(actual_cost),
         cache_hit_rate,
         cache_savings,
+        estimated_duration_ms_min: None,
+        estimated_duration_ms_max: None,
     }
 }
 
@@ -604,6 +666,8 @@ pub fn compute_actual_asr_step_cost(
                 actual_cost: Some(cost),
                 cache_hit_rate: None,
                 cache_savings: None,
+                estimated_duration_ms_min: None,
+                estimated_duration_ms_max: None,
             }
         }
         AsrPricingMode::CloudUnconfigured => unconfigured_step(step_id, step_name),
@@ -628,10 +692,21 @@ pub fn aggregate_task_cost(
     let mut has_unconfigured_pricing = false;
 
     let mut currency_acc = CurrencyAccumulator::default();
+    let mut duration_min_sum = 0u64;
+    let mut duration_max_sum = 0u64;
+    let mut any_duration_reported = false;
 
     for step in &steps {
         if matches!(step.price_state, PriceState::Unconfigured) {
             has_unconfigured_pricing = true;
+        }
+
+        if step.estimated_duration_ms_min.is_some() || step.estimated_duration_ms_max.is_some() {
+            any_duration_reported = true;
+            duration_min_sum =
+                duration_min_sum.saturating_add(step.estimated_duration_ms_min.unwrap_or(0));
+            duration_max_sum =
+                duration_max_sum.saturating_add(step.estimated_duration_ms_max.unwrap_or(0));
         }
 
         if let Some(usage) = &step.usage {
@@ -690,6 +765,8 @@ pub fn aggregate_task_cost(
         overall_cache_hit_rate,
         totals_by_currency: currency_acc.into_vec(usd_to_cny_rate),
         has_unconfigured_pricing,
+        estimated_total_duration_ms_min: any_duration_reported.then_some(duration_min_sum),
+        estimated_total_duration_ms_max: any_duration_reported.then_some(duration_max_sum),
     }
 }
 
@@ -783,14 +860,18 @@ fn estimate_asr_step(
     step_name: &str,
     duration_ms: u64,
     asr_pricing: &AsrPricingMode,
+    hardware_has_gpu: Option<bool>,
 ) -> StepCostSummary {
     match *asr_pricing {
-        AsrPricingMode::LocalFree => local_free_step(step_id, step_name),
+        AsrPricingMode::LocalFree => {
+            local_free_asr_step(step_id, step_name, duration_ms, hardware_has_gpu)
+        }
         AsrPricingMode::CloudPerHour {
             price_per_hour,
             currency,
         } => {
             let cost = compute_asr_cost(duration_ms, price_per_hour);
+            let (duration_min, duration_max) = cloud_asr_duration_bounds(duration_ms);
             StepCostSummary {
                 node_id: step_id.to_string(),
                 node_name: step_name.to_string(),
@@ -805,6 +886,8 @@ fn estimate_asr_step(
                 actual_cost: None,
                 cache_hit_rate: None,
                 cache_savings: None,
+                estimated_duration_ms_min: duration_min,
+                estimated_duration_ms_max: duration_max,
             }
         }
         AsrPricingMode::CloudUnconfigured => unconfigured_step(step_id, step_name),
@@ -1151,6 +1234,8 @@ fn estimate_smart_split_post_asr(
             actual_cost: Some(0.0),
             cache_hit_rate: None,
             cache_savings: None,
+            estimated_duration_ms_min: Some(0),
+            estimated_duration_ms_max: Some(0),
         };
     }
 
@@ -1441,6 +1526,8 @@ fn estimate_llm_step_from_volumes(
 
     let est_tokens_min = (prompt_min + completion_min).round() as u64;
     let est_tokens_max = ((prompt_max + completion_max).round() as u64).max(est_tokens_min);
+    let (estimate_duration_min, estimate_duration_max) =
+        llm_duration_bounds(completion_min, completion_max, cfg.concurrency);
 
     if is_local_free {
         return StepCostSummary {
@@ -1454,6 +1541,8 @@ fn estimate_llm_step_from_volumes(
             actual_cost: Some(0.0),
             cache_hit_rate: None,
             cache_savings: None,
+            estimated_duration_ms_min: estimate_duration_min,
+            estimated_duration_ms_max: estimate_duration_max,
         };
     }
 
@@ -1469,6 +1558,8 @@ fn estimate_llm_step_from_volumes(
             actual_cost: None,
             cache_hit_rate: None,
             cache_savings: None,
+            estimated_duration_ms_min: estimate_duration_min,
+            estimated_duration_ms_max: estimate_duration_max,
         };
     };
 
@@ -1507,6 +1598,8 @@ fn estimate_llm_step_from_volumes(
         actual_cost: None,
         cache_hit_rate: None,
         cache_savings: None,
+        estimated_duration_ms_min: estimate_duration_min,
+        estimated_duration_ms_max: estimate_duration_max,
     }
 }
 
@@ -1719,6 +1812,51 @@ fn local_free_step(step_id: &str, step_name: &str) -> StepCostSummary {
         actual_cost: Some(0.0),
         cache_hit_rate: None,
         cache_savings: None,
+        estimated_duration_ms_min: None,
+        estimated_duration_ms_max: None,
+    }
+}
+
+/// Local FFmpeg extract-audio step with a duration interval derived from the media length.
+fn extract_audio_step(step_id: &str, step_name: &str, duration_ms: u64) -> StepCostSummary {
+    let (duration_min, duration_max) = extract_audio_duration_bounds(duration_ms);
+    StepCostSummary {
+        node_id: step_id.to_string(),
+        node_name: step_name.to_string(),
+        price_state: PriceState::LocalFree,
+        currency: None,
+        estimated_tokens_min: None,
+        estimated_tokens_max: None,
+        usage: None,
+        actual_cost: Some(0.0),
+        cache_hit_rate: None,
+        cache_savings: None,
+        estimated_duration_ms_min: duration_min,
+        estimated_duration_ms_max: duration_max,
+    }
+}
+
+/// Local ASR step: free, but its duration depends on GPU acceleration availability.
+fn local_free_asr_step(
+    step_id: &str,
+    step_name: &str,
+    duration_ms: u64,
+    hardware_has_gpu: Option<bool>,
+) -> StepCostSummary {
+    let (duration_min, duration_max) = local_asr_duration_bounds(duration_ms, hardware_has_gpu);
+    StepCostSummary {
+        node_id: step_id.to_string(),
+        node_name: step_name.to_string(),
+        price_state: PriceState::LocalFree,
+        currency: None,
+        estimated_tokens_min: None,
+        estimated_tokens_max: None,
+        usage: None,
+        actual_cost: Some(0.0),
+        cache_hit_rate: None,
+        cache_savings: None,
+        estimated_duration_ms_min: duration_min,
+        estimated_duration_ms_max: duration_max,
     }
 }
 
@@ -1734,7 +1872,81 @@ fn unconfigured_step(step_id: &str, step_name: &str) -> StepCostSummary {
         actual_cost: None,
         cache_hit_rate: None,
         cache_savings: None,
+        estimated_duration_ms_min: None,
+        estimated_duration_ms_max: None,
     }
+}
+
+/// Converts a media duration through a realtime-factor range into a `(min, max)` millisecond pair.
+fn duration_bounds_from_realtime(
+    duration_ms: u64,
+    realtime_min: f64,
+    realtime_max: f64,
+) -> (u64, u64) {
+    let media_ms = duration_ms as f64;
+    let fastest = media_ms / realtime_max.max(f64::MIN_POSITIVE);
+    let slowest = media_ms / realtime_min.max(f64::MIN_POSITIVE);
+    let min = fastest.max(0.0).round() as u64;
+    let max = slowest.max(0.0).round() as u64;
+    (min.min(max), min.max(max))
+}
+
+/// Extract-audio duration interval; a zero-length input reports `0 / 0` instead of the floor.
+fn extract_audio_duration_bounds(duration_ms: u64) -> (Option<u64>, Option<u64>) {
+    if duration_ms == 0 {
+        return (Some(0), Some(0));
+    }
+    let min = (duration_ms / EXTRACT_AUDIO_DEMUX_DIVISOR_MIN).max(EXTRACT_AUDIO_FLOOR_MS_MIN);
+    let max = (duration_ms / EXTRACT_AUDIO_DEMUX_DIVISOR_MAX).max(EXTRACT_AUDIO_FLOOR_MS_MAX);
+    (Some(min), Some(max.max(min)))
+}
+
+/// Local ASR duration interval, weighted by GPU acceleration availability.
+fn local_asr_duration_bounds(
+    duration_ms: u64,
+    hardware_has_gpu: Option<bool>,
+) -> (Option<u64>, Option<u64>) {
+    if duration_ms == 0 {
+        return (Some(0), Some(0));
+    }
+    let (realtime_min, realtime_max) = match hardware_has_gpu {
+        Some(true) => (ASR_GPU_REALTIME_MIN, ASR_GPU_REALTIME_MAX),
+        Some(false) => (ASR_CPU_REALTIME_MIN, ASR_CPU_REALTIME_MAX),
+        None => (ASR_UNKNOWN_REALTIME_MIN, ASR_UNKNOWN_REALTIME_MAX),
+    };
+    let (min, max) = duration_bounds_from_realtime(duration_ms, realtime_min, realtime_max);
+    let min = min.max(ASR_LOCAL_FLOOR_MS_MIN);
+    let max = max.max(ASR_LOCAL_FLOOR_MS_MAX).max(min);
+    (Some(min), Some(max))
+}
+
+/// Cloud ASR duration interval: fast realtime factor plus chunk/upload overhead.
+fn cloud_asr_duration_bounds(duration_ms: u64) -> (Option<u64>, Option<u64>) {
+    if duration_ms == 0 {
+        return (Some(0), Some(0));
+    }
+    let (min, max) =
+        duration_bounds_from_realtime(duration_ms, ASR_CLOUD_REALTIME_MIN, ASR_CLOUD_REALTIME_MAX);
+    let min = min.saturating_add(ASR_CLOUD_OVERHEAD_MS_MIN);
+    let max = max.saturating_add(ASR_CLOUD_OVERHEAD_MS_MAX).max(min);
+    (Some(min), Some(max))
+}
+
+/// LLM stage duration interval derived from output tokens, throughput, and node concurrency.
+///
+/// `completion_*` already folds in `TwoPassReflection` (both passes) and `thinking_enabled`
+/// multipliers, so the resulting interval tracks the billed generation work directly.
+fn llm_duration_bounds(
+    completion_min: f64,
+    completion_max: f64,
+    concurrency: u32,
+) -> (Option<u64>, Option<u64>) {
+    let lanes = concurrency.max(1) as f64;
+    let min_ms = (completion_min.max(0.0) / (LLM_OUTPUT_TOKENS_PER_SEC_MAX * lanes)) * 1000.0;
+    let max_ms = (completion_max.max(0.0) / (LLM_OUTPUT_TOKENS_PER_SEC_MIN * lanes)) * 1000.0;
+    let min = min_ms.max(0.0).ceil() as u64;
+    let max = (max_ms.max(0.0).ceil() as u64).max(min);
+    (Some(min), Some(max))
 }
 
 fn sanitize_non_negative(value: f64) -> f64 {
@@ -1747,23 +1959,20 @@ fn sanitize_non_negative(value: f64) -> f64 {
 
 #[derive(Default)]
 struct CurrencyAccumulator {
-    usd: Option<CurrencyAmount>,
-    cny: Option<CurrencyAmount>,
+    amounts: BTreeMap<Currency, CurrencyAmount>,
 }
 
 impl CurrencyAccumulator {
     fn entry_mut(&mut self, currency: Currency) -> &mut CurrencyAmount {
-        let slot = match currency {
-            Currency::Usd => &mut self.usd,
-            Currency::Cny => &mut self.cny,
-        };
-        slot.get_or_insert_with(|| CurrencyAmount {
-            currency,
-            estimated_min: 0.0,
-            estimated_max: 0.0,
-            actual_spent: 0.0,
-            cache_savings: 0.0,
-        })
+        self.amounts
+            .entry(currency)
+            .or_insert_with(|| CurrencyAmount {
+                currency,
+                estimated_min: 0.0,
+                estimated_max: 0.0,
+                actual_spent: 0.0,
+                cache_savings: 0.0,
+            })
     }
 
     fn add_estimated(&mut self, currency: Currency, min: f64, max: f64) {
@@ -1786,39 +1995,31 @@ impl CurrencyAccumulator {
         entry.cache_savings += sanitize_non_negative(amt.cache_savings);
     }
 
+    /// Returns the accumulated amounts in deterministic [`Currency`] order.
+    ///
+    /// A finite positive `usd_to_cny_rate` keeps the legacy behaviour of folding USD into CNY for
+    /// callers that explicitly opt into that single-currency view; every other currency stays as
+    /// is. With `None` the raw source currencies are preserved for multi-currency display.
     fn into_vec(self, usd_to_cny_rate: Option<f64>) -> Vec<CurrencyAmount> {
-        let valid_rate = usd_to_cny_rate.filter(|r| r.is_finite() && *r > 0.0);
-        if let Some(rate) = valid_rate {
-            let mut combined: Option<CurrencyAmount> = self.cny;
-            if let Some(usd) = self.usd {
-                let converted = CurrencyAmount {
-                    currency: Currency::Cny,
-                    estimated_min: usd.estimated_min * rate,
-                    estimated_max: usd.estimated_max * rate,
-                    actual_spent: usd.actual_spent * rate,
-                    cache_savings: usd.cache_savings * rate,
-                };
-                match &mut combined {
-                    Some(cny) => {
-                        cny.estimated_min += converted.estimated_min;
-                        cny.estimated_max += converted.estimated_max;
-                        cny.actual_spent += converted.actual_spent;
-                        cny.cache_savings += converted.cache_savings;
-                    }
-                    None => combined = Some(converted),
-                }
+        let mut amounts = self.amounts;
+        if let Some(rate) = usd_to_cny_rate.filter(|r| r.is_finite() && *r > 0.0) {
+            if let Some(usd) = amounts.remove(&Currency::Usd) {
+                let entry = amounts
+                    .entry(Currency::Cny)
+                    .or_insert_with(|| CurrencyAmount {
+                        currency: Currency::Cny,
+                        estimated_min: 0.0,
+                        estimated_max: 0.0,
+                        actual_spent: 0.0,
+                        cache_savings: 0.0,
+                    });
+                entry.estimated_min += usd.estimated_min * rate;
+                entry.estimated_max += usd.estimated_max * rate;
+                entry.actual_spent += usd.actual_spent * rate;
+                entry.cache_savings += usd.cache_savings * rate;
             }
-            return combined.into_iter().collect();
         }
-
-        let mut out = Vec::new();
-        if let Some(usd) = self.usd {
-            out.push(usd);
-        }
-        if let Some(cny) = self.cny {
-            out.push(cny);
-        }
-        out
+        amounts.into_values().collect()
     }
 }
 
@@ -3156,5 +3357,200 @@ mod tests {
         let asr_step = en.steps.iter().find(|s| s.node_id == "asr").unwrap();
         assert_eq!(asr_step.price_state, PriceState::LocalFree);
         assert_eq!(asr_step.actual_cost, Some(0.0));
+    }
+
+    fn actual_step_in(currency: Currency) -> StepCostSummary {
+        compute_actual_step_cost(
+            "step",
+            "Step",
+            &TokenUsage {
+                prompt_tokens: 1_000_000,
+                completion_tokens: 0,
+                cached_tokens: None,
+                reasoning_tokens: None,
+            },
+            Some(&ModelPricing {
+                input_per_million: 1.0,
+                cached_input_per_million: None,
+                output_per_million: 0.0,
+                currency,
+            }),
+            false,
+        )
+    }
+
+    #[test]
+    fn aggregate_task_cost_accumulates_all_eleven_currencies() {
+        let steps = vec![
+            actual_step_in(Currency::Eur),
+            actual_step_in(Currency::Jpy),
+            actual_step_in(Currency::Twd),
+            actual_step_in(Currency::Krw),
+            actual_step_in(Currency::Sgd),
+        ];
+        let task = aggregate_task_cost(CostEstimateStage::Final, steps.clone(), None);
+
+        // Deterministic `Currency` declaration order, no USD/CNY-only collapse.
+        let codes: Vec<Currency> = task.totals_by_currency.iter().map(|c| c.currency).collect();
+        assert_eq!(
+            codes,
+            vec![
+                Currency::Eur,
+                Currency::Jpy,
+                Currency::Twd,
+                Currency::Krw,
+                Currency::Sgd
+            ]
+        );
+        for amount in &task.totals_by_currency {
+            assert!(approx_eq(amount.actual_spent, 1.0, 1e-9));
+        }
+
+        // Legacy explicit rate still folds USD into CNY while keeping the other currencies.
+        let with_usd = aggregate_task_cost(
+            CostEstimateStage::Final,
+            vec![actual_step_in(Currency::Usd), actual_step_in(Currency::Eur)],
+            Some(7.2),
+        );
+        assert_eq!(with_usd.totals_by_currency.len(), 2);
+        let cny = with_usd
+            .totals_by_currency
+            .iter()
+            .find(|c| c.currency == Currency::Cny)
+            .expect("USD must be folded into CNY");
+        assert!(approx_eq(cny.actual_spent, 7.2, 1e-9));
+        assert!(with_usd
+            .totals_by_currency
+            .iter()
+            .any(|c| c.currency == Currency::Eur));
+    }
+
+    fn hardware_profile(detected: bool, has_gpu_accel: bool) -> crate::system::HardwareProfileDto {
+        crate::system::HardwareProfileDto {
+            detected,
+            tier_label: String::new(),
+            cpu_model: "test-cpu".to_string(),
+            cpu_cores: 8,
+            gpu_summary: String::new(),
+            vram_mb: None,
+            has_gpu_accel,
+            total_ram_mb: 16_384,
+            recommended_slot: None,
+        }
+    }
+
+    #[test]
+    fn duration_bounds_rank_gpu_faster_than_cpu_and_cloud_above_local() {
+        let ten_minutes = 10 * 60_000;
+        let gpu = local_asr_duration_bounds(ten_minutes, Some(true));
+        let cpu = local_asr_duration_bounds(ten_minutes, Some(false));
+        let unknown = local_asr_duration_bounds(ten_minutes, None);
+        assert!(gpu.0.unwrap() < cpu.0.unwrap());
+        assert!(gpu.1.unwrap() < cpu.1.unwrap());
+        assert!(gpu.0.unwrap() < unknown.0.unwrap());
+        assert!(unknown.0.unwrap() < cpu.0.unwrap());
+        assert!(gpu.1.unwrap() >= gpu.0.unwrap());
+
+        let cloud = cloud_asr_duration_bounds(ten_minutes);
+        assert!(cloud.0.unwrap() < cloud.1.unwrap());
+        assert!(cloud.0.unwrap() < gpu.0.unwrap());
+        assert!(cloud.0.unwrap() >= ASR_CLOUD_OVERHEAD_MS_MIN);
+
+        // A zero-length input never fabricates the stage floor.
+        assert_eq!(local_asr_duration_bounds(0, Some(true)), (Some(0), Some(0)));
+        assert_eq!(cloud_asr_duration_bounds(0), (Some(0), Some(0)));
+        assert_eq!(extract_audio_duration_bounds(0), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn pre_run_estimate_reports_hardware_aware_stage_and_total_durations() {
+        let pricing = ModelPricing {
+            input_per_million: 2.0,
+            cached_input_per_million: Some(0.5),
+            output_per_million: 8.0,
+            currency: Currency::Usd,
+        };
+        let gpu_ctx = PricingContext::new(AsrPricingMode::LocalFree)
+            .with_default_llm(Some("gpt-4o".to_string()), Some(pricing.clone()), false)
+            .with_hardware_profile(Some(&hardware_profile(true, true)));
+        let cpu_ctx = gpu_ctx
+            .clone()
+            .with_hardware_profile(Some(&hardware_profile(true, false)));
+        let unknown_ctx = gpu_ctx
+            .clone()
+            .with_hardware_profile(Some(&hardware_profile(false, true)));
+        assert_eq!(gpu_ctx.hardware_has_gpu, Some(true));
+        assert_eq!(cpu_ctx.hardware_has_gpu, Some(false));
+        assert_eq!(unknown_ctx.hardware_has_gpu, None);
+
+        let wf = WorkflowSnapshot::with_nodes(vec![
+            PipelineNode::extract_audio_default(),
+            PipelineNode::asr_default(),
+            PipelineNode::default_translate(),
+        ]);
+        let duration = 10 * 60_000;
+
+        let gpu_est = estimate_pre_run(duration, &wf, &gpu_ctx);
+        let cpu_est = estimate_pre_run(duration, &wf, &cpu_ctx);
+
+        let extract = gpu_est
+            .steps
+            .iter()
+            .find(|s| s.node_id == "extract_audio")
+            .unwrap();
+        assert_eq!(
+            extract.estimated_duration_ms_min,
+            Some((duration / 80).max(500))
+        );
+        assert_eq!(
+            extract.estimated_duration_ms_max,
+            Some((duration / 30).max(1_500))
+        );
+
+        let gpu_asr = gpu_est.steps.iter().find(|s| s.node_id == "asr").unwrap();
+        let cpu_asr = cpu_est.steps.iter().find(|s| s.node_id == "asr").unwrap();
+        assert!(
+            gpu_asr.estimated_duration_ms_min.unwrap() < cpu_asr.estimated_duration_ms_min.unwrap()
+        );
+        assert!(
+            gpu_asr.estimated_duration_ms_max.unwrap() < cpu_asr.estimated_duration_ms_max.unwrap()
+        );
+
+        let translate = gpu_est
+            .steps
+            .iter()
+            .find(|s| s.node_id == "translate")
+            .unwrap();
+        assert!(translate.estimated_duration_ms_min.unwrap() > 0);
+        assert!(
+            translate.estimated_duration_ms_max.unwrap()
+                >= translate.estimated_duration_ms_min.unwrap()
+        );
+
+        // Totals sum the per-step intervals across the whole workflow.
+        let total_min = gpu_est.estimated_total_duration_ms_min.unwrap();
+        let total_max = gpu_est.estimated_total_duration_ms_max.unwrap();
+        let step_min_sum: u64 = gpu_est
+            .steps
+            .iter()
+            .map(|s| s.estimated_duration_ms_min.unwrap_or(0))
+            .sum();
+        let step_max_sum: u64 = gpu_est
+            .steps
+            .iter()
+            .map(|s| s.estimated_duration_ms_max.unwrap_or(0))
+            .sum();
+        assert_eq!(total_min, step_min_sum);
+        assert_eq!(total_max, step_max_sum);
+        assert!(total_max > total_min);
+
+        // Actual-cost summaries never invent durations.
+        let actual =
+            compute_actual_asr_step_cost("asr", "ASR", duration, &AsrPricingMode::LocalFree);
+        assert_eq!(actual.estimated_duration_ms_min, None);
+        assert_eq!(actual.estimated_duration_ms_max, None);
+        let empty = aggregate_task_cost(CostEstimateStage::Final, vec![actual], None);
+        assert_eq!(empty.estimated_total_duration_ms_min, None);
+        assert_eq!(empty.estimated_total_duration_ms_max, None);
     }
 }

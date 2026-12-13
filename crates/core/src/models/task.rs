@@ -34,6 +34,22 @@ pub enum NodeStatus {
     Invalidated,
 }
 
+/// Why a previously completed pipeline run is no longer reusable.
+///
+/// The variant distinguishes snapshot edits from global ASR routing drift, deleted local cache
+/// artifacts, and incomplete prior runs so the UI can render the right recovery hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum InvalidationReason {
+    NodeConfigChanged,
+    GlobalAsrChanged,
+    TaskParamsChanged,
+    TopologyChanged,
+    CacheMissing,
+    PreviousRunIncomplete,
+}
+
 /// Metadata for a single audio stream inside a media container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -95,6 +111,9 @@ pub struct NodeRunRecord {
     /// ASR routing provenance (decision, engine, forwarded language, Pre-LID samples).
     #[serde(default)]
     pub asr_trace: Option<AsrRouteTrace>,
+    /// RFC 3339 timestamp captured when the node started running (`None` for historical rows).
+    #[serde(default)]
+    pub started_at: Option<String>,
     pub updated_at: String,
 }
 

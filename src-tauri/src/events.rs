@@ -1,6 +1,6 @@
 use mini_sub_core::{
     CoreError, CoreErrorPayload, HardwareEncoder, NodeRunRecord, NodeStatus, PipelineEvent,
-    TaskCostSummary, TaskStatus,
+    TaskCostSummary, TaskStatus, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
@@ -22,6 +22,9 @@ pub struct NodeStatusEvent {
     pub step_index: Option<usize>,
     pub status: NodeStatus,
     pub progress: Option<f32>,
+    pub completed_batches: Option<u32>,
+    pub total_batches: Option<u32>,
+    pub partial_usage: Option<TokenUsage>,
     pub record: Option<NodeRunRecord>,
     pub error: Option<CoreErrorPayload>,
 }
@@ -98,6 +101,9 @@ pub fn forward_pipeline_event(app: &AppHandle, event: PipelineEvent) {
                 step_index: Some(step_index),
                 status: NodeStatus::Running,
                 progress: Some(0.0),
+                completed_batches: None,
+                total_batches: None,
+                partial_usage: None,
                 record: None,
                 error: None,
             }
@@ -107,6 +113,9 @@ pub fn forward_pipeline_event(app: &AppHandle, event: PipelineEvent) {
             task_id,
             node_id,
             progress,
+            completed_batches,
+            total_batches,
+            partial_usage,
         } => {
             let _ = NodeStatusEvent {
                 task_id,
@@ -114,6 +123,9 @@ pub fn forward_pipeline_event(app: &AppHandle, event: PipelineEvent) {
                 step_index: None,
                 status: NodeStatus::Running,
                 progress: Some(progress),
+                completed_batches,
+                total_batches,
+                partial_usage,
                 record: None,
                 error: None,
             }
@@ -131,6 +143,9 @@ pub fn forward_pipeline_event(app: &AppHandle, event: PipelineEvent) {
                 step_index: None,
                 status,
                 progress: Some(1.0),
+                completed_batches: None,
+                total_batches: None,
+                partial_usage: None,
                 record: Some(record),
                 error: None,
             }
@@ -152,6 +167,9 @@ pub fn forward_pipeline_event(app: &AppHandle, event: PipelineEvent) {
                 step_index: None,
                 status,
                 progress: None,
+                completed_batches: None,
+                total_batches: None,
+                partial_usage: None,
                 record: None,
                 error: Some(error.to_payload()),
             }

@@ -9,11 +9,13 @@ import {
   type CostUpdatedEvent,
   type CreateTaskRequest,
   type CreateTasksResponse,
+  type DeleteTaskResult,
   type DirCheckDto,
   type DownloadableAssetDto,
   type DownloadAssetRequest,
   type DownloadProgressEvent,
   type EngineStatusDto,
+  type ExchangeRatesSnapshot,
   type GgmlHeaderInfo,
   type HardwareProfileDto,
   type ImportAssetResultDto,
@@ -74,7 +76,7 @@ export function unwrapResult<T>(res: Result<T, CoreErrorPayload>): T {
 }
 
 /**
- * Unified IPC interface covering all 31 Tauri commands, 5 real-time events, and preview URL resolution.
+ * Unified IPC interface covering all 35 Tauri commands, 5 real-time events, and preview URL resolution.
  */
 export interface ApiClient {
   probeFiles(paths: string[]): Promise<MediaProbe[]>;
@@ -99,6 +101,8 @@ export interface ApiClient {
     stepIndex: number | null,
     allowOverwriteProofread: boolean,
   ): Promise<null>;
+  deleteTask(taskId: string): Promise<DeleteTaskResult>;
+  deleteTasksBatch(taskIds: string[]): Promise<DeleteTaskResult>;
   getProofread(taskId: string): Promise<ProofreadDocDto>;
   saveProofread(taskId: string, doc: SubtitleDocument, isManual: boolean): Promise<null>;
   /** Read-only `quality.rs` evaluation for the proofreading workspace (never mutates the task). */
@@ -132,6 +136,8 @@ export interface ApiClient {
   testProviderConnection(request: TestProviderRequest): Promise<ProviderTestResult>;
   getSettings(): Promise<AppSettings>;
   saveSettings(settings: AppSettings): Promise<null>;
+  getExchangeRates(): Promise<ExchangeRatesSnapshot>;
+  refreshExchangeRates(): Promise<ExchangeRatesSnapshot>;
   getEngineStatus(): Promise<EngineStatusDto>;
   listDownloadableAssets(): Promise<DownloadableAssetDto[]>;
   /** Silently refreshes the remote manifest (24 h TTL) and returns the catalog. */
@@ -205,6 +211,8 @@ export function createTauriApiClient(): ApiClient {
     pauseTask: async (taskId) => unwrapResult(await commands.pauseTask(taskId)),
     rerunFromStep: async (taskId, stepIndex, allowOverwriteProofread) =>
       unwrapResult(await commands.rerunFromStep(taskId, stepIndex, allowOverwriteProofread)),
+    deleteTask: async (taskId) => unwrapResult(await commands.deleteTask(taskId)),
+    deleteTasksBatch: async (taskIds) => unwrapResult(await commands.deleteTasksBatch(taskIds)),
     getProofread: async (taskId) => unwrapResult(await commands.getProofread(taskId)),
     saveProofread: async (taskId, doc, isManual) =>
       unwrapResult(await commands.saveProofread(taskId, doc, isManual)),
@@ -234,6 +242,8 @@ export function createTauriApiClient(): ApiClient {
       unwrapResult(await commands.testProviderConnection(request)),
     getSettings: async () => unwrapResult(await commands.getSettings()),
     saveSettings: async (settings) => unwrapResult(await commands.saveSettings(settings)),
+    getExchangeRates: async () => unwrapResult(await commands.getExchangeRates()),
+    refreshExchangeRates: async () => unwrapResult(await commands.refreshExchangeRates()),
     getEngineStatus: async () => unwrapResult(await commands.getEngineStatus()),
     listDownloadableAssets: async () => unwrapResult(await commands.listDownloadableAssets()),
     refreshRemoteManifest: async (force) =>
@@ -309,6 +319,8 @@ export const apiClient: ApiClient = {
   pauseTask: (taskId) => ensureClient().pauseTask(taskId),
   rerunFromStep: (taskId, stepIndex, allowOverwriteProofread) =>
     ensureClient().rerunFromStep(taskId, stepIndex, allowOverwriteProofread),
+  deleteTask: (taskId) => ensureClient().deleteTask(taskId),
+  deleteTasksBatch: (taskIds) => ensureClient().deleteTasksBatch(taskIds),
   getProofread: (taskId) => ensureClient().getProofread(taskId),
   saveProofread: (taskId, doc, isManual) =>
     ensureClient().saveProofread(taskId, doc, isManual),
@@ -332,6 +344,8 @@ export const apiClient: ApiClient = {
   testProviderConnection: (request) => ensureClient().testProviderConnection(request),
   getSettings: () => ensureClient().getSettings(),
   saveSettings: (settings) => ensureClient().saveSettings(settings),
+  getExchangeRates: () => ensureClient().getExchangeRates(),
+  refreshExchangeRates: () => ensureClient().refreshExchangeRates(),
   getEngineStatus: () => ensureClient().getEngineStatus(),
   listDownloadableAssets: () => ensureClient().listDownloadableAssets(),
   refreshRemoteManifest: (force) => ensureClient().refreshRemoteManifest(force),

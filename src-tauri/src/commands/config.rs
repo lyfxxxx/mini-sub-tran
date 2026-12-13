@@ -1,9 +1,10 @@
 use super::{clean_opt_str, to_payload};
 use crate::state::AppState;
 use mini_sub_core::{
-    resolve_ffmpeg_bin, AppSettings, AsrProviderConfig, CloudAsrClient, CoreError,
-    CoreErrorPayload, Currency, LlmClient, LlmModelConfig, LlmProviderConfig,
-    SubtitleStyleTemplate, TimestampGranularity, WorkflowPreset, WorkflowSnapshot,
+    builtin_fallback_rates, fetch_live_exchange_rates, resolve_ffmpeg_bin, AppSettings,
+    AsrProviderConfig, CloudAsrClient, CoreError, CoreErrorPayload, Currency,
+    ExchangeRatesSnapshot, LlmClient, LlmModelConfig, LlmProviderConfig, SubtitleStyleTemplate,
+    TimestampGranularity, WorkflowPreset, WorkflowSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -474,6 +475,66 @@ pub async fn save_settings(
     // switching the dropdown immediately points `model_path` at a real file.
     super::assets::heal_local_asr(&mut settings, &state.assets_dir);
     state.db.save_settings(&settings).map_err(to_payload)
+}
+
+/// Returns the effective USD-based rate table without any network call.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_exchange_rates(
+    state: State<'_, AppState>,
+) -> Result<ExchangeRatesSnapshot, CoreErrorPayload> {
+    get_exchange_rates_impl(&state).map_err(to_payload)
+}
+
+pub(crate) fn get_exchange_rates_impl(
+    state: &AppState,
+) -> mini_sub_core::CoreResult<ExchangeRatesSnapshot> {
+    let settings = state.db.load_settings()?;
+    Ok(match settings.exchange_rates {
+        Some(stored) => merge_with_fallback_codes(stored),
+        None => builtin_fallback_rates(),
+    })
+}
+
+/// Fetches live rates, persisting them on success and degrading to stored/builtin rates on failure.
+#[tauri::command]
+#[specta::specta]
+pub async fn refresh_exchange_rates(
+    state: State<'_, AppState>,
+) -> Result<ExchangeRatesSnapshot, CoreErrorPayload> {
+    refresh_exchange_rates_impl(&state)
+        .await
+        .map_err(to_payload)
+}
+
+pub(crate) async fn refresh_exchange_rates_impl(
+    state: &AppState,
+) -> mini_sub_core::CoreResult<ExchangeRatesSnapshot> {
+    let settings = state.db.load_settings()?;
+    match fetch_live_exchange_rates(settings.proxy_url.as_deref()).await {
+        Ok(snapshot) => {
+            let mut updated = settings;
+            updated.exchange_rates = Some(snapshot.clone());
+            state.db.save_settings(&updated)?;
+            Ok(snapshot)
+        }
+        Err(_) => Ok(match settings.exchange_rates {
+            Some(stored) => merge_with_fallback_codes(stored),
+            None => builtin_fallback_rates(),
+        }),
+    }
+}
+
+/// Drops invalid rates and refills every missing code from the builtin table, so all 11 currencies
+/// are always present regardless of what was cached.
+fn merge_with_fallback_codes(mut snapshot: ExchangeRatesSnapshot) -> ExchangeRatesSnapshot {
+    snapshot
+        .rates
+        .retain(|code, rate| !code.trim().is_empty() && rate.is_finite() && *rate > 0.0);
+    for (code, rate) in builtin_fallback_rates().rates {
+        snapshot.rates.entry(code).or_insert(rate);
+    }
+    snapshot
 }
 
 pub(crate) fn build_provider_secret_ref(

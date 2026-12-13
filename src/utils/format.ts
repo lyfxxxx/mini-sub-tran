@@ -49,8 +49,22 @@ export function truncateMiddleFilename(name: string, maxChars = 36): string {
   return `${stem.slice(0, head)}${MIDDLE_ELLIPSIS}${stem.slice(stem.length - tail)}${extension}`;
 }
 
+const CURRENCY_SYMBOLS: Record<Currency, string> = {
+  usd: '$',
+  cny: '¥',
+  eur: '€',
+  jpy: '¥',
+  gbp: '£',
+  hkd: 'HK$',
+  twd: 'NT$',
+  krw: '₩',
+  cad: 'CA$',
+  aud: 'A$',
+  sgd: 'S$',
+};
+
 export function currencySymbol(currency: Currency): string {
-  return currency === 'cny' ? '¥' : '$';
+  return CURRENCY_SYMBOLS[currency] ?? '$';
 }
 
 /**

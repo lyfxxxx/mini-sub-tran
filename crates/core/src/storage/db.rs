@@ -20,6 +20,8 @@ pub struct TaskHistoryItem {
     pub batch_id: Option<String>,
     pub batch_name: Option<String>,
     pub title: String,
+    /// Absolute source media path, used for the sidebar reveal action.
+    pub source_media_path: String,
     pub source_language: Option<String>,
     pub target_language: String,
     pub status: TaskStatus,
@@ -233,8 +235,8 @@ impl AppDatabase {
     pub fn list_history_summary(&self) -> CoreResult<Vec<TaskHistoryItem>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT t.id, t.batch_id, b.name, t.title, t.source_language,
-                    t.target_language, t.status, t.created_at, t.updated_at
+            "SELECT t.id, t.batch_id, b.name, t.title, t.source_media_path,
+                    t.source_language, t.target_language, t.status, t.created_at, t.updated_at
              FROM tasks t
              LEFT JOIN batches b ON t.batch_id = b.id
              ORDER BY t.updated_at DESC, t.rowid DESC",
@@ -302,9 +304,9 @@ impl AppDatabase {
                  task_id, node_id, node_name, node_kind, status, model_used,
                  backend_used, config_hash, duration_ms, batches, retries,
                  usage_json, cost_summary_json, input_cache_path, output_cache_path,
-                 log_summary, sanitized_error, asr_trace_json, updated_at
+                 log_summary, sanitized_error, asr_trace_json, started_at, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(task_id, node_id) DO UPDATE SET
                  node_name = excluded.node_name,
                  node_kind = excluded.node_kind,
@@ -322,6 +324,7 @@ impl AppDatabase {
                  log_summary = excluded.log_summary,
                  sanitized_error = excluded.sanitized_error,
                  asr_trace_json = excluded.asr_trace_json,
+                 started_at = excluded.started_at,
                  updated_at = excluded.updated_at",
             params![
                 record.task_id,
@@ -342,6 +345,7 @@ impl AppDatabase {
                 log_summary,
                 sanitized_error,
                 asr_trace_json,
+                record.started_at,
                 record.updated_at,
             ],
         )?;
@@ -355,7 +359,7 @@ impl AppDatabase {
             "SELECT task_id, node_id, node_name, node_kind, status, model_used,
                     backend_used, config_hash, duration_ms, batches, retries,
                     usage_json, cost_summary_json, input_cache_path, output_cache_path,
-                    log_summary, sanitized_error, asr_trace_json, updated_at
+                    log_summary, sanitized_error, asr_trace_json, started_at, updated_at
              FROM node_runs
              WHERE task_id = ?1
              ORDER BY rowid ASC",
@@ -533,6 +537,89 @@ impl AppDatabase {
         conn.execute("DELETE FROM asr_providers WHERE id = ?1", [provider_id])?;
         Ok(())
     }
+
+    /// Deletes one task transactionally, cascading its `node_runs` rows and pruning batch membership.
+    ///
+    /// Returns `false` when no task row matched. Source media files and exported outputs are never
+    /// touched here; they live outside the SQLite database.
+    pub fn delete_task(&self, task_id: &str) -> CoreResult<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let affected = tx.execute("DELETE FROM tasks WHERE id = ?1", [task_id])?;
+        if affected == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        prune_batches_after_task_deletion(&tx, &[task_id.to_string()])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Deletes several tasks in one transaction, returning the IDs that actually existed.
+    pub fn delete_tasks_batch(&self, task_ids: &[String]) -> CoreResult<Vec<String>> {
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let mut deleted = Vec::new();
+        for task_id in task_ids {
+            let affected = tx.execute("DELETE FROM tasks WHERE id = ?1", [task_id.as_str()])?;
+            if affected > 0 {
+                deleted.push(task_id.clone());
+            }
+        }
+        if !deleted.is_empty() {
+            prune_batches_after_task_deletion(&tx, &deleted)?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Lists the distinct persisted source media paths (reveal-in-file-manager whitelist).
+    pub fn list_task_source_media_paths(&self) -> CoreResult<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT source_media_path FROM tasks ORDER BY source_media_path ASC",
+        )?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(paths)
+    }
+}
+
+/// Prunes deleted task IDs from every batch row and drops batches left with no tasks.
+fn prune_batches_after_task_deletion(conn: &Connection, deleted_ids: &[String]) -> CoreResult<()> {
+    let batches: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT id, task_ids_json FROM batches")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    for (batch_id, task_ids_json) in batches {
+        let mut task_ids: Vec<String> = match from_json(&task_ids_json) {
+            Ok(ids) => ids,
+            // A malformed membership row must never abort a task deletion.
+            Err(_) => continue,
+        };
+        let before = task_ids.len();
+        task_ids.retain(|id| !deleted_ids.iter().any(|deleted| deleted == id));
+        if task_ids.len() == before {
+            continue;
+        }
+        if task_ids.is_empty() {
+            conn.execute("DELETE FROM batches WHERE id = ?1", [&batch_id])?;
+        } else {
+            conn.execute(
+                "UPDATE batches SET task_ids_json = ?2 WHERE id = ?1",
+                params![batch_id, to_json(&task_ids)?],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 struct SerializedTaskFields {
@@ -714,6 +801,7 @@ fn init_schema_and_seed(conn: &mut Connection) -> CoreResult<()> {
              log_summary TEXT,
              sanitized_error TEXT,
              asr_trace_json TEXT,
+             started_at TEXT,
              updated_at TEXT NOT NULL,
              PRIMARY KEY (task_id, node_id)
          );
@@ -779,8 +867,76 @@ fn init_schema_and_seed(conn: &mut Connection) -> CoreResult<()> {
         ensure_node_runs_asr_trace_column(&tx)?;
         tx.execute_batch("PRAGMA user_version = 3;")?;
     }
+    if current_version < 4 {
+        // v4 adds stage start timestamps and refreshes the built-in style templates (7 presets).
+        ensure_node_runs_started_at_column(&tx)?;
+        refresh_builtin_style_templates(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 4;")?;
+    }
 
     tx.commit()?;
+    Ok(())
+}
+
+/// Idempotently adds `node_runs.started_at` for databases created before `user_version = 4`.
+fn ensure_node_runs_started_at_column(conn: &Connection) -> CoreResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node_runs);")?;
+    let columns: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|name| name == "started_at") {
+        conn.execute_batch("ALTER TABLE node_runs ADD COLUMN started_at TEXT;")?;
+    }
+    Ok(())
+}
+
+/// Refreshes built-in style templates for `user_version = 4` without touching custom templates.
+///
+/// Only rows flagged `is_builtin = 1` are rewritten. A row that reuses a built-in id but is flagged
+/// `is_builtin = 0` is a user template and must never be modified; a missing built-in id is only
+/// inserted when no row occupies it at all.
+fn refresh_builtin_style_templates(conn: &Connection) -> CoreResult<()> {
+    let builtin_ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM style_templates WHERE is_builtin = 1")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    for template in SubtitleStyleTemplate::builtin_templates() {
+        let is_existing_builtin = builtin_ids.iter().any(|id| id == &template.id);
+        if !is_existing_builtin {
+            let row_exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM style_templates WHERE id = ?1",
+                [&template.id],
+                |row| row.get(0),
+            )?;
+            if row_exists == 0 {
+                write_style_template(conn, &template, false)?;
+            }
+            continue;
+        }
+
+        conn.execute(
+            "UPDATE style_templates
+             SET name = ?2, i18n_key = ?3, bilingual_order = ?4,
+                 margin_bottom = ?5, line_spacing = ?6, alignment = ?7,
+                 primary_style_json = ?8, secondary_style_json = ?9
+             WHERE id = ?1 AND is_builtin = 1",
+            params![
+                template.id,
+                template.name,
+                template.i18n_key,
+                enum_to_str(&template.bilingual_order)?,
+                i64::from(template.margin_bottom),
+                i64::from(template.line_spacing),
+                i64::from(template.alignment),
+                to_json(&template.primary)?,
+                to_json(&template.secondary)?,
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -1039,17 +1195,19 @@ fn row_to_history_item(row: &Row<'_>) -> rusqlite::Result<CoreResult<TaskHistory
     let batch_id: Option<String> = row.get(1)?;
     let batch_name: Option<String> = row.get(2)?;
     let title: String = row.get(3)?;
-    let source_language: Option<String> = row.get(4)?;
-    let target_language: String = row.get(5)?;
-    let status: String = row.get(6)?;
-    let created_at: String = row.get(7)?;
-    let updated_at: String = row.get(8)?;
+    let source_media_path: String = row.get(4)?;
+    let source_language: Option<String> = row.get(5)?;
+    let target_language: String = row.get(6)?;
+    let status: String = row.get(7)?;
+    let created_at: String = row.get(8)?;
+    let updated_at: String = row.get(9)?;
     Ok((|| {
         Ok(TaskHistoryItem {
             id,
             batch_id,
             batch_name,
             title,
+            source_media_path,
             source_language,
             target_language,
             status: enum_from_str(&status)?,
@@ -1078,7 +1236,8 @@ fn row_to_node_run_record(row: &Row<'_>) -> rusqlite::Result<CoreResult<NodeRunR
     let log_summary: Option<String> = row.get(15)?;
     let sanitized_error: Option<String> = row.get(16)?;
     let asr_trace_json: Option<String> = row.get(17)?;
-    let updated_at: String = row.get(18)?;
+    let started_at: Option<String> = row.get(18)?;
+    let updated_at: String = row.get(19)?;
     Ok((|| {
         Ok(NodeRunRecord {
             task_id,
@@ -1101,6 +1260,7 @@ fn row_to_node_run_record(row: &Row<'_>) -> rusqlite::Result<CoreResult<NodeRunR
             // Runtime-only flag: not a node_run column, so persisted rows always read back false.
             gpu_fallback_to_cpu: false,
             asr_trace: from_opt_json(asr_trace_json.as_deref())?,
+            started_at,
             updated_at,
         })
     })())
@@ -1228,6 +1388,7 @@ mod tests {
         SubtitleStyleTemplate, TaskCostSummary, TaskRecord, TaskStatus, TokenUsage, WorkflowPreset,
         WorkflowSnapshot,
     };
+    use rusqlite::{params, OptionalExtension};
 
     #[test]
     fn editing_global_workflow_preset_does_not_mutate_existing_task_snapshot() {
@@ -1262,11 +1423,14 @@ mod tests {
             assert!(presets.iter().any(|p| p.id == "preset-reflection"));
 
             let styles = db.list_style_templates().unwrap();
-            assert_eq!(styles.len(), 4);
+            assert_eq!(styles.len(), 7);
             assert!(styles.iter().any(|s| s.id == "style-classic"));
             assert!(styles.iter().any(|s| s.id == "style-cinema"));
             assert!(styles.iter().any(|s| s.id == "style-boxed"));
             assert!(styles.iter().any(|s| s.id == "style-minimal"));
+            assert!(styles.iter().any(|s| s.id == "style-broadcast"));
+            assert!(styles.iter().any(|s| s.id == "style-bilingual-study"));
+            assert!(styles.iter().any(|s| s.id == "style-vertical-short"));
 
             // Verify WAL journal mode is active for file-backed DB.
             let mode: String = db
@@ -1286,7 +1450,7 @@ mod tests {
         let presets = reopened.list_workflow_presets().unwrap();
         assert_eq!(presets.len(), 3);
         assert_eq!(presets[0].name, "Custom Fast Name");
-        assert_eq!(reopened.list_style_templates().unwrap().len(), 4);
+        assert_eq!(reopened.list_style_templates().unwrap().len(), 7);
     }
 
     #[test]
@@ -1312,7 +1476,7 @@ mod tests {
         db.upsert_style_template(&custom_style).unwrap();
 
         let styles = db.list_style_templates().unwrap();
-        assert_eq!(styles.len(), 5);
+        assert_eq!(styles.len(), 8);
         assert!(styles
             .iter()
             .any(|s| s.id == "style-custom-1" && s.name == "Custom Neon"));
@@ -1361,6 +1525,8 @@ mod tests {
             overall_cache_hit_rate: Some(0.2),
             totals_by_currency: vec![],
             has_unconfigured_pricing: false,
+            estimated_total_duration_ms_min: None,
+            estimated_total_duration_ms_max: None,
         });
         t1.status = TaskStatus::Running;
         t1.updated_at = "2026-11-28T10:00:00Z".to_string();
@@ -1379,11 +1545,13 @@ mod tests {
         assert_eq!(history[0].id, "t2");
         assert_eq!(history[0].batch_id, None);
         assert_eq!(history[0].batch_name, None);
+        assert_eq!(history[0].source_media_path, "D:/videos/ep02.mp4");
         assert_eq!(history[0].status, TaskStatus::Completed);
         assert_eq!(history[1].id, "t1");
         assert_eq!(history[1].batch_id.as_deref(), Some(batch.id.as_str()));
         assert_eq!(history[1].batch_name.as_deref(), Some("Batch Demo"));
         assert_eq!(history[1].title, "ep01.mp4");
+        assert_eq!(history[1].source_media_path, "D:/videos/ep01.mp4");
         assert_eq!(history[1].source_language.as_deref(), Some("en"));
         assert_eq!(history[1].target_language, "zh-CN");
 
@@ -1443,6 +1611,7 @@ mod tests {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: None,
             updated_at: "2026-11-28T10:01:00Z".to_string(),
         };
         db.upsert_node_run(&nr1).unwrap();
@@ -1470,6 +1639,7 @@ mod tests {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: Some("2026-11-28T10:01:30Z".to_string()),
             updated_at: "2026-11-28T10:02:00Z".to_string(),
         };
         db.upsert_node_run(&nr2).unwrap();
@@ -1479,7 +1649,9 @@ mod tests {
         assert_eq!(runs[0].node_id, "extract_audio");
         assert_eq!(runs[0].status, NodeStatus::Completed);
         assert_eq!(runs[0].duration_ms, 250);
+        assert_eq!(runs[0].started_at, None);
         assert_eq!(runs[1].node_id, "asr");
+        assert_eq!(runs[1].started_at.as_deref(), Some("2026-11-28T10:01:30Z"));
     }
 
     #[test]
@@ -1645,14 +1817,14 @@ mod tests {
     }
 
     #[test]
-    fn schema_initialization_sets_user_version_to_three_idempotently() {
+    fn schema_initialization_sets_user_version_to_four_idempotently() {
         let mem_db = AppDatabase::open_in_memory().unwrap();
         let mem_ver: i64 = mem_db
             .lock_conn()
             .unwrap()
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(mem_ver, 3);
+        assert_eq!(mem_ver, 4);
 
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("versioned.db");
@@ -1662,7 +1834,7 @@ mod tests {
             let file_ver: i64 = conn
                 .query_row("PRAGMA user_version;", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(file_ver, 3);
+            assert_eq!(file_ver, 4);
             conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         }
 
@@ -1672,7 +1844,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(reopened_ver, 3);
+        assert_eq!(reopened_ver, 4);
     }
 
     #[test]
@@ -1706,7 +1878,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
 
         // Idempotent: reopening an already-migrated database is a no-op.
         drop(reopened);
@@ -1759,6 +1931,7 @@ mod tests {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: Some(trace.clone()),
+            started_at: Some("2026-12-12T09:59:00Z".to_string()),
             updated_at: "2026-12-12T10:00:00Z".to_string(),
         };
         db.upsert_node_run(&record).unwrap();
@@ -1904,7 +2077,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
     }
 
     #[test]
@@ -1936,6 +2109,7 @@ mod tests {
             sanitized_error: None,
             gpu_fallback_to_cpu: false,
             asr_trace: None,
+            started_at: None,
             updated_at: "2026-11-28T10:00:00Z".to_string(),
         };
 
@@ -1986,5 +2160,329 @@ mod tests {
         let reloaded = db.get_task("t-cond").unwrap().unwrap();
         assert_eq!(reloaded.status, TaskStatus::Completed);
         assert_eq!(reloaded.title, "Edited Title");
+    }
+
+    #[test]
+    fn v3_to_v4_migration_refreshes_builtins_adds_started_at_and_preserves_custom_styles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("v3.db");
+        let classic = SubtitleStyleTemplate::builtin_templates()
+            .into_iter()
+            .find(|t| t.id == "style-classic")
+            .unwrap();
+        let custom_style = {
+            let mut style = classic.clone();
+            style.id = "style-custom-v3".to_string();
+            style.name = "Custom V3".to_string();
+            style.is_builtin = false;
+            style.primary.font_size = 99;
+            style
+        };
+
+        // Hand-build a schema-v3 database: no `started_at`, stale builtin styling, a custom style.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE style_templates (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     i18n_key TEXT,
+                     is_builtin INTEGER NOT NULL DEFAULT 0,
+                     bilingual_order TEXT NOT NULL,
+                     margin_bottom INTEGER NOT NULL,
+                     line_spacing INTEGER NOT NULL,
+                     alignment INTEGER NOT NULL,
+                     primary_style_json TEXT NOT NULL,
+                     secondary_style_json TEXT NOT NULL
+                 );
+                 CREATE TABLE node_runs (
+                     task_id TEXT NOT NULL,
+                     node_id TEXT NOT NULL,
+                     node_name TEXT NOT NULL,
+                     node_kind TEXT NOT NULL,
+                     status TEXT NOT NULL,
+                     model_used TEXT,
+                     backend_used TEXT,
+                     config_hash TEXT,
+                     duration_ms INTEGER NOT NULL DEFAULT 0,
+                     batches INTEGER NOT NULL DEFAULT 0,
+                     retries INTEGER NOT NULL DEFAULT 0,
+                     usage_json TEXT,
+                     cost_summary_json TEXT,
+                     input_cache_path TEXT,
+                     output_cache_path TEXT,
+                     log_summary TEXT,
+                     sanitized_error TEXT,
+                     asr_trace_json TEXT,
+                     updated_at TEXT NOT NULL,
+                     PRIMARY KEY (task_id, node_id)
+                 );",
+            )
+            .unwrap();
+
+            let mut stale = classic.clone();
+            stale.name = "Stale Classic".to_string();
+            stale.i18n_key = Some("style.template.stale".to_string());
+            stale.primary.font_size = 12;
+            for template in [stale, custom_style.clone()] {
+                conn.execute(
+                    "INSERT INTO style_templates (
+                         id, name, i18n_key, is_builtin, bilingual_order,
+                         margin_bottom, line_spacing, alignment,
+                         primary_style_json, secondary_style_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        template.id,
+                        template.name,
+                        template.i18n_key,
+                        bool_to_i64(template.is_builtin),
+                        enum_to_str(&template.bilingual_order).unwrap(),
+                        i64::from(template.margin_bottom),
+                        i64::from(template.line_spacing),
+                        i64::from(template.alignment),
+                        to_json(&template.primary).unwrap(),
+                        to_json(&template.secondary).unwrap(),
+                    ],
+                )
+                .unwrap();
+            }
+
+            // A legacy node run row must survive the `started_at` ALTER.
+            conn.execute(
+                "INSERT INTO node_runs (
+                     task_id, node_id, node_name, node_kind, status,
+                     duration_ms, batches, retries, updated_at
+                 ) VALUES ('legacy-task', 'asr', 'ASR', 'asr', 'completed', 42, 1, 0, '2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+        }
+
+        let db = AppDatabase::open(&db_path).unwrap();
+
+        let version: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+
+        let columns: Vec<String> = {
+            let conn = db.lock_conn().unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(node_runs);").unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert!(columns.iter().any(|name| name == "started_at"));
+        let legacy_runs = db.list_node_runs("legacy-task").unwrap();
+        assert_eq!(legacy_runs.len(), 1);
+        assert_eq!(legacy_runs[0].duration_ms, 42);
+        assert_eq!(legacy_runs[0].started_at, None);
+
+        let styles = db.list_style_templates().unwrap();
+        assert_eq!(styles.len(), 8);
+        let refreshed = styles.iter().find(|s| s.id == "style-classic").unwrap();
+        assert_eq!(refreshed.name, classic.name);
+        assert_eq!(
+            refreshed.i18n_key.as_deref(),
+            Some("style.template.classic")
+        );
+        assert_eq!(refreshed.primary.font_size, classic.primary.font_size);
+        assert!(refreshed.is_builtin);
+
+        let preserved = styles.iter().find(|s| s.id == "style-custom-v3").unwrap();
+        assert_eq!(preserved.name, "Custom V3");
+        assert!(!preserved.is_builtin);
+        assert_eq!(preserved.primary.font_size, 99);
+
+        // The three new built-ins were seeded by the v4 pass.
+        for id in [
+            "style-broadcast",
+            "style-bilingual-study",
+            "style-vertical-short",
+        ] {
+            assert!(styles.iter().any(|s| s.id == id && s.is_builtin));
+        }
+    }
+
+    fn seed_named_tasks(db: &AppDatabase, ids: &[(&str, &str)]) {
+        let preset = WorkflowPreset::builtin_presets()[0].clone();
+        for (id, path) in ids {
+            let task = TaskRecord::new_from_preset(*id, *path, &preset);
+            db.create_task(&task).unwrap();
+            db.upsert_node_run(&NodeRunRecord {
+                task_id: (*id).to_string(),
+                node_id: "extract_audio".to_string(),
+                node_name: "Extract Audio".to_string(),
+                node_kind: NodeKind::ExtractAudio,
+                status: NodeStatus::Completed,
+                model_used: None,
+                backend_used: None,
+                config_hash: None,
+                duration_ms: 10,
+                batches: 0,
+                retries: 0,
+                usage: None,
+                cost_summary: None,
+                input_cache_path: None,
+                output_cache_path: None,
+                log_summary: None,
+                sanitized_error: None,
+                gpu_fallback_to_cpu: false,
+                asr_trace: None,
+                started_at: None,
+                updated_at: "2026-12-13T00:00:00Z".to_string(),
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn delete_task_cascades_node_runs_and_prunes_batch_membership() {
+        let db = AppDatabase::open_in_memory().unwrap();
+        seed_named_tasks(&db, &[("t1", "a.mp4"), ("t2", "b.mp4")]);
+
+        let batch = BatchRecord::new("Batch", vec!["t1".to_string(), "t2".to_string()]);
+        db.create_batch(&batch).unwrap();
+        let other = BatchRecord::new("Other", vec!["t1".to_string()]);
+        db.create_batch(&other).unwrap();
+        db.lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET batch_id = ?1 WHERE id = ?2",
+                params![batch.id, "t1"],
+            )
+            .unwrap();
+        db.lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET batch_id = ?1 WHERE id = ?2",
+                params![batch.id, "t2"],
+            )
+            .unwrap();
+
+        assert!(db.delete_task("t1").unwrap());
+        assert!(db.get_task("t1").unwrap().is_none());
+        assert!(db.list_node_runs("t1").unwrap().is_empty());
+        assert!(db.get_task("t2").unwrap().is_some());
+        assert_eq!(db.list_node_runs("t2").unwrap().len(), 1);
+
+        // The shared batch keeps t2 and drops the empty batch entirely.
+        let remaining: Option<String> = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT task_ids_json FROM batches WHERE id = ?1",
+                [&batch.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(remaining, Some(r#"["t2"]"#.to_string()));
+        let other_count: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM batches WHERE id = ?1",
+                [&other.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_count, 0, "empty batch rows must be removed");
+
+        // Deleting the last task drops the now-empty batch row.
+        assert!(db.delete_task("t2").unwrap());
+        let batch_count: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM batches", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(batch_count, 0);
+        assert!(!db.delete_task("t2").unwrap());
+    }
+
+    #[test]
+    fn delete_tasks_batch_reports_only_existing_ids_and_prunes_once() {
+        let db = AppDatabase::open_in_memory().unwrap();
+        seed_named_tasks(&db, &[("t1", "a.mp4"), ("t2", "b.mp4"), ("t3", "c.mp4")]);
+        let batch = BatchRecord::new(
+            "Batch",
+            vec!["t1".to_string(), "t2".to_string(), "t3".to_string()],
+        );
+        db.create_batch(&batch).unwrap();
+
+        let deleted = db
+            .delete_tasks_batch(&["t1".to_string(), "missing".to_string(), "t3".to_string()])
+            .unwrap();
+        assert_eq!(deleted, vec!["t1".to_string(), "t3".to_string()]);
+        assert!(db.get_task("t1").unwrap().is_none());
+        assert!(db.get_task("t3").unwrap().is_none());
+        assert!(db.list_node_runs("t1").unwrap().is_empty());
+        assert_eq!(db.list_node_runs("t2").unwrap().len(), 1);
+
+        let remaining: String = db
+            .lock_conn()
+            .unwrap()
+            .query_row(
+                "SELECT task_ids_json FROM batches WHERE id = ?1",
+                [&batch.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, r#"["t2"]"#);
+
+        // A second pass deletes nothing and reports an empty result.
+        assert!(db
+            .delete_tasks_batch(&["t1".to_string()])
+            .unwrap()
+            .is_empty());
+        assert!(db.delete_tasks_batch(&[]).unwrap().is_empty());
+
+        // Removing the final member deletes the empty batch row.
+        db.delete_tasks_batch(&["t2".to_string()]).unwrap();
+        let batch_count: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM batches", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(batch_count, 0);
+    }
+
+    #[test]
+    fn list_task_source_media_paths_returns_distinct_persisted_paths() {
+        let db = AppDatabase::open_in_memory().unwrap();
+        seed_named_tasks(
+            &db,
+            &[
+                ("t1", "D:/videos/ep01.mp4"),
+                ("t2", "D:/videos/ep01.mp4"),
+                ("t3", "D:/videos/ep02.mp4"),
+            ],
+        );
+
+        assert_eq!(
+            db.list_task_source_media_paths().unwrap(),
+            vec![
+                "D:/videos/ep01.mp4".to_string(),
+                "D:/videos/ep02.mp4".to_string()
+            ]
+        );
+
+        db.delete_task("t1").unwrap();
+        assert_eq!(
+            db.list_task_source_media_paths().unwrap(),
+            vec![
+                "D:/videos/ep01.mp4".to_string(),
+                "D:/videos/ep02.mp4".to_string()
+            ]
+        );
+        db.delete_tasks_batch(&["t2".to_string()]).unwrap();
+        assert_eq!(
+            db.list_task_source_media_paths().unwrap(),
+            vec!["D:/videos/ep02.mp4".to_string()]
+        );
     }
 }

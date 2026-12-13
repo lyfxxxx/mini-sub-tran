@@ -3,8 +3,9 @@ use crate::state::AppState;
 use chrono::Utc;
 use mini_sub_core::{
     estimate_pre_run_with_context, probe_media, resolve_ffprobe_bin_opt, BatchRecord, CoreError,
-    CoreErrorPayload, EstimateContext, MediaProbe, NodeRunRecord, PricingContext, StepDetailView,
-    TaskCostSummary, TaskHistoryItem, TaskRecord, TaskStatus, WorkflowSnapshot,
+    CoreErrorPayload, EstimateContext, InvalidationReason, MediaProbe, NodeRunRecord,
+    PricingContext, StepDetailView, TaskCostSummary, TaskHistoryItem, TaskRecord, TaskStatus,
+    WorkflowSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -39,6 +40,7 @@ pub struct TaskDetailDto {
     pub node_runs: Vec<NodeRunRecord>,
     pub has_manual_proofread_edits: bool,
     pub invalidated_from: Option<usize>,
+    pub invalidation_reason: Option<InvalidationReason>,
 }
 
 /// Editable task snapshot and execution parameters payload.
@@ -91,7 +93,8 @@ pub async fn estimate_task_cost(
     let llm_providers = state.db.list_llm_providers().map_err(to_payload)?;
     let asr_providers = state.db.list_asr_providers().map_err(to_payload)?;
     let pricing_ctx =
-        PricingContext::from_settings_and_providers(&settings, &llm_providers, &asr_providers);
+        PricingContext::from_settings_and_providers(&settings, &llm_providers, &asr_providers)
+            .with_hardware_profile(state.hardware_profile.get());
     // The source language scopes the ASR estimate: an explicit language may hit a routed (possibly
     // paid) provider, while AUTO is priced against the mandatory fallback model.
     let source_language = source_language
@@ -142,7 +145,8 @@ pub(crate) fn create_tasks_impl(
     let llm_providers = state.db.list_llm_providers()?;
     let asr_providers = state.db.list_asr_providers()?;
     let pricing_ctx =
-        PricingContext::from_settings_and_providers(&settings, &llm_providers, &asr_providers);
+        PricingContext::from_settings_and_providers(&settings, &llm_providers, &asr_providers)
+            .with_hardware_profile(state.hardware_profile.get());
 
     let task_ids: Vec<String> = (0..requests.len())
         .map(|_| uuid::Uuid::new_v4().to_string())
@@ -247,16 +251,101 @@ pub(crate) fn get_task_detail_impl(
     let task = load_task_or_err(&state.db, task_id)?;
     let node_runs = state.db.list_node_runs(task_id)?;
     let has_manual_proofread_edits = state.cache.has_manual_proofread_edits(task_id)?;
-    let invalidated_from = state
+    let preflight = state
         .scheduler
         .runner()
-        .check_run_preflight(task_id, None, true)?;
+        .inspect_run_preflight(task_id, None, true)?;
 
     Ok(TaskDetailDto {
         task,
         node_runs,
         has_manual_proofread_edits,
-        invalidated_from,
+        invalidated_from: preflight.invalidated_from,
+        invalidation_reason: preflight.invalidation_reason,
+    })
+}
+
+/// Outcome of a task or batch deletion: which rows disappeared and how much cache was reclaimed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct DeleteTaskResult {
+    pub deleted_ids: Vec<String>,
+    pub freed_bytes: u64,
+}
+
+/// Deletes one task and its cached artifacts, leaving source media and exported files untouched.
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_task(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<DeleteTaskResult, CoreErrorPayload> {
+    delete_tasks_impl(&state, std::slice::from_ref(&task_id))
+        .await
+        .map_err(to_payload)
+}
+
+/// Deletes several tasks in one transaction, pruning batch membership and per-task caches only.
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_tasks_batch(
+    state: State<'_, AppState>,
+    task_ids: Vec<String>,
+) -> Result<DeleteTaskResult, CoreErrorPayload> {
+    delete_tasks_impl(&state, &task_ids)
+        .await
+        .map_err(to_payload)
+}
+
+/// Cancels active runs, measures cache size, deletes rows, then clears only the deleted caches.
+pub(crate) async fn delete_tasks_impl(
+    state: &AppState,
+    task_ids: &[String],
+) -> mini_sub_core::CoreResult<DeleteTaskResult> {
+    let mut ids: Vec<String> = Vec::with_capacity(task_ids.len());
+    for raw in task_ids {
+        let id = raw.trim().to_string();
+        if id.is_empty() || ids.contains(&id) {
+            continue;
+        }
+        ids.push(id);
+    }
+    if ids.is_empty() {
+        return Ok(DeleteTaskResult {
+            deleted_ids: Vec::new(),
+            freed_bytes: 0,
+        });
+    }
+
+    // Refuse to touch rows while Windows still holds the cache files open for a live job.
+    for id in &ids {
+        if !state
+            .scheduler
+            .cancel_and_wait_task(id, std::time::Duration::from_secs(2))
+            .await
+        {
+            return Err(CoreError::Other(format!(
+                "task '{id}' is still cancelling; retry shortly"
+            )));
+        }
+    }
+
+    // Measure before deleting: `clear_task` removes the evidence the size is based on.
+    let mut cache_bytes: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::with_capacity(ids.len());
+    for id in &ids {
+        cache_bytes.insert(id.clone(), state.cache.task_cache_bytes(id)?);
+    }
+
+    let deleted_ids = state.db.delete_tasks_batch(&ids)?;
+    let mut freed_bytes = 0u64;
+    for id in &deleted_ids {
+        freed_bytes += cache_bytes.get(id).copied().unwrap_or(0);
+        state.cache.clear_task(id)?;
+    }
+
+    Ok(DeleteTaskResult {
+        deleted_ids,
+        freed_bytes,
     })
 }
 
@@ -326,7 +415,8 @@ pub(crate) fn update_task_snapshot_impl(
                 &settings,
                 &llm_providers,
                 &asr_providers,
-            );
+            )
+            .with_hardware_profile(state.hardware_profile.get());
             let est_ctx = EstimateContext::new(
                 task.source_language.clone(),
                 Some(task.target_language.clone()),
@@ -370,4 +460,150 @@ pub async fn rerun_from_step(
         .submit_task(task_id, step_index, allow_overwrite_proofread)
         .map_err(to_payload)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mini_sub_core::{noop_event_sink, SubtitleCue, SubtitleDocument, WorkflowPreset};
+
+    fn state_in(tmp: &tempfile::TempDir) -> AppState {
+        AppState::init(
+            tmp.path().join("app_data"),
+            tmp.path().join("cache"),
+            noop_event_sink(),
+        )
+        .unwrap()
+    }
+
+    fn new_task(id: &str, media: &Path) -> TaskRecord {
+        let preset = WorkflowPreset::builtin_presets()[1].clone();
+        TaskRecord::new_from_preset(id, media.to_string_lossy().into_owned(), &preset)
+    }
+
+    fn cache_doc() -> SubtitleDocument {
+        SubtitleDocument {
+            cues: vec![SubtitleCue {
+                id: 1,
+                start_ms: 0,
+                end_ms: 1000,
+                source_text: "hello".to_string(),
+                target_text: Some("你好".to_string()),
+                words: None,
+            }],
+            language: Some("en".to_string()),
+            has_word_timestamps: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_tasks_prunes_batch_and_cache_but_keeps_source_media_and_exports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(&tmp);
+
+        let media_dir = tmp.path().join("source-media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let media_one = media_dir.join("ep01.mp4");
+        let media_two = media_dir.join("ep02.mp4");
+        std::fs::write(&media_one, b"source media one").unwrap();
+        std::fs::write(&media_two, b"source media two").unwrap();
+
+        let export_dir = tmp.path().join("exports");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let export_file = export_dir.join("ep01.srt");
+        std::fs::write(&export_file, b"1\n00:00:00,000 --> 00:00:01,000\nhello\n").unwrap();
+
+        let batch = BatchRecord::new(
+            "Episode batch".to_string(),
+            vec!["t1".to_string(), "t2".to_string()],
+        );
+        state.db.create_batch(&batch).unwrap();
+
+        let mut task_one = new_task("t1", &media_one);
+        task_one.batch_id = Some(batch.id.clone());
+        state.db.create_task(&task_one).unwrap();
+        let mut task_two = new_task("t2", &media_two);
+        task_two.batch_id = Some(batch.id.clone());
+        state.db.create_task(&task_two).unwrap();
+
+        state
+            .cache
+            .write_step_doc("t1", &task_one.workflow_snapshot.nodes[0].id, &cache_doc())
+            .unwrap();
+        assert!(state.cache.task_cache_bytes("t1").unwrap() > 0);
+
+        let result = delete_tasks_impl(
+            &state,
+            &[" t1 ".to_string(), "t1".to_string(), String::new()],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.deleted_ids, vec!["t1".to_string()]);
+        assert!(result.freed_bytes > 0, "cache bytes must be reported");
+        assert!(state.db.get_task("t1").unwrap().is_none());
+        assert_eq!(state.cache.task_cache_bytes("t1").unwrap(), 0);
+        assert!(media_one.is_file(), "source media must never be deleted");
+        assert!(
+            export_file.is_file(),
+            "exported subtitles must never be deleted"
+        );
+
+        // Batch pruning keeps the surviving task grouped under the same batch row.
+        let history = state.db.list_history_summary().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, "t2");
+        assert_eq!(history[0].batch_name.as_deref(), Some("Episode batch"));
+
+        // A task without cached artifacts reports zero freed bytes and still cleans up rows.
+        let second = delete_tasks_impl(&state, &["t2".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(second.deleted_ids, vec!["t2".to_string()]);
+        assert_eq!(second.freed_bytes, 0);
+        assert!(state.db.list_history_summary().unwrap().is_empty());
+        assert!(media_two.is_file(), "source media must never be deleted");
+        assert!(export_file.is_file());
+    }
+
+    #[tokio::test]
+    async fn delete_tasks_deduplicates_ids_and_ignores_blank_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(&tmp);
+        let media = tmp.path().join("ep.mp4");
+        std::fs::write(&media, b"media").unwrap();
+        state.db.create_task(&new_task("only", &media)).unwrap();
+
+        let empty = delete_tasks_impl(&state, &[" ".to_string(), String::new()])
+            .await
+            .unwrap();
+        assert!(empty.deleted_ids.is_empty());
+        assert_eq!(empty.freed_bytes, 0);
+        assert!(state.db.get_task("only").unwrap().is_some());
+
+        let result = delete_tasks_impl(&state, &["only".to_string(), " only ".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(result.deleted_ids, vec!["only".to_string()]);
+        assert!(media.is_file());
+    }
+
+    #[test]
+    fn task_detail_exposes_the_invalidation_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(&tmp);
+        let media = tmp.path().join("ep.mp4");
+        std::fs::write(&media, b"media").unwrap();
+        state
+            .db
+            .create_task(&new_task("detail-task", &media))
+            .unwrap();
+
+        let detail = get_task_detail_impl(&state, "detail-task").unwrap();
+        assert_eq!(detail.invalidated_from, Some(0));
+        assert_eq!(
+            detail.invalidation_reason,
+            Some(InvalidationReason::PreviousRunIncomplete)
+        );
+    }
 }

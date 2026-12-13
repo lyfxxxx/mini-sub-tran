@@ -104,6 +104,9 @@ describe('i18n locale parity, CoreError mapping & system locale detection', () =
       'style.template.cinema',
       'style.template.boxed',
       'style.template.minimal',
+      'style.template.broadcast',
+      'style.template.bilingual_study',
+      'style.template.vertical_short',
     ];
 
     const i18n = useI18n();
