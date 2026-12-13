@@ -1,3 +1,6 @@
 [workspace]
 members = ["crates/core", "crates/fake-whisper", "src-tauri"]
 resolver = "2"
+
+[profile.dev.package."*"]
+debug = false
