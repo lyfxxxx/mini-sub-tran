@@ -385,7 +385,7 @@ test.describe('UX runtime gates', () => {
     await page.getByTestId('nav-models').click();
     // Dependency-ordered 3 tabs; the ASR tab is validated in both of its branches.
     const modelTabs = [
-      ['engines', 'download-ffmpeg-btn'],
+      ['engines', 'base-engines-card'],
       ['llm', 'save-llm-btn'],
     ] as const;
     for (const [tab, readyTestId] of modelTabs) {

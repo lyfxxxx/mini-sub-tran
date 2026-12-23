@@ -239,6 +239,18 @@ export const useConfigStore = defineStore('config', () => {
     return engineStatus.value;
   }
 
+  async function reprobeMediaEngines(): Promise<EngineStatusDto> {
+    engineStatus.value = await apiClient.reprobeMediaEngines();
+    return engineStatus.value;
+  }
+
+  async function resetMediaEnginePaths(): Promise<EngineStatusDto> {
+    await patchSettings({ ffmpeg_path: null, ffprobe_path: null });
+    const status = await reprobeMediaEngines();
+    await loadDownloadCatalog();
+    return status;
+  }
+
   /** Loads (and caches) the CPU/RAM/GPU probe used for model recommendations. */
   async function loadHardwareProfile(): Promise<HardwareProfileDto> {
     if (hardwareProfile.value) {
@@ -848,6 +860,8 @@ export const useConfigStore = defineStore('config', () => {
     confirmProviderVerified,
     verifyAllConfiguredCloud,
     refreshEngineStatus,
+    reprobeMediaEngines,
+    resetMediaEnginePaths,
     loadHardwareProfile,
     refreshRemoteManifest,
     validateStorageDir,

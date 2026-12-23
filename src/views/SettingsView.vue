@@ -404,7 +404,7 @@ async function clearAllCache(): Promise<void> {
 
 <template>
   <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
-    <WorkspaceHeader :centered="true" :title="t('settings.title')" :subtitle="t('settings.subtitle')">
+    <WorkspaceHeader :centered="true" :title="t('settings.title')">
       <template #actions>
         <span
           v-if="hasUnsavedChanges"

@@ -65,8 +65,22 @@ function engines(overrides: Partial<EngineStatusDto> = {}): EngineStatusDto {
   return {
     ffmpeg_available: true,
     ffmpeg_path: '/bin/ffmpeg',
+    ffmpeg_source: 'system',
+    ffmpeg_version: '7.1',
     ffprobe_available: true,
     ffprobe_path: '/bin/ffprobe',
+    ffprobe_source: 'system',
+    ffprobe_version: '7.1',
+    ffmpeg_supports_libass: true,
+    encoder_probes: [
+      {
+        encoder: 'software_libx264',
+        codec_name: 'libx264',
+        status: 'fallback',
+        probe_duration_ms: 19,
+        reason: null,
+      },
+    ],
     whisper_bin_available: true,
     whisper_bin_path: '/bin/whisper-cli',
     cpu_whisper_bin_available: true,
@@ -180,6 +194,12 @@ describe('readiness state machine (5+1)', () => {
     expect(snapshot.allReady).toBe(false);
     expect(snapshot.badgeTone).toBe('pending');
     expect(snapshot.pendingCount).toBe(1);
+
+    const limitedLibass = evaluateReadiness(
+      input({ engineStatus: engines({ ffmpeg_supports_libass: false }) }),
+    );
+    expect(limitedLibass.engines.status).toBe('missing');
+    expect(limitedLibass.engines.reason).toBe('enginesLimitedLibass');
   });
 
   it('reports a missing local engine or fallback file without touching other pools', () => {

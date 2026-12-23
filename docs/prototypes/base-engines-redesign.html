@@ -1,0 +1,2384 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>mini-sub-tran 原型：基础引擎配置页重构</title>
+  <style>
+    /* =========================================================================
+       1. Native Clarity Design Tokens (aligned with src/styles/theme.css)
+       ========================================================================= */
+    :root,
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg-app: #ffffff;
+      --bg-sidebar: #f5f5f7;
+      --bg-surface: #ffffff;
+      --bg-surface-muted: #f2f2f7;
+      --bg-input: #f9f9fb;
+      --bg-elevated: rgba(255, 255, 255, 0.96);
+      --bg-hover: rgba(0, 0, 0, 0.04);
+      --border-hairline: rgba(0, 0, 0, 0.08);
+      --border-soft: rgba(0, 0, 0, 0.05);
+      --border-strong: rgba(0, 0, 0, 0.16);
+      --text-primary: #1d1d1f;
+      --text-secondary: #4b5563;
+      --text-muted: #6e6e73;
+      --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.05);
+      --shadow-tab: 0 1px 3px rgba(0, 0, 0, 0.10);
+      --shadow-modal: 0 18px 48px rgba(0, 0, 0, 0.16), 0 4px 12px rgba(0, 0, 0, 0.06);
+
+      --accent: #007aff;
+      --accent-soft: rgba(0, 122, 255, 0.14);
+      --accent-fg: #ffffff;
+      --accent-text: #0066d6;
+      --active-bg: rgba(0, 122, 255, 0.11);
+      --active-fg: #0066d6;
+      --accent-ring: rgba(0, 122, 255, 0.28);
+
+      --sem-emerald: #10b981;
+      --sem-emerald-bg: rgba(16, 185, 129, 0.12);
+      --sem-emerald-border: rgba(16, 185, 129, 0.28);
+      --sem-emerald-fg: #047857;
+
+      --sem-amber: #f59e0b;
+      --sem-amber-bg: rgba(245, 158, 11, 0.14);
+      --sem-amber-border: rgba(245, 158, 11, 0.30);
+      --sem-amber-fg: #b45309;
+
+      --sem-sky: #0ea5e9;
+      --sem-sky-bg: rgba(14, 165, 233, 0.12);
+      --sem-sky-border: rgba(14, 165, 233, 0.28);
+      --sem-sky-fg: #0369a1;
+
+      --sem-muted-dot: #9ca3af;
+      --backdrop: rgba(0, 0, 0, 0.36);
+
+      --stage-max-w: 1080px;
+      --radius-control: 10px;
+      --radius-control-sm: 8px;
+      --radius-card: 12px;
+      --radius-panel: 14px;
+      --radius-pill: 9999px;
+
+      --dur-fast: 150ms;
+      --dur-normal: 220ms;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+      --proto-bar-bg: #18181b;
+      --proto-bar-fg: #f4f4f5;
+      --proto-bar-muted: #a1a1aa;
+      --proto-bar-border: rgba(255, 255, 255, 0.12);
+      --proto-chip-bg: rgba(255, 255, 255, 0.08);
+      --proto-chip-active: #2563eb;
+    }
+
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg-app: #1c1c1e;
+      --bg-sidebar: #242426;
+      --bg-surface: #2c2c2e;
+      --bg-surface-muted: #333336;
+      --bg-input: #1c1c1e;
+      --bg-elevated: rgba(44, 44, 46, 0.96);
+      --bg-hover: rgba(255, 255, 255, 0.07);
+      --border-hairline: rgba(255, 255, 255, 0.10);
+      --border-soft: rgba(255, 255, 255, 0.06);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text-primary: #f5f5f7;
+      --text-secondary: #d1d5db;
+      --text-muted: #98989d;
+      --shadow-card: 0 4px 14px rgba(0, 0, 0, 0.24);
+      --shadow-tab: 0 1px 3px rgba(0, 0, 0, 0.38);
+      --shadow-modal: 0 22px 56px rgba(0, 0, 0, 0.56), 0 4px 14px rgba(0, 0, 0, 0.32);
+
+      --accent: #0a84ff;
+      --accent-soft: rgba(10, 132, 255, 0.20);
+      --accent-fg: #ffffff;
+      --accent-text: #64b5ff;
+      --active-bg: rgba(10, 132, 255, 0.20);
+      --active-fg: #64b5ff;
+      --accent-ring: rgba(10, 132, 255, 0.36);
+
+      --sem-emerald-bg: rgba(16, 185, 129, 0.18);
+      --sem-emerald-border: rgba(16, 185, 129, 0.32);
+      --sem-emerald-fg: #34d399;
+
+      --sem-amber-bg: rgba(245, 158, 11, 0.20);
+      --sem-amber-border: rgba(245, 158, 11, 0.34);
+      --sem-amber-fg: #fbbf24;
+
+      --sem-sky-bg: rgba(14, 165, 233, 0.18);
+      --sem-sky-border: rgba(14, 165, 233, 0.32);
+      --sem-sky-fg: #38bdf8;
+
+      --sem-muted-dot: #6b7280;
+      --backdrop: rgba(0, 0, 0, 0.58);
+    }
+
+    /* =========================================================================
+       2. Base Reset & Typography
+       ========================================================================= */
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background-color: var(--bg-app);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+        "PingFang SC", "Microsoft YaHei", "Hiragino Sans", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .font-mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    /* =========================================================================
+       3. Prototype Debug Bar (visually isolated from app UI)
+       ========================================================================= */
+    .proto-bar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 18px;
+      background-color: var(--proto-bar-bg);
+      color: var(--proto-bar-fg);
+      border-bottom: 1px solid var(--proto-bar-border);
+      font-size: 12px;
+    }
+
+    .proto-bar-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .proto-label {
+      color: var(--proto-bar-muted);
+      font-weight: 500;
+      margin-right: 4px;
+      white-space: nowrap;
+    }
+
+    .proto-chip {
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background-color: var(--proto-chip-bg);
+      color: #e4e4e7;
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.25;
+      transition: background-color var(--dur-fast) var(--ease-out),
+        border-color var(--dur-fast) var(--ease-out),
+        color var(--dur-fast) var(--ease-out);
+    }
+
+    .proto-chip:hover {
+      background-color: rgba(255, 255, 255, 0.15);
+    }
+
+    .proto-chip[aria-pressed="true"] {
+      background-color: var(--proto-chip-active);
+      border-color: rgba(147, 197, 253, 0.5);
+      color: #ffffff;
+    }
+
+    /* =========================================================================
+       4. Workbench Shell
+       ========================================================================= */
+    .workspace-header {
+      height: 52px;
+      border-bottom: 1px solid var(--border-hairline);
+      background-color: var(--bg-app);
+      display: flex;
+      align-items: center;
+    }
+
+    .stage-inner {
+      width: 100%;
+      max-width: var(--stage-max-w);
+      margin: 0 auto;
+      padding-left: 24px;
+      padding-right: 24px;
+    }
+
+    .header-inner {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .header-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      letter-spacing: -0.01em;
+    }
+
+    .header-subtitle {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .workspace-body {
+      padding-top: 20px;
+      padding-bottom: 48px;
+    }
+
+    .stack-lg {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Segmented Control */
+    .segmented {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 2px;
+      padding: 4px;
+      border-radius: var(--radius-control);
+      background-color: var(--bg-surface-muted);
+      border: 1px solid var(--border-hairline);
+      width: fit-content;
+      max-width: 100%;
+    }
+
+    .seg-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 12px;
+      border: 0;
+      border-radius: var(--radius-control-sm);
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 13px;
+      font-weight: 500;
+      transition: background-color var(--dur-fast) var(--ease-out),
+        color var(--dur-fast) var(--ease-out),
+        box-shadow var(--dur-fast) var(--ease-out);
+    }
+
+    .seg-tab:hover:not([aria-selected="true"]) {
+      color: var(--text-primary);
+    }
+
+    .seg-tab[aria-selected="true"] {
+      background-color: var(--bg-surface);
+      color: var(--text-primary);
+      font-weight: 600;
+      box-shadow: var(--shadow-tab);
+    }
+
+    /* Status dots */
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: var(--radius-pill);
+      flex-shrink: 0;
+    }
+
+    .dot-emerald { background-color: var(--sem-emerald); }
+    .dot-amber { background-color: var(--sem-amber); }
+    .dot-sky { background-color: var(--sem-sky); }
+    .dot-muted { background-color: var(--sem-muted-dot); }
+
+    @keyframes statusPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.42; }
+    }
+
+    .dot-pulse {
+      animation: statusPulse 1.4s ease-in-out infinite;
+    }
+
+    /* =========================================================================
+       5. Download Channel Bar
+       ========================================================================= */
+    .channel-bar {
+      border-radius: var(--radius-card);
+      border: 1px solid var(--border-hairline);
+      background-color: var(--bg-surface-muted);
+      padding: 10px 14px;
+    }
+
+    .channel-bar-compact {
+      border-radius: var(--radius-control);
+      background-color: var(--bg-app);
+      border: 1px solid var(--border-soft);
+      padding: 10px 12px;
+    }
+
+    .channel-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .channel-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .channel-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: var(--radius-pill);
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border-hairline);
+      background-color: var(--bg-surface);
+      color: var(--text-secondary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .status-pill-emerald {
+      background-color: var(--sem-emerald-bg);
+      border-color: var(--sem-emerald-border);
+      color: var(--sem-emerald-fg);
+    }
+
+    .status-pill-amber {
+      background-color: var(--sem-amber-bg);
+      border-color: var(--sem-amber-border);
+      color: var(--sem-amber-fg);
+    }
+
+    .status-pill-sky {
+      background-color: var(--sem-sky-bg);
+      border-color: var(--sem-sky-border);
+      color: var(--sem-sky-fg);
+    }
+
+    .channel-hint {
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Switch */
+    .switch-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .switch-track {
+      position: relative;
+      width: 30px;
+      height: 17px;
+      border-radius: var(--radius-pill);
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      transition: background-color var(--dur-fast) var(--ease-out),
+        border-color var(--dur-fast) var(--ease-out);
+      flex-shrink: 0;
+    }
+
+    .switch-thumb {
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 11px;
+      height: 11px;
+      border-radius: var(--radius-pill);
+      background-color: var(--text-muted);
+      transition: transform var(--dur-fast) var(--ease-out),
+        background-color var(--dur-fast) var(--ease-out);
+    }
+
+    input:checked + .switch-track {
+      background-color: var(--sem-emerald);
+      border-color: var(--sem-emerald);
+    }
+
+    input:checked + .switch-track .switch-thumb {
+      transform: translateX(13px);
+      background-color: #ffffff;
+    }
+
+    .channel-panel {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      padding-top: 12px;
+      margin-top: 10px;
+      border-top: 1px solid var(--border-soft);
+    }
+
+    .field-label {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      min-width: 0;
+    }
+
+    .text-input {
+      width: 100%;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: var(--radius-control-sm);
+      border: 1px solid var(--border-hairline);
+      background-color: var(--bg-input);
+      color: var(--text-primary);
+      font-size: 13px;
+      transition: border-color var(--dur-fast) var(--ease-out);
+    }
+
+    .text-input:hover {
+      border-color: var(--border-strong);
+    }
+
+    .text-input:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    /* =========================================================================
+       6. Core Engine Clarity Card
+       ========================================================================= */
+    .clarity-card {
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-card);
+      box-shadow: var(--shadow-card);
+      overflow: hidden;
+    }
+
+    .card-body {
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text-primary);
+      line-height: 1.35;
+    }
+
+    .card-desc {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--text-secondary);
+      max-width: 65ch;
+      line-height: 1.5;
+    }
+
+    .card-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    /* Component Grid (flat muted tiles, no shadow cages) */
+    .engine-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .engine-tile {
+      border-radius: var(--radius-control);
+      border: 1px solid var(--border-hairline);
+      background-color: var(--bg-surface-muted);
+      padding: 13px 14px;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .engine-tile-missing {
+      border-color: var(--sem-amber-border);
+      background-color: var(--sem-amber-bg);
+    }
+
+    .engine-tile-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .engine-identity {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .engine-name {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .engine-state-text {
+      font-size: 13px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .text-emerald { color: var(--sem-emerald-fg); }
+    .text-amber { color: var(--sem-amber-fg); }
+    .text-sky { color: var(--sem-sky-fg); }
+
+    .engine-meta {
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .engine-tile-bottom {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .engine-short-path {
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .engine-missing-note {
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
+    /* Buttons */
+    .btn-accent {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 8px 14px;
+      border: 0;
+      border-radius: var(--radius-control);
+      background-color: var(--accent);
+      color: var(--accent-fg);
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.2;
+      transition: filter var(--dur-fast) var(--ease-out),
+        opacity var(--dur-fast) var(--ease-out);
+    }
+
+    .btn-accent:hover:not(:disabled) {
+      filter: brightness(0.95);
+    }
+
+    [data-theme="dark"] .btn-accent:hover:not(:disabled) {
+      filter: brightness(1.07);
+    }
+
+    .btn-accent:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-ghost {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-control);
+      background-color: var(--bg-surface);
+      color: var(--text-primary);
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.2;
+      transition: background-color var(--dur-fast) var(--ease-out),
+        border-color var(--dur-fast) var(--ease-out),
+        color var(--dur-fast) var(--ease-out);
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+      background-color: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+
+    .btn-ghost:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-subtle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 9px;
+      border: 0;
+      border-radius: var(--radius-control-sm);
+      background-color: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      transition: background-color var(--dur-fast) var(--ease-out),
+        color var(--dur-fast) var(--ease-out);
+    }
+
+    .btn-subtle:hover:not(:disabled) {
+      background-color: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border: 0;
+      border-radius: 7px;
+      background-color: transparent;
+      color: var(--text-muted);
+      flex-shrink: 0;
+      transition: background-color var(--dur-fast) var(--ease-out),
+        color var(--dur-fast) var(--ease-out);
+    }
+
+    .icon-btn:hover {
+      background-color: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    @keyframes spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    .is-spinning svg {
+      animation: spin 0.75s linear infinite;
+    }
+
+    /* Action Bar & Progress */
+    .action-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .progress-box {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 14px;
+      border-radius: var(--radius-control);
+      background-color: var(--bg-surface-muted);
+      border: 1px solid var(--border-hairline);
+    }
+
+    .progress-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .progress-text {
+      font-size: 13px;
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+
+    .progress-stats {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .progress-track {
+      height: 6px;
+      border-radius: var(--radius-pill);
+      background-color: var(--border-hairline);
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: var(--radius-pill);
+      background-color: var(--accent);
+      transition: width var(--dur-normal) var(--ease-out);
+    }
+
+    /* =========================================================================
+       7. Accordion Sections (integrated with 1px dividers, no nested cages)
+       ========================================================================= */
+    .accordion {
+      border-top: 1px solid var(--border-hairline);
+    }
+
+    .accordion-trigger {
+      width: 100%;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 13px 20px;
+      border: 0;
+      background-color: transparent;
+      text-align: left;
+      transition: background-color var(--dur-fast) var(--ease-out);
+    }
+
+    .accordion-trigger:hover {
+      background-color: var(--bg-hover);
+    }
+
+    .accordion-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .accordion-chevron {
+      width: 15px;
+      height: 15px;
+      color: var(--text-muted);
+      transition: transform var(--dur-fast) var(--ease-out);
+      flex-shrink: 0;
+    }
+
+    .accordion-trigger[aria-expanded="true"] .accordion-chevron {
+      transform: rotate(90deg);
+    }
+
+    .accordion-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .accordion-summary {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      min-width: 0;
+    }
+
+    .accordion-panel {
+      padding: 4px 20px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .accordion-panel[hidden] {
+      display: none;
+    }
+
+    /* Detail sections separated by hairline dividers */
+    .detail-block {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .detail-block + .detail-block {
+      padding-top: 16px;
+      border-top: 1px solid var(--border-soft);
+    }
+
+    .detail-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .detail-title {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .detail-desc {
+      margin: 3px 0 0;
+      font-size: 12px;
+      color: var(--text-muted);
+      max-width: 65ch;
+      line-height: 1.5;
+    }
+
+    /* Full Path List */
+    .path-list {
+      display: flex;
+      flex-direction: column;
+      border-radius: var(--radius-control);
+      background-color: var(--bg-surface-muted);
+      padding: 2px 14px;
+    }
+
+    .path-row {
+      display: grid;
+      grid-template-columns: 112px minmax(0, 1fr) auto;
+      align-items: start;
+      gap: 12px;
+      padding: 10px 0;
+    }
+
+    .path-row + .path-row {
+      border-top: 1px solid var(--border-soft);
+    }
+
+    .path-key {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      padding-top: 1px;
+    }
+
+    .path-val {
+      font-size: 12px;
+      color: var(--text-primary);
+      word-break: break-all;
+      line-height: 1.45;
+    }
+
+    .path-sub {
+      display: inline-block;
+      margin-left: 6px;
+      color: var(--text-muted);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+        "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    /* Encoder Probe Table */
+    .encoder-list {
+      display: flex;
+      flex-direction: column;
+      border-radius: var(--radius-control);
+      background-color: var(--bg-surface-muted);
+      padding: 2px 14px;
+    }
+
+    .encoder-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 0;
+    }
+
+    .encoder-row + .encoder-row {
+      border-top: 1px solid var(--border-soft);
+    }
+
+    .encoder-row-muted {
+      opacity: 0.78;
+    }
+
+    .encoder-main {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      min-width: 0;
+      flex: 1 1 260px;
+    }
+
+    .encoder-main .dot {
+      margin-top: 6px;
+    }
+
+    .encoder-text {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .encoder-name-line {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .encoder-name {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .encoder-codec {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .encoder-detail {
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.4;
+    }
+
+    .encoder-result {
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .probe-note {
+      margin: 0;
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+
+    .replace-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .replace-note {
+      margin: 0;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Placeholder other tabs */
+    .placeholder-card {
+      padding: 36px 24px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .placeholder-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .placeholder-desc {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-muted);
+      max-width: 44ch;
+    }
+
+    /* =========================================================================
+       8. Import Modal & Toast
+       ========================================================================= */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background-color: var(--backdrop);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .modal-backdrop[hidden] {
+      display: none;
+    }
+
+    .modal-panel {
+      width: 100%;
+      max-width: 500px;
+      background-color: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-panel);
+      box-shadow: var(--shadow-modal);
+      backdrop-filter: blur(18px);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .modal-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .modal-desc {
+      margin: 4px 0 0;
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.5;
+    }
+
+    .modal-picker {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .modal-picker .text-input {
+      flex: 1 1 220px;
+    }
+
+    .modal-hint-box {
+      padding: 10px 12px;
+      border-radius: var(--radius-control);
+      background-color: var(--bg-surface-muted);
+      border: 1px solid var(--border-hairline);
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.5;
+    }
+
+    .modal-presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .modal-foot {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding-top: 4px;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%) translateY(10px);
+      z-index: 60;
+      padding: 8px 14px;
+      border-radius: var(--radius-pill);
+      background-color: var(--text-primary);
+      color: var(--bg-app);
+      font-size: 12px;
+      font-weight: 500;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity var(--dur-fast) var(--ease-out),
+        transform var(--dur-fast) var(--ease-out);
+    }
+
+    .toast.is-visible {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    /* =========================================================================
+       9. Responsive
+       ========================================================================= */
+    @media (max-width: 720px) {
+      .stage-inner {
+        padding-left: 16px;
+        padding-right: 16px;
+      }
+
+      .header-subtitle {
+        display: none;
+      }
+
+      .engine-grid,
+      .channel-panel {
+        grid-template-columns: 1fr;
+      }
+
+      .path-row {
+        grid-template-columns: 1fr;
+        gap: 4px;
+      }
+
+      .channel-hint {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Prototype Debug Bar -->
+  <div class="proto-bar" role="region" aria-label="原型场景调试栏">
+    <div class="proto-bar-group">
+      <span class="proto-label">场景预览</span>
+      <button type="button" class="proto-chip" data-scenario="ready-system" aria-pressed="true">
+        已就绪 · 系统环境 (WinGet)
+      </button>
+      <button type="button" class="proto-chip" data-scenario="ready-managed-cpu" aria-pressed="false">
+        已就绪 · 应用托管 (仅 CPU)
+      </button>
+      <button type="button" class="proto-chip" data-scenario="limited-libass" aria-pressed="false">
+        系统版受限 · 缺 libass
+      </button>
+      <button type="button" class="proto-chip" data-scenario="missing" aria-pressed="false">
+        缺失 · 需安装
+      </button>
+      <button type="button" class="proto-chip" data-scenario="partial" aria-pressed="false">
+        部分缺失 · 缺 FFprobe
+      </button>
+      <button type="button" class="proto-chip" data-scenario="downloading" aria-pressed="false">
+        下载中
+      </button>
+    </div>
+    <div class="proto-bar-group">
+      <span class="proto-label">主题</span>
+      <button type="button" class="proto-chip" data-theme-btn="light" aria-pressed="true">浅色</button>
+      <button type="button" class="proto-chip" data-theme-btn="dark" aria-pressed="false">深色</button>
+    </div>
+  </div>
+
+  <!-- App Shell: Workspace Header -->
+  <header class="workspace-header">
+    <div class="stage-inner header-inner">
+      <h1 class="header-title">模型与引擎</h1>
+      <p class="header-subtitle">配置 OpenAI 兼容 LLM、支持时间戳的云端 ASR、本地 whisper.cpp 与 FFmpeg</p>
+    </div>
+  </header>
+
+  <!-- App Shell: Main Workspace -->
+  <main class="stage-inner workspace-body">
+    <div class="stack-lg">
+      <!-- Segmented Tabs -->
+      <div class="segmented" role="tablist" aria-label="模型与引擎分类">
+        <button type="button" class="seg-tab" role="tab" data-tab="engines" aria-selected="true">
+          <span class="dot dot-emerald" id="tab-dot-engines"></span>
+          <span>基础引擎</span>
+        </button>
+        <button type="button" class="seg-tab" role="tab" data-tab="asr" aria-selected="false">
+          <span class="dot dot-emerald"></span>
+          <span>语音识别</span>
+        </button>
+        <button type="button" class="seg-tab" role="tab" data-tab="llm" aria-selected="false">
+          <span class="dot dot-emerald"></span>
+          <span>文本模型</span>
+        </button>
+      </div>
+
+      <!-- Engines Tab Content -->
+      <div id="tab-panel-engines" class="stack-lg">
+        <!-- Top Download Channel Bar (shown only when missing / partial / downloading) -->
+        <div id="top-channel-bar-slot"></div>
+
+        <!-- Core Media Engines Card -->
+        <section class="clarity-card" aria-labelledby="engines-card-title">
+          <div class="card-body">
+            <!-- Header -->
+            <div class="card-header">
+              <div>
+                <h2 id="engines-card-title" class="card-title">媒体处理引擎</h2>
+                <p id="engines-card-desc" class="card-desc"></p>
+              </div>
+              <div class="card-header-actions">
+                <span id="overall-status-pill" class="status-pill"></span>
+                <button type="button" class="btn-subtle" id="refresh-btn">
+                  <span class="icon-wrap" aria-hidden="true" id="refresh-icon"></span>
+                  <span>刷新状态</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- FFmpeg & FFprobe Status Tiles -->
+            <div class="engine-grid" id="engine-grid"></div>
+
+            <!-- Action Area (primary CTA only when missing / partial; progress when downloading) -->
+            <div id="action-area"></div>
+          </div>
+
+          <!-- Accordion 1: Environment Details & Hardware Encoding -->
+          <div class="accordion">
+            <button
+              type="button"
+              class="accordion-trigger"
+              id="details-toggle"
+              aria-expanded="false"
+              aria-controls="details-panel"
+            >
+              <span class="accordion-left">
+                <span id="details-chevron"></span>
+                <span class="accordion-title">环境详情与硬件编码</span>
+              </span>
+              <span class="accordion-summary" id="details-summary"></span>
+            </button>
+            <div class="accordion-panel" id="details-panel" hidden>
+              <div class="detail-block">
+                <div class="detail-head">
+                  <div>
+                    <h3 class="detail-title">组件完整路径与滤镜能力</h3>
+                  </div>
+                </div>
+                <div class="path-list" id="full-path-list"></div>
+              </div>
+
+              <div class="detail-block">
+                <div class="detail-head">
+                  <div>
+                    <h3 class="detail-title">H.264 硬字幕编码器（真实硬件探测）</h3>
+                    <p class="detail-desc">仅用于硬字幕 MP4 导出加速。导出时按实测优先级自动选用，失败时自动回退至软件编码。</p>
+                  </div>
+                  <button type="button" class="btn-ghost" id="reprobe-btn">
+                    <span id="reprobe-icon" aria-hidden="true"></span>
+                    <span>重新探测</span>
+                  </button>
+                </div>
+                <div class="encoder-list" id="encoder-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Accordion 2: Manual path override (only shown when healthy ready; Scheme A has no download button here) -->
+          <div class="accordion" id="replace-accordion">
+            <button
+              type="button"
+              class="accordion-trigger"
+              id="replace-toggle"
+              aria-expanded="false"
+              aria-controls="replace-panel"
+            >
+              <span class="accordion-left">
+                <span id="replace-chevron"></span>
+                <span class="accordion-title">手动指定本地路径</span>
+              </span>
+              <span class="accordion-summary">仅在需要切换至自定义 FFmpeg 目录时使用</span>
+            </button>
+            <div class="accordion-panel" id="replace-panel" hidden>
+              <div class="replace-actions">
+                <button type="button" class="btn-ghost" id="replace-import-btn">
+                  <span id="replace-import-icon" aria-hidden="true"></span>
+                  <span>手动指定本地文件</span>
+                </button>
+                <button type="button" class="btn-ghost" id="restore-auto-btn" hidden>
+                  <span id="restore-auto-icon" aria-hidden="true"></span>
+                  <span>恢复系统自动检测</span>
+                </button>
+              </div>
+              <p class="replace-note" id="replace-note">当前已通过能力校验，无需额外下载。如需固定版本，可手动指定本地可执行文件路径。</p>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Other tabs placeholder -->
+      <section id="tab-panel-other" class="clarity-card placeholder-card" hidden>
+        <h2 class="placeholder-title" id="other-tab-title">语音识别配置</h2>
+        <p class="placeholder-desc">本原型聚焦「基础引擎」页的信息层级与硬件探测交互，点击上方「基础引擎」切回完整视图。</p>
+        <button type="button" class="btn-ghost" id="back-to-engines-btn">返回基础引擎</button>
+      </section>
+    </div>
+  </main>
+
+  <!-- Import Local Asset Modal -->
+  <div class="modal-backdrop" id="import-modal" hidden>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="import-modal-title" class="modal-title">导入本地 FFmpeg</h2>
+          <p class="modal-desc">可选择已解压的可执行文件（ffmpeg / ffprobe）或官方压缩包，导入 FFmpeg 时会自动关联同目录的 ffprobe。</p>
+        </div>
+        <button type="button" class="icon-btn" id="import-close-btn" aria-label="关闭弹窗"></button>
+      </div>
+
+      <div class="modal-picker">
+        <button type="button" class="btn-ghost" id="import-pick-btn">选择文件</button>
+        <input
+          type="text"
+          class="text-input font-mono"
+          id="import-path-input"
+          placeholder="例如 C:\Tools\ffmpeg\bin\ffmpeg.exe"
+          aria-label="本地文件路径"
+        />
+      </div>
+
+      <div class="modal-presets">
+        <span>示例路径：</span>
+        <button type="button" class="btn-subtle" data-preset-path="C:\Tools\ffmpeg-7.1\bin\ffmpeg.exe">Windows 解压目录</button>
+        <button type="button" class="btn-subtle" data-preset-path="C:\Downloads\ffmpeg-release-essentials.zip">压缩包 (.zip)</button>
+      </div>
+
+      <div class="modal-hint-box">
+        支持 `.exe`、无扩展名可执行文件或 `.zip` / `.tar.xz` 压缩包。导入后将自动重新执行真实硬件编码器探测。
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn-ghost" id="import-cancel-btn">取消</button>
+        <button type="button" class="btn-accent" id="import-confirm-btn">确认导入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (() => {
+      /* -----------------------------------------------------------------------
+         Inline SVG Icons (Lucide-style, zero external CDN)
+         ----------------------------------------------------------------------- */
+      const ICONS = {
+        checkCircle: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>',
+        alertCircle: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+        download: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+        folderInput: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1"/><path d="M2 13h10"/><path d="m9 16 3-3-3-3"/></svg>',
+        refresh: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
+        chevronRight: '<svg class="accordion-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>',
+        copy: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
+        network: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>',
+        globe: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>',
+        zap: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>',
+        pause: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg>',
+        play: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg>',
+        close: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>'
+      };
+
+      /* -----------------------------------------------------------------------
+         Scenarios Data
+         ----------------------------------------------------------------------- */
+      const SCENARIOS = {
+        'ready-system': {
+          ffmpeg: {
+            available: true,
+            source: '系统环境',
+            version: 'v7.1',
+            fullPath: 'C:\\Users\\89462\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-7.1-full_build\\bin\\ffmpeg.exe'
+          },
+          ffprobe: {
+            available: true,
+            source: '系统环境',
+            version: 'v7.1',
+            fullPath: 'C:\\Users\\89462\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-7.1-full_build\\bin\\ffprobe.exe'
+          },
+          libassSupported: true,
+          libass: '支持',
+          encoders: [
+            {
+              name: 'NVIDIA NVENC',
+              codec: 'h264_nvenc',
+              status: 'available',
+              badge: '实测可用 · 首选',
+              detail: '空帧编码探测通过 · 14 ms'
+            },
+            {
+              name: 'CPU 软件编码',
+              codec: 'libx264',
+              status: 'fallback',
+              badge: '保底回退',
+              detail: '硬编不可用或任务失败时自动切换至此编码器'
+            },
+            {
+              name: 'Intel Quick Sync',
+              codec: 'h264_qsv',
+              status: 'unavailable',
+              badge: '硬件不可用',
+              detail: 'FFmpeg 已编译，但本机实测失败：未检测到可用核显或驱动'
+            },
+            {
+              name: 'AMD AMF',
+              codec: 'h264_amf',
+              status: 'unavailable',
+              badge: '硬件不可用',
+              detail: 'FFmpeg 已编译，但本机实测失败：未检测到对应 GPU / 驱动'
+            }
+          ]
+        },
+        'ready-managed-cpu': {
+          ffmpeg: {
+            available: true,
+            source: '应用托管',
+            version: 'v7.1',
+            fullPath: 'C:\\Users\\89462\\AppData\\Roaming\\mini-sub-tran\\assets\\ffmpeg\\ffmpeg.exe'
+          },
+          ffprobe: {
+            available: true,
+            source: '应用托管',
+            version: 'v7.1',
+            fullPath: 'C:\\Users\\89462\\AppData\\Roaming\\mini-sub-tran\\assets\\ffmpeg\\ffprobe.exe'
+          },
+          libassSupported: true,
+          libass: '支持',
+          encoders: [
+            {
+              name: 'CPU 软件编码',
+              codec: 'libx264',
+              status: 'fallback',
+              badge: '当前使用 · 稳定可用',
+              detail: '空帧编码探测通过 · 19 ms'
+            },
+            {
+              name: 'NVIDIA NVENC',
+              codec: 'h264_nvenc',
+              status: 'unavailable',
+              badge: '硬件不可用',
+              detail: 'FFmpeg 已编译，但本机实测失败：未检测到 NVIDIA 显卡'
+            },
+            {
+              name: 'Intel Quick Sync',
+              codec: 'h264_qsv',
+              status: 'unavailable',
+              badge: '硬件不可用',
+              detail: 'FFmpeg 已编译，但本机实测失败：未启用 Quick Sync 设备'
+            }
+          ]
+        },
+        'limited-libass': {
+          ffmpeg: {
+            available: true,
+            limited: true,
+            source: '系统环境',
+            version: 'v5.1',
+            fullPath: 'C:\\ProgramData\\miniconda3\\Library\\bin\\ffmpeg.exe'
+          },
+          ffprobe: {
+            available: true,
+            source: '系统环境',
+            version: 'v5.1',
+            fullPath: 'C:\\ProgramData\\miniconda3\\Library\\bin\\ffprobe.exe'
+          },
+          libassSupported: false,
+          libass: '不支持',
+          encoders: [
+            {
+              name: 'CPU 软件编码',
+              codec: 'libx264',
+              status: 'fallback',
+              badge: '当前使用 · 稳定可用',
+              detail: '空帧编码探测通过 · 21 ms'
+            }
+          ]
+        },
+        'missing': {
+          ffmpeg: { available: false },
+          ffprobe: { available: false },
+          libassSupported: false,
+          libass: '待安装',
+          encoders: []
+        },
+        'partial': {
+          ffmpeg: {
+            available: true,
+            source: '手动指定',
+            version: 'v7.0',
+            fullPath: 'C:\\Tools\\ffmpeg\\ffmpeg.exe'
+          },
+          ffprobe: { available: false },
+          libassSupported: true,
+          libass: '支持',
+          encoders: [
+            {
+              name: 'NVIDIA NVENC',
+              codec: 'h264_nvenc',
+              status: 'available',
+              badge: '实测可用 · 首选',
+              detail: '空帧编码探测通过 · 16 ms'
+            },
+            {
+              name: 'CPU 软件编码',
+              codec: 'libx264',
+              status: 'fallback',
+              badge: '保底回退',
+              detail: '硬编不可用或任务失败时自动切换至此编码器'
+            }
+          ]
+        },
+        'downloading': {
+          ffmpeg: { available: false },
+          ffprobe: { available: false },
+          libassSupported: false,
+          libass: '等待解压',
+          encoders: []
+        }
+      };
+
+      /* -----------------------------------------------------------------------
+         State
+         ----------------------------------------------------------------------- */
+      const state = {
+        scenario: 'ready-system',
+        theme: 'light',
+        activeTab: 'engines',
+        detailsOpen: false,
+        replaceOpen: false,
+        channelExpanded: false,
+        cnAcceleration: true,
+        githubMirror: 'https://ghfast.top/',
+        proxyUrl: '',
+        downloading: false,
+        downloadPaused: false,
+        downloadBytes: 0,
+        downloadTotalBytes: 52 * 1024 * 1024,
+        downloadPhase: 'downloading',
+        probing: false,
+        probeIndex: -1,
+        customImported: null
+      };
+
+      let downloadTimer = null;
+      let toastTimer = null;
+
+      /* -----------------------------------------------------------------------
+         Helpers
+         ----------------------------------------------------------------------- */
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function formatMb(bytes) {
+        return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+      }
+
+      function showToast(msg) {
+        const el = document.getElementById('toast');
+        el.textContent = msg;
+        el.classList.add('is-visible');
+        window.clearTimeout(toastTimer);
+        toastTimer = window.setTimeout(() => {
+          el.classList.remove('is-visible');
+        }, 2200);
+      }
+
+      async function copyText(text, label) {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+          }
+          showToast('已复制' + (label ? ' ' + label : ''));
+        } catch {
+          showToast('复制失败，请手动选取路径');
+        }
+      }
+
+      function currentData() {
+        if (state.customImported && state.scenario === 'ready-system') {
+          return state.customImported;
+        }
+        return SCENARIOS[state.scenario];
+      }
+
+      function isHealthyReady(data) {
+        return Boolean(data.ffmpeg.available && data.ffprobe.available && data.libassSupported);
+      }
+
+      function getSummaryInfo(data) {
+        if (state.probing) {
+          return { dot: 'dot-sky dot-pulse', text: '正在逐项实测本机硬件编码能力...' };
+        }
+        if (!data.ffmpeg.available) {
+          return { dot: 'dot-muted', text: '安装 FFmpeg 后自动探测硬件编码' };
+        }
+        const hw = data.encoders.find((e) => e.status === 'available');
+        if (hw) {
+          return { dot: 'dot-emerald', text: '硬字幕加速：' + hw.name + '（实测可用）' };
+        }
+        return { dot: 'dot-muted', text: '硬字幕加速：仅 CPU 软件编码' };
+      }
+
+      /* -----------------------------------------------------------------------
+         Download Simulation
+         ----------------------------------------------------------------------- */
+      function stopDownloadTimer() {
+        if (downloadTimer) {
+          window.clearInterval(downloadTimer);
+          downloadTimer = null;
+        }
+      }
+
+      function startDownloadSimulation(resetProgress) {
+        stopDownloadTimer();
+        state.downloading = true;
+        state.downloadPaused = false;
+        state.downloadPhase = 'downloading';
+        if (resetProgress) {
+          state.downloadBytes = 0;
+        }
+        render();
+
+        downloadTimer = window.setInterval(() => {
+          if (state.downloadPaused) return;
+          const step = (3.4 + Math.random() * 2.8) * 1024 * 1024;
+          state.downloadBytes = Math.min(state.downloadTotalBytes, state.downloadBytes + step);
+          if (state.downloadBytes >= state.downloadTotalBytes) {
+            state.downloadPhase = 'extracting';
+            render();
+            stopDownloadTimer();
+            window.setTimeout(() => {
+              state.downloading = false;
+              state.downloadPaused = false;
+              state.scenario = 'ready-managed-cpu';
+              state.customImported = null;
+              syncProtoChips();
+              showToast('FFmpeg 与 FFprobe 已就绪，已完成硬件探测');
+              render();
+            }, 650);
+          } else {
+            renderActionArea();
+          }
+        }, 320);
+      }
+
+      function togglePauseDownload() {
+        state.downloadPaused = !state.downloadPaused;
+        state.downloadPhase = state.downloadPaused ? 'paused' : 'downloading';
+        render();
+      }
+
+      /* -----------------------------------------------------------------------
+         Hardware Encoder Re-Probe Simulation
+         ----------------------------------------------------------------------- */
+      function runHardwareProbe() {
+        const data = currentData();
+        if (!data.ffmpeg.available || state.probing || data.encoders.length === 0) return;
+
+        state.detailsOpen = true;
+        state.probing = true;
+        state.probeIndex = 0;
+        render();
+
+        const step = () => {
+          state.probeIndex += 1;
+          if (state.probeIndex >= data.encoders.length) {
+            state.probing = false;
+            state.probeIndex = -1;
+            showToast('硬件编码器实测完成');
+            render();
+            return;
+          }
+          renderEncoderList(data);
+          window.setTimeout(step, 260);
+        };
+
+        window.setTimeout(step, 260);
+      }
+
+      /* -----------------------------------------------------------------------
+         Renderers
+         ----------------------------------------------------------------------- */
+      function syncProtoChips() {
+        document.querySelectorAll('[data-scenario]').forEach((btn) => {
+          btn.setAttribute('aria-pressed', btn.dataset.scenario === state.scenario ? 'true' : 'false');
+        });
+        document.querySelectorAll('[data-theme-btn]').forEach((btn) => {
+          btn.setAttribute('aria-pressed', btn.dataset.themeBtn === state.theme ? 'true' : 'false');
+        });
+      }
+
+      function renderChannelBarHtml(compact) {
+        let pillClass = 'status-pill';
+        let icon = ICONS.zap;
+        let label = '官方直连';
+        if (state.proxyUrl.trim()) {
+          pillClass = 'status-pill status-pill-emerald';
+          icon = ICONS.globe;
+          label = '自定义代理';
+        } else if (state.cnAcceleration && state.githubMirror.trim()) {
+          pillClass = 'status-pill status-pill-emerald';
+          icon = ICONS.network;
+          label = '国内镜像加速';
+        }
+
+        const panelHtml = state.channelExpanded
+          ? `
+            <div class="channel-panel">
+              <label class="field-label">
+                <span>GitHub 镜像前缀</span>
+                <input type="text" class="text-input font-mono" data-bind="githubMirror" value="${escapeHtml(state.githubMirror)}" placeholder="https://ghfast.top/" />
+              </label>
+              <label class="field-label">
+                <span>HTTP / SOCKS 代理地址</span>
+                <input type="text" class="text-input font-mono" data-bind="proxyUrl" value="${escapeHtml(state.proxyUrl)}" placeholder="http://127.0.0.1:7890" />
+              </label>
+            </div>
+          `
+          : '';
+
+        return `
+          <div class="${compact ? 'channel-bar-compact' : 'channel-bar'}">
+            <div class="channel-row">
+              <div class="channel-left">
+                <span class="${pillClass}">${icon}<span>${label}</span></span>
+                <span class="channel-hint">下载通道决定 FFmpeg 资源从哪个地址获取</span>
+              </div>
+              <div class="channel-right">
+                <label class="switch-label">
+                  <input type="checkbox" class="sr-only" data-toggle-cn ${state.cnAcceleration ? 'checked' : ''} />
+                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  <span>国内加速</span>
+                </label>
+                <button type="button" class="btn-subtle" data-toggle-channel aria-expanded="${state.channelExpanded ? 'true' : 'false'}">
+                  <span>${state.channelExpanded ? '收起设置' : '调整镜像 / 代理'}</span>
+                </button>
+              </div>
+            </div>
+            ${panelHtml}
+          </div>
+        `;
+      }
+
+      function wireChannelBarEvents(container) {
+        const cnToggle = container.querySelector('[data-toggle-cn]');
+        if (cnToggle) {
+          cnToggle.addEventListener('change', (e) => {
+            state.cnAcceleration = e.target.checked;
+            if (state.cnAcceleration && !state.githubMirror.trim()) {
+              state.githubMirror = 'https://ghfast.top/';
+            }
+            renderChannelBars();
+          });
+        }
+        const expandBtn = container.querySelector('[data-toggle-channel]');
+        if (expandBtn) {
+          expandBtn.addEventListener('click', () => {
+            state.channelExpanded = !state.channelExpanded;
+            renderChannelBars();
+          });
+        }
+        container.querySelectorAll('[data-bind]').forEach((input) => {
+          input.addEventListener('input', (e) => {
+            state[e.target.dataset.bind] = e.target.value;
+          });
+          input.addEventListener('blur', () => {
+            renderChannelBars();
+          });
+        });
+      }
+
+      function renderChannelBars() {
+        const data = currentData();
+        const ready = isHealthyReady(data);
+        const topSlot = document.getElementById('top-channel-bar-slot');
+
+        if (!ready || state.downloading) {
+          topSlot.innerHTML = renderChannelBarHtml(false);
+          wireChannelBarEvents(topSlot);
+        } else {
+          topSlot.innerHTML = '';
+        }
+      }
+
+      function renderEngineTile(name, info, purposeText, missingHint, limitedHint) {
+        if (info.available && !info.limited) {
+          return `
+            <div class="engine-tile">
+              <div class="engine-tile-top">
+                <div class="engine-identity">
+                  <span class="dot dot-emerald" aria-hidden="true"></span>
+                  <span class="engine-name">${name}</span>
+                  <span class="engine-state-text text-emerald">已就绪</span>
+                </div>
+                <span class="engine-meta tabular-nums">${escapeHtml(info.source)} · ${escapeHtml(info.version)}</span>
+              </div>
+              <div class="engine-missing-note">${escapeHtml(purposeText)}</div>
+            </div>
+          `;
+        }
+
+        if (info.available && info.limited) {
+          return `
+            <div class="engine-tile engine-tile-missing">
+              <div class="engine-tile-top">
+                <div class="engine-identity">
+                  <span class="dot dot-amber" aria-hidden="true"></span>
+                  <span class="engine-name">${name}</span>
+                  <span class="engine-state-text text-amber">功能受限</span>
+                </div>
+                <span class="engine-meta tabular-nums">${escapeHtml(info.source)} · ${escapeHtml(info.version)}</span>
+              </div>
+              <div class="engine-missing-note">${escapeHtml(limitedHint)}</div>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="engine-tile engine-tile-missing">
+            <div class="engine-tile-top">
+              <div class="engine-identity">
+                <span class="dot dot-amber" aria-hidden="true"></span>
+                <span class="engine-name">${name}</span>
+                <span class="engine-state-text text-amber">未检测到</span>
+              </div>
+              <span class="engine-meta">必需组件</span>
+            </div>
+            <div class="engine-missing-note">${escapeHtml(missingHint)}</div>
+          </div>
+        `;
+      }
+
+      function renderActionArea() {
+        const data = currentData();
+        const ready = isHealthyReady(data);
+        const area = document.getElementById('action-area');
+
+        if (state.downloading) {
+          const pct = Math.round((state.downloadBytes / state.downloadTotalBytes) * 100);
+          let phaseText = '正在下载 FFmpeg 托管包...';
+          if (state.downloadPhase === 'paused') phaseText = '下载已暂停';
+          if (state.downloadPhase === 'extracting') phaseText = '正在校验并解压组件...';
+
+          area.innerHTML = `
+            <div class="progress-box">
+              <div class="progress-top">
+                <span class="progress-text">${phaseText}</span>
+                <span class="progress-stats tabular-nums">${pct}% · ${formatMb(state.downloadBytes)} / ${formatMb(state.downloadTotalBytes)}</span>
+              </div>
+              <div class="progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+                <div class="progress-fill" style="width: ${pct}%;"></div>
+              </div>
+              <div class="action-row">
+                <button type="button" class="btn-ghost" id="pause-resume-btn" ${state.downloadPhase === 'extracting' ? 'disabled' : ''}>
+                  ${state.downloadPaused ? ICONS.play : ICONS.pause}
+                  <span>${state.downloadPaused ? '继续下载' : '暂停下载'}</span>
+                </button>
+                <button type="button" class="btn-ghost" id="cancel-dl-btn" ${state.downloadPhase === 'extracting' ? 'disabled' : ''}>
+                  <span>取消</span>
+                </button>
+              </div>
+            </div>
+          `;
+          const prBtn = document.getElementById('pause-resume-btn');
+          if (prBtn) prBtn.addEventListener('click', togglePauseDownload);
+          const cancelBtn = document.getElementById('cancel-dl-btn');
+          if (cancelBtn) {
+            cancelBtn.addEventListener('click', () => {
+              stopDownloadTimer();
+              state.downloading = false;
+              state.downloadPaused = false;
+              state.scenario = 'missing';
+              syncProtoChips();
+              render();
+            });
+          }
+          return;
+        }
+
+        if (!ready) {
+          area.innerHTML = `
+            <div class="action-row">
+              <button type="button" class="btn-accent" id="primary-download-btn">
+                ${ICONS.download}
+                <span class="tabular-nums">一键下载 FFmpeg (52 MB)</span>
+              </button>
+              <button type="button" class="btn-ghost" id="primary-import-btn">
+                ${ICONS.folderInput}
+                <span>手动导入本地文件</span>
+              </button>
+            </div>
+          `;
+          document.getElementById('primary-download-btn').addEventListener('click', () => {
+            startDownloadSimulation(true);
+          });
+          document.getElementById('primary-import-btn').addEventListener('click', openImportModal);
+          return;
+        }
+
+        // Healthy ready state intentionally renders NO download or primary CTA button
+        area.innerHTML = '';
+      }
+
+      function renderEncoderList(data) {
+        const list = document.getElementById('encoder-list');
+        const reprobeBtn = document.getElementById('reprobe-btn');
+        reprobeBtn.disabled = !data.ffmpeg.available || state.probing;
+
+        if (!data.ffmpeg.available || data.encoders.length === 0) {
+          list.innerHTML = `
+            <div class="encoder-row">
+              <div class="encoder-main">
+                <span class="dot dot-muted" aria-hidden="true"></span>
+                <div class="encoder-text">
+                  <span class="encoder-name">尚未执行编码器探测</span>
+                  <span class="encoder-detail">请先安装或导入 FFmpeg，程序会自动测试本机可用的 H.264 硬件编码器。</span>
+                </div>
+              </div>
+            </div>
+          `;
+          return;
+        }
+
+        list.innerHTML = data.encoders.map((enc, idx) => {
+          let dotClass = 'dot-muted';
+          let badgeClass = 'encoder-result';
+          let badgeText = enc.badge;
+          let detailText = enc.detail;
+          let rowClass = 'encoder-row';
+
+          if (state.probing && idx >= state.probeIndex) {
+            dotClass = idx === state.probeIndex ? 'dot-sky dot-pulse' : 'dot-muted';
+            badgeText = idx === state.probeIndex ? '实测中...' : '等待探测';
+            badgeClass = idx === state.probeIndex ? 'encoder-result text-sky' : 'encoder-result';
+            detailText = idx === state.probeIndex
+              ? '正在执行 64×64 空画面 1 帧编码测试'
+              : '排队等待本机编码探测';
+          } else if (enc.status === 'available') {
+            dotClass = 'dot-emerald';
+            badgeClass = 'encoder-result text-emerald';
+          } else if (enc.status === 'fallback') {
+            dotClass = 'dot-muted';
+            badgeClass = 'encoder-result';
+          } else {
+            dotClass = 'dot-muted';
+            rowClass = 'encoder-row encoder-row-muted';
+            badgeClass = 'encoder-result';
+          }
+
+          return `
+            <div class="${rowClass}">
+              <div class="encoder-main">
+                <span class="dot ${dotClass}" aria-hidden="true"></span>
+                <div class="encoder-text">
+                  <div class="encoder-name-line">
+                    <span class="encoder-name">${escapeHtml(enc.name)}</span>
+                    <span class="encoder-codec font-mono">${escapeHtml(enc.codec)}</span>
+                  </div>
+                  <span class="encoder-detail">${escapeHtml(detailText)}</span>
+                </div>
+              </div>
+              <span class="${badgeClass}">${escapeHtml(badgeText)}</span>
+            </div>
+          `;
+        }).join('');
+      }
+
+      function renderFullPathList(data) {
+        const container = document.getElementById('full-path-list');
+        const rows = [
+          {
+            key: 'FFmpeg 路径',
+            val: data.ffmpeg.available ? data.ffmpeg.fullPath : '未检测到',
+            sub: data.ffmpeg.available ? '(' + data.ffmpeg.source + ')' : '',
+            copyable: data.ffmpeg.available
+          },
+          {
+            key: 'FFprobe 路径',
+            val: data.ffprobe.available ? data.ffprobe.fullPath : '未检测到',
+            sub: data.ffprobe.available ? '(' + data.ffprobe.source + ')' : '',
+            copyable: data.ffprobe.available
+          },
+          {
+            key: 'libass 字幕滤镜',
+            val: data.libass,
+            sub: data.libass === '支持' ? '(硬字幕烧录与帧预览必需)' : '',
+            copyable: false,
+            plain: true
+          }
+        ];
+
+        container.innerHTML = rows.map((r) => `
+          <div class="path-row">
+            <span class="path-key">${escapeHtml(r.key)}</span>
+            <span class="path-val ${r.plain ? '' : 'font-mono'}">${escapeHtml(r.val)}${r.sub ? '<span class="path-sub">' + escapeHtml(r.sub) + '</span>' : ''}</span>
+            ${r.copyable
+              ? `<button type="button" class="icon-btn" data-copy-path="${escapeHtml(r.val)}" data-copy-label="${escapeHtml(r.key)}" title="复制路径" aria-label="复制 ${escapeHtml(r.key)}">${ICONS.copy}</button>`
+              : '<span></span>'}
+          </div>
+        `).join('');
+
+        container.querySelectorAll('[data-copy-path]').forEach((btn) => {
+          btn.addEventListener('click', () => copyText(btn.dataset.copyPath, btn.dataset.copyLabel));
+        });
+      }
+
+      function render() {
+        const data = currentData();
+        const ready = isHealthyReady(data);
+
+        // Theme attribute
+        document.documentElement.setAttribute('data-theme', state.theme);
+
+        // Tab dot
+        const tabDot = document.getElementById('tab-dot-engines');
+        if (state.downloading) {
+          tabDot.className = 'dot dot-sky dot-pulse';
+        } else if (ready) {
+          tabDot.className = 'dot dot-emerald';
+        } else {
+          tabDot.className = 'dot dot-amber';
+        }
+
+        // Card header copy & status pill
+        const desc = document.getElementById('engines-card-desc');
+        const pill = document.getElementById('overall-status-pill');
+        if (state.downloading) {
+          desc.hidden = false;
+          desc.textContent = '正在获取并校验应用托管的 FFmpeg 与 FFprobe，完成后即可正常处理音视频。';
+          pill.className = 'status-pill status-pill-sky';
+          pill.innerHTML = '<span class="dot dot-sky dot-pulse"></span><span>下载中</span>';
+        } else if (ready) {
+          desc.hidden = true;
+          desc.textContent = '';
+          pill.className = 'status-pill status-pill-emerald';
+          pill.innerHTML = ICONS.checkCircle + '<span>全部就绪</span>';
+        } else if (data.ffmpeg.available && data.ffmpeg.limited) {
+          desc.hidden = false;
+          desc.textContent = '当前系统 FFmpeg 缺少 libass 字幕滤镜，无法渲染帧预览或烧录硬字幕。可一键下载托管版替代。';
+          pill.className = 'status-pill status-pill-amber';
+          pill.innerHTML = ICONS.alertCircle + '<span>版本受限</span>';
+        } else if (data.ffmpeg.available && !data.ffprobe.available) {
+          desc.hidden = false;
+          desc.textContent = '已找到 FFmpeg，但缺少配套的 FFprobe，请一键下载托管版或手动补充路径。';
+          pill.className = 'status-pill status-pill-amber';
+          pill.innerHTML = ICONS.alertCircle + '<span>缺少组件</span>';
+        } else {
+          desc.hidden = false;
+          desc.textContent = '未检测到 FFmpeg 与 FFprobe，请一键下载托管版或手动导入本地可执行文件。';
+          pill.className = 'status-pill status-pill-amber';
+          pill.innerHTML = ICONS.alertCircle + '<span>未就绪</span>';
+        }
+
+        // Engine tiles (no paths on top; full paths live in the details accordion)
+        const grid = document.getElementById('engine-grid');
+        grid.innerHTML =
+          renderEngineTile(
+            'FFmpeg',
+            data.ffmpeg,
+            '音频提取、帧预览与硬字幕烧录。',
+            '音频提取、帧预览与硬字幕烧录必需。',
+            '缺少 libass 字幕滤镜，无法渲染帧预览与烧录硬字幕。'
+          ) +
+          renderEngineTile(
+            'FFprobe',
+            data.ffprobe,
+            '媒体时长、音轨与分辨率检测。',
+            '媒体时长、音轨与分辨率检测必需。',
+            '当前版本能力不足。'
+          );
+
+        // Channel bars & Action area
+        renderChannelBars();
+        renderActionArea();
+
+        // Details accordion
+        const detailsToggle = document.getElementById('details-toggle');
+        const detailsPanel = document.getElementById('details-panel');
+        detailsToggle.setAttribute('aria-expanded', state.detailsOpen ? 'true' : 'false');
+        detailsPanel.hidden = !state.detailsOpen;
+        const summary = getSummaryInfo(data);
+        document.getElementById('details-summary').innerHTML =
+          `<span class="dot ${summary.dot}" aria-hidden="true"></span><span>${escapeHtml(summary.text)}</span>`;
+        renderFullPathList(data);
+        renderEncoderList(data);
+
+        // Manual override accordion (only visible when healthy ready)
+        const replaceAccordion = document.getElementById('replace-accordion');
+        replaceAccordion.hidden = !ready || state.downloading;
+        document.getElementById('replace-toggle').setAttribute('aria-expanded', state.replaceOpen ? 'true' : 'false');
+        document.getElementById('replace-panel').hidden = !state.replaceOpen;
+
+        const isOverridden = data.ffmpeg.source && data.ffmpeg.source !== '系统环境';
+        const restoreBtn = document.getElementById('restore-auto-btn');
+        restoreBtn.hidden = !isOverridden;
+        const replaceNote = document.getElementById('replace-note');
+        replaceNote.hidden = !isOverridden;
+        replaceNote.textContent = isOverridden
+          ? '当前正在使用非系统默认路径，可随时切回系统 PATH 自动检测。'
+          : '';
+
+        // Tab visibility
+        const isEnginesTab = state.activeTab === 'engines';
+        document.getElementById('tab-panel-engines').hidden = !isEnginesTab;
+        document.getElementById('tab-panel-other').hidden = isEnginesTab;
+        if (!isEnginesTab) {
+          document.getElementById('other-tab-title').textContent =
+            state.activeTab === 'asr' ? '语音识别配置' : '文本模型配置';
+        }
+        document.querySelectorAll('[data-tab]').forEach((btn) => {
+          btn.setAttribute('aria-selected', btn.dataset.tab === state.activeTab ? 'true' : 'false');
+        });
+      }
+
+      /* -----------------------------------------------------------------------
+         Import Modal
+         ----------------------------------------------------------------------- */
+      function openImportModal() {
+        document.getElementById('import-modal').hidden = false;
+        document.getElementById('import-path-input').value = '';
+        document.getElementById('import-path-input').focus();
+      }
+
+      function closeImportModal() {
+        document.getElementById('import-modal').hidden = true;
+      }
+
+      function confirmImport() {
+        const raw = document.getElementById('import-path-input').value.trim();
+        if (!raw) {
+          showToast('请先填写或选择一个本地文件路径');
+          return;
+        }
+        const normalized = raw.replace(/\//g, '\\');
+        const dir = normalized.includes('\\')
+          ? normalized.slice(0, normalized.lastIndexOf('\\'))
+          : 'C:\\Tools\\ffmpeg\\bin';
+        const isZip = /\.zip$/i.test(raw);
+        const targetFfmpeg = isZip ? 'C:\\Users\\89462\\AppData\\Roaming\\mini-sub-tran\\assets\\ffmpeg\\ffmpeg.exe' : normalized;
+        const targetFfprobe = isZip ? 'C:\\Users\\89462\\AppData\\Roaming\\mini-sub-tran\\assets\\ffmpeg\\ffprobe.exe' : dir + '\\ffprobe.exe';
+
+        state.customImported = {
+          ffmpeg: {
+            available: true,
+            source: '手动指定',
+            version: 'v7.1',
+            fullPath: targetFfmpeg
+          },
+          ffprobe: {
+            available: true,
+            source: '手动指定',
+            version: 'v7.1',
+            fullPath: targetFfprobe
+          },
+          libassSupported: true,
+          libass: '支持',
+          encoders: SCENARIOS['ready-system'].encoders
+        };
+        stopDownloadTimer();
+        state.downloading = false;
+        state.scenario = 'ready-system';
+        closeImportModal();
+        syncProtoChips();
+        showToast('已导入 FFmpeg，并自动关联 ffprobe');
+        render();
+      }
+
+      /* -----------------------------------------------------------------------
+         Init Icons & Event Wiring
+         ----------------------------------------------------------------------- */
+      document.getElementById('refresh-icon').innerHTML = ICONS.refresh;
+      document.getElementById('reprobe-icon').innerHTML = ICONS.refresh;
+      document.getElementById('details-chevron').innerHTML = ICONS.chevronRight;
+      document.getElementById('replace-chevron').innerHTML = ICONS.chevronRight;
+      document.getElementById('replace-import-icon').innerHTML = ICONS.folderInput;
+      document.getElementById('restore-auto-icon').innerHTML = ICONS.refresh;
+      document.getElementById('import-close-btn').innerHTML = ICONS.close;
+
+      // Prototype scenario buttons
+      document.querySelectorAll('[data-scenario]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          stopDownloadTimer();
+          state.probing = false;
+          state.probeIndex = -1;
+          state.customImported = null;
+          state.scenario = btn.dataset.scenario;
+          state.activeTab = 'engines';
+          if (state.scenario === 'downloading') {
+            state.downloadBytes = 19.2 * 1024 * 1024;
+            startDownloadSimulation(false);
+          } else {
+            state.downloading = false;
+            state.downloadPaused = false;
+            render();
+          }
+          syncProtoChips();
+        });
+      });
+
+      // Theme buttons
+      document.querySelectorAll('[data-theme-btn]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.theme = btn.dataset.themeBtn;
+          syncProtoChips();
+          render();
+        });
+      });
+
+      // Segmented tabs
+      document.querySelectorAll('[data-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.activeTab = btn.dataset.tab;
+          render();
+        });
+      });
+
+      document.getElementById('back-to-engines-btn').addEventListener('click', () => {
+        state.activeTab = 'engines';
+        render();
+      });
+
+      // Refresh button
+      document.getElementById('refresh-btn').addEventListener('click', () => {
+        const btn = document.getElementById('refresh-btn');
+        btn.classList.add('is-spinning');
+        window.setTimeout(() => {
+          btn.classList.remove('is-spinning');
+          showToast('已刷新 FFmpeg / FFprobe 状态');
+        }, 620);
+      });
+
+      // Accordions
+      document.getElementById('details-toggle').addEventListener('click', () => {
+        state.detailsOpen = !state.detailsOpen;
+        render();
+      });
+
+      document.getElementById('replace-toggle').addEventListener('click', () => {
+        state.replaceOpen = !state.replaceOpen;
+        render();
+      });
+
+      // Re-probe button
+      document.getElementById('reprobe-btn').addEventListener('click', runHardwareProbe);
+
+      // Manual override actions
+      document.getElementById('replace-import-btn').addEventListener('click', openImportModal);
+      document.getElementById('restore-auto-btn').addEventListener('click', () => {
+        state.customImported = null;
+        state.scenario = 'ready-system';
+        state.replaceOpen = false;
+        syncProtoChips();
+        showToast('已恢复使用系统 PATH 中的 FFmpeg');
+        render();
+      });
+
+      // Modal events
+      document.getElementById('import-close-btn').addEventListener('click', closeImportModal);
+      document.getElementById('import-cancel-btn').addEventListener('click', closeImportModal);
+      document.getElementById('import-confirm-btn').addEventListener('click', confirmImport);
+      document.getElementById('import-pick-btn').addEventListener('click', () => {
+        document.getElementById('import-path-input').value = 'C:\\Tools\\ffmpeg-7.1\\bin\\ffmpeg.exe';
+      });
+      document.querySelectorAll('[data-preset-path]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.getElementById('import-path-input').value = btn.dataset.presetPath;
+        });
+      });
+      document.getElementById('import-modal').addEventListener('click', (e) => {
+        if (e.target.id === 'import-modal') closeImportModal();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !document.getElementById('import-modal').hidden) {
+          closeImportModal();
+        }
+      });
+
+      // Initial render
+      render();
+    })();
+  </script>
+</body>
+</html>
