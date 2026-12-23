@@ -21,3 +21,6 @@ Thumbs.db
 # Agent workspace data (local memory/logs, not part of the app)
 /.workbuddy/
 /.worktrees/
+
+# Disposable HTML prototypes (keep out of version control)
+/docs/prototypes/
