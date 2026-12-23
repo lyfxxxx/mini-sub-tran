@@ -481,7 +481,7 @@ test.describe('Phase 3 E2E UI & Workflow Gates', () => {
         navigate: async () => {
           await page.getByTestId('nav-models').click();
           await page.getByTestId('models-tab-engines').click();
-          await expect(page.getByTestId('download-ffmpeg-btn')).toBeVisible();
+          await expect(page.getByTestId('base-engines-card')).toBeVisible();
         },
       },
       {

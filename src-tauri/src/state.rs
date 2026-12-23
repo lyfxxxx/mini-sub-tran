@@ -1,6 +1,6 @@
 use mini_sub_core::{
-    migrate_legacy_asr_settings_if_needed, AppDatabase, CoreResult, EventSink, FileSecretStore,
-    HardwareProfileDto, JobScheduler, SecretStore, TaskCacheStore,
+    migrate_legacy_asr_settings_if_needed, AppDatabase, CoreResult, EncoderProbeResult,
+    EventSink, FileSecretStore, HardwareProfileDto, JobScheduler, SecretStore, TaskCacheStore,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -9,6 +9,17 @@ use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use mini_sub_core::NetworkRegionDto;
+
+/// Cached FFmpeg/ffprobe version, `libass` capability, and real hardware encoder probes.
+#[derive(Debug, Clone)]
+pub struct CachedFfmpegProbe {
+    pub ffmpeg_path: PathBuf,
+    pub ffprobe_path: Option<PathBuf>,
+    pub ffmpeg_version: Option<String>,
+    pub ffprobe_version: Option<String>,
+    pub supports_libass: bool,
+    pub encoder_probes: Vec<EncoderProbeResult>,
+}
 
 /// Shared Tauri managed application state wrapping `mini-sub-core` storage, secrets, and scheduler.
 #[derive(Clone)]
@@ -27,6 +38,8 @@ pub struct AppState {
     pub detected_region: Arc<tokio::sync::OnceCell<NetworkRegionDto>>,
     /// One-shot hardware capability probe backing the model recommendation banner.
     pub hardware_profile: Arc<tokio::sync::OnceCell<HardwareProfileDto>>,
+    /// Cached FFmpeg/ffprobe capability & real H.264 encoder probe, invalidated on path change or manual re-probe.
+    pub ffmpeg_probe_cache: Arc<tokio::sync::Mutex<Option<CachedFfmpegProbe>>>,
 }
 
 impl AppState {
@@ -75,6 +88,7 @@ impl AppState {
             active_downloads: Arc::new(Mutex::new(HashMap::new())),
             detected_region: Arc::new(tokio::sync::OnceCell::new()),
             hardware_profile: Arc::new(tokio::sync::OnceCell::new()),
+            ffmpeg_probe_cache: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 

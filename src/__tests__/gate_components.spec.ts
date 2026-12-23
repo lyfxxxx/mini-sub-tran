@@ -1759,13 +1759,36 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     expect(wrapper.find('[data-testid="cloud-asr-editor-modal"]').exists()).toBe(true);
     wrapper.unmount();
   });
-  it('ModelsEnginesView engines tab renders localized encoders, download channel bar and import entry without any Whisper items', async () => {
+  it('ModelsEnginesView engines tab follows Scheme A: clean ready state, collapsible details & probes, and install controls only when missing/limited', async () => {
     const base = createMockApiClient();
     setApiClient({
       ...base,
       getEngineStatus: async () => ({
         ...(await base.getEngineStatus()),
         available_encoders: ['nvenc', 'qsv', 'amf', 'video_toolbox', 'vaapi', 'software_libx264'],
+        encoder_probes: [
+          {
+            encoder: 'nvenc',
+            codec_name: 'h264_nvenc',
+            status: 'available',
+            probe_duration_ms: 14,
+            reason: null,
+          },
+          {
+            encoder: 'software_libx264',
+            codec_name: 'libx264',
+            status: 'fallback',
+            probe_duration_ms: 19,
+            reason: null,
+          },
+          {
+            encoder: 'qsv',
+            codec_name: 'h264_qsv',
+            status: 'unavailable',
+            probe_duration_ms: null,
+            reason: null,
+          },
+        ],
       }),
     });
 
@@ -1778,18 +1801,34 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     await wrapper.get('[data-testid="models-tab-engines"]').trigger('click');
     await nextTick();
 
+    // Scheme A: healthy ready state hides download channel bar and primary download button.
+    expect(wrapper.find('[data-testid="download-channel-bar"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="download-ffmpeg-btn"]').exists()).toBe(false);
+    expect(wrapper.findAll('.btn-accent')).toHaveLength(0);
+    expect(wrapper.get('[data-testid="ffmpeg-status-tile"]').text()).toContain('FFmpeg');
+    expect(wrapper.get('[data-testid="ffprobe-status-tile"]').text()).toContain('FFprobe');
+
+    // Expand details accordion to inspect full paths, libass support, and real encoder probes.
+    await wrapper.get('[data-testid="engines-details-toggle"]').trigger('click');
+    await nextTick();
+
     const text = wrapper.text();
     expect(text).toContain(useI18n().t('models.encoders.software_libx264'));
     expect(text).toContain(useI18n().t('models.encoders.nvenc'));
-    expect(text).toContain(useI18n().t('models.encoders.video_toolbox'));
+    expect(text).toContain(useI18n().t('models.encoders.qsv'));
     expect(text).not.toContain('software_libx264');
     expect(text).not.toMatch(/模拟模式|mock mode/i);
-
-    // Base engines tab is the public dependency: download channel bar + local import entry.
-    expect(wrapper.find('[data-testid="download-channel-bar"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="import-ffmpeg-btn"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="ffmpeg-path"]').text()).toBe('/mock/bin/ffmpeg');
     expect(wrapper.get('[data-testid="ffprobe-path"]').text()).toBe('/mock/bin/ffprobe');
+    expect(wrapper.get('[data-testid="ffmpeg-libass-status"]').text()).toContain(
+      useI18n().t('models.engines.libassSupported'),
+    );
+
+    // Expand manual override accordion (no download button inside under Scheme A).
+    await wrapper.get('[data-testid="engines-override-toggle"]').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-testid="import-ffmpeg-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="download-ffmpeg-btn"]').exists()).toBe(false);
 
     // Whisper detection moved to the ASR module; the engines tab must stay media-only.
     expect(wrapper.find('[data-testid="whisper-cli-card"]').exists()).toBe(false);
@@ -1844,12 +1883,29 @@ describe('UI redesign Task 6: WorkflowPresetsView, ModelsEnginesView & CostSumma
     const taskStore = useTaskStore();
     await configStore.loadAll();
 
-    // 1. ModelsEnginesView engines tab keeps a single .btn-accent (UI-Q9) and starts a download
+    // 1. ModelsEnginesView engines tab keeps <= 1 .btn-accent (UI-Q9) in both ready and missing states
     const modelsWrapper = mount(ModelsEnginesView);
     await flushPromises();
     await modelsWrapper.get('[data-testid="models-tab-engines"]').trigger('click');
     await nextTick();
 
+    // Default mock engines are healthy ready: Scheme A shows 0 accent buttons.
+    expect(modelsWrapper.findAll('.btn-accent')).toHaveLength(0);
+
+    // When engines are missing, exactly 1 .btn-accent download button appears and starts download.
+    if (configStore.engineStatus) {
+      configStore.engineStatus = {
+        ...configStore.engineStatus,
+        ffmpeg_available: false,
+        ffmpeg_path: null,
+        ffprobe_available: false,
+        ffprobe_path: null,
+        ffmpeg_supports_libass: false,
+        encoder_probes: [],
+      };
+    }
+    await nextTick();
+    expect(modelsWrapper.find('[data-testid="download-channel-bar"]').exists()).toBe(true);
     expect(modelsWrapper.findAll('.btn-accent')).toHaveLength(1);
     expect(modelsWrapper.get('[data-testid="download-ffmpeg-btn"]').classes()).toContain(
       'btn-accent',

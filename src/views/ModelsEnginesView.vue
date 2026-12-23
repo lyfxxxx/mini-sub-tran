@@ -63,7 +63,7 @@ const dotClassByTab = computed<Record<ModelsTab, string>>(() => ({
 
 <template>
   <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
-    <WorkspaceHeader :centered="true" :title="t('models.title')" :subtitle="t('models.subtitle')" />
+    <WorkspaceHeader :centered="true" :title="t('models.title')" />
 
     <div class="fluid-scroll flex-1 min-h-0 bg-app">
       <div class="stage-inner py-5 space-y-5">

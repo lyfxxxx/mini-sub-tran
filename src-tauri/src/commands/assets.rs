@@ -2,11 +2,12 @@ use super::{clean_opt_str, detect_system_fonts_async, to_payload};
 use crate::events::{DownloadPhase, DownloadProgressEvent};
 use crate::state::AppState;
 use mini_sub_core::{
-    builtin_manifest, detect_available_encoders, effective_models_dir, effective_whisper_cli_dir,
-    extract_archive_safely, inspect_ggml_header, load_effective_manifest, probe_network_region,
-    resolve_asset_url, resolve_ffmpeg_bin, resolve_ffprobe_bin_opt, validate_path_segment,
-    AppDatabase, AppSettings, AssetEntry, AssetKind, ConfiguredLocalModel, CoreError,
-    CoreErrorPayload, HardwareEncoder, LocalModelSource, MirrorConfig, NetworkRegionDto,
+    builtin_manifest, detect_ffprobe_version, effective_models_dir, effective_whisper_cli_dir,
+    extract_archive_safely, inspect_ffmpeg_capabilities, inspect_ggml_header,
+    load_effective_manifest, probe_network_region, resolve_asset_url, resolve_ffmpeg_bin,
+    resolve_ffprobe_bin_opt, validate_path_segment, AppDatabase, AppSettings, AssetEntry,
+    AssetKind, ConfiguredLocalModel, CoreError, CoreErrorPayload, EncoderProbeResult,
+    EncoderProbeStatus, HardwareEncoder, LocalModelSource, MirrorConfig, NetworkRegionDto,
     ResumableDownloader, SystemFont, WhisperModelArch,
 };
 use serde::{Deserialize, Serialize};
@@ -16,13 +17,28 @@ use tauri::{AppHandle, State};
 use tauri_specta::Event as _;
 use tokio_util::sync::CancellationToken;
 
+/// Origin classification for a resolved `ffmpeg` / `ffprobe` binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum BinarySource {
+    System,
+    Managed,
+    Manual,
+}
+
 /// Availability status for external media/ASR binaries, Whisper models, and H.264 encoders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct EngineStatusDto {
     pub ffmpeg_available: bool,
     pub ffmpeg_path: Option<String>,
+    pub ffmpeg_source: Option<BinarySource>,
+    pub ffmpeg_version: Option<String>,
     pub ffprobe_available: bool,
     pub ffprobe_path: Option<String>,
+    pub ffprobe_source: Option<BinarySource>,
+    pub ffprobe_version: Option<String>,
+    pub ffmpeg_supports_libass: bool,
+    pub encoder_probes: Vec<EncoderProbeResult>,
     pub whisper_bin_available: bool,
     pub whisper_bin_path: Option<String>,
     pub cpu_whisper_bin_available: bool,
@@ -116,6 +132,52 @@ pub async fn get_engine_status(
     engine_status_impl(&state).await.map_err(to_payload)
 }
 
+/// Clears the cached FFmpeg/encoder probe and re-runs real hardware detection.
+#[tauri::command]
+#[specta::specta]
+pub async fn reprobe_media_engines(
+    state: State<'_, AppState>,
+) -> Result<EngineStatusDto, CoreErrorPayload> {
+    {
+        let mut cache = state.ffmpeg_probe_cache.lock().await;
+        *cache = None;
+    }
+    engine_status_impl(&state).await.map_err(to_payload)
+}
+
+pub(crate) fn classify_binary_source(
+    resolved: Option<&Path>,
+    configured: Option<&str>,
+    assets_dir: &Path,
+) -> Option<BinarySource> {
+    let resolved_path = resolved?;
+    let norm_resolved = normalize_path_for_compare(resolved_path);
+    let norm_assets = normalize_path_for_compare(assets_dir);
+    if !norm_assets.is_empty()
+        && (norm_resolved == norm_assets
+            || norm_resolved.starts_with(&format!("{norm_assets}/")))
+    {
+        return Some(BinarySource::Managed);
+    }
+    if configured.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return Some(BinarySource::Manual);
+    }
+    Some(BinarySource::System)
+}
+
+fn normalize_path_for_compare(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        stripped.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.to_string()
+    }
+}
+
 pub(crate) async fn engine_status_impl(
     state: &AppState,
 ) -> mini_sub_core::CoreResult<EngineStatusDto> {
@@ -128,9 +190,86 @@ pub(crate) async fn engine_status_impl(
     let ffmpeg_path = resolve_ffmpeg_bin(&settings).ok();
     let ffprobe_path = resolve_ffprobe_bin_opt(&settings);
 
-    let available_encoders = match ffmpeg_path.as_ref() {
-        Some(path) => detect_available_encoders(path).await,
-        None => Vec::new(),
+    let ffmpeg_source = classify_binary_source(
+        ffmpeg_path.as_deref(),
+        settings.ffmpeg_path.as_deref(),
+        &state.assets_dir,
+    );
+    let ffprobe_source = classify_binary_source(
+        ffprobe_path.as_deref(),
+        settings.ffprobe_path.as_deref(),
+        &state.assets_dir,
+    );
+
+    let (ffmpeg_version, ffprobe_version, ffmpeg_supports_libass, encoder_probes) =
+        match ffmpeg_path.as_deref() {
+            Some(ff_path) => {
+                let cached = {
+                    let guard = state.ffmpeg_probe_cache.lock().await;
+                    guard.as_ref().and_then(|entry| {
+                        if entry.ffmpeg_path == ff_path && entry.ffprobe_path == ffprobe_path {
+                            Some(entry.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(hit) = cached {
+                    (
+                        hit.ffmpeg_version,
+                        hit.ffprobe_version,
+                        hit.supports_libass,
+                        hit.encoder_probes,
+                    )
+                } else {
+                    let probe_opt = ffprobe_path.as_deref();
+                    let (caps, fp_ver) = tokio::join!(inspect_ffmpeg_capabilities(ff_path), async {
+                        match probe_opt {
+                            Some(p) => detect_ffprobe_version(p).await,
+                            None => None,
+                        }
+                    });
+                    let entry = crate::state::CachedFfmpegProbe {
+                        ffmpeg_path: ff_path.to_path_buf(),
+                        ffprobe_path: ffprobe_path.clone(),
+                        ffmpeg_version: caps.version.clone(),
+                        ffprobe_version: fp_ver.clone(),
+                        supports_libass: caps.supports_libass,
+                        encoder_probes: caps.encoder_probes.clone(),
+                    };
+                    {
+                        let mut guard = state.ffmpeg_probe_cache.lock().await;
+                        *guard = Some(entry);
+                    }
+                    (
+                        caps.version,
+                        fp_ver,
+                        caps.supports_libass,
+                        caps.encoder_probes,
+                    )
+                }
+            }
+            None => {
+                let fp_ver = match ffprobe_path.as_deref() {
+                    Some(p) => detect_ffprobe_version(p).await,
+                    None => None,
+                };
+                (None, fp_ver, false, Vec::new())
+            }
+        };
+
+    let available_encoders = if ffmpeg_path.is_some() {
+        let mut usable: Vec<HardwareEncoder> = encoder_probes
+            .iter()
+            .filter(|p| p.status != EncoderProbeStatus::Unavailable)
+            .map(|p| p.encoder.clone())
+            .collect();
+        if usable.is_empty() {
+            usable.push(HardwareEncoder::SoftwareLibx264);
+        }
+        usable
+    } else {
+        Vec::new()
     };
 
     let whisper_assets =
@@ -168,8 +307,14 @@ pub(crate) async fn engine_status_impl(
     Ok(EngineStatusDto {
         ffmpeg_available: ffmpeg_path.is_some(),
         ffmpeg_path: ffmpeg_path.map(|p| p.to_string_lossy().into_owned()),
+        ffmpeg_source,
+        ffmpeg_version,
         ffprobe_available: ffprobe_path.is_some(),
         ffprobe_path: ffprobe_path.map(|p| p.to_string_lossy().into_owned()),
+        ffprobe_source,
+        ffprobe_version,
+        ffmpeg_supports_libass,
+        encoder_probes,
         whisper_bin_available: whisper_bin.is_some(),
         whisper_bin_path: whisper_bin,
         cpu_whisper_bin_available: cpu_whisper_bin.is_some(),
@@ -737,6 +882,10 @@ async fn run_download(
             &file_name_of(dest),
             &dest_str,
         )?;
+        if matches!(kind, AssetKind::Ffmpeg) {
+            let mut cache = state.ffmpeg_probe_cache.lock().await;
+            *cache = None;
+        }
         emit_phase(
             DownloadPhase::Completed,
             expected_total.max(std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0)),
@@ -777,6 +926,10 @@ async fn run_download(
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
     )?;
+    if matches!(kind, AssetKind::Ffmpeg) {
+        let mut cache = state.ffmpeg_probe_cache.lock().await;
+        *cache = None;
+    }
 
     emit_phase(
         DownloadPhase::Completed,
@@ -945,6 +1098,10 @@ pub async fn import_local_asset(
     source_path: String,
 ) -> Result<ImportAssetResultDto, CoreErrorPayload> {
     let result = import_local_asset_impl(&state, &asset_kind, &source_path).map_err(to_payload)?;
+    if matches!(asset_kind.trim(), "ffmpeg" | "ffprobe") {
+        let mut cache = state.ffmpeg_probe_cache.lock().await;
+        *cache = None;
+    }
     let engine_status = super::assets::engine_status_impl(&state)
         .await
         .map_err(to_payload)?;
@@ -1624,5 +1781,37 @@ mod tests {
         let stats = clear_cache_impl(&state, None).await.unwrap();
         assert_eq!(stats.total_bytes, 0);
         assert_eq!(stats.task_count, 0);
+    }
+
+    #[test]
+    fn classify_binary_source_distinguishes_managed_manual_system_and_none() {
+        let assets_dir = Path::new(r"C:\Users\dev\AppData\Roaming\mini-sub-tran\assets");
+        assert_eq!(classify_binary_source(None, None, assets_dir), None);
+        assert_eq!(
+            classify_binary_source(
+                Some(Path::new(
+                    r"C:\Users\dev\AppData\Roaming\mini-sub-tran\assets\ffmpeg\ffmpeg.exe"
+                )),
+                Some(r"C:\Users\dev\AppData\Roaming\mini-sub-tran\assets\ffmpeg\ffmpeg.exe"),
+                assets_dir,
+            ),
+            Some(BinarySource::Managed)
+        );
+        assert_eq!(
+            classify_binary_source(
+                Some(Path::new(r"D:\Tools\ffmpeg\bin\ffmpeg.exe")),
+                Some(r"D:\Tools\ffmpeg\bin\ffmpeg.exe"),
+                assets_dir,
+            ),
+            Some(BinarySource::Manual)
+        );
+        assert_eq!(
+            classify_binary_source(
+                Some(Path::new(r"C:\Program Files\FFmpeg\bin\ffmpeg.exe")),
+                None,
+                assets_dir,
+            ),
+            Some(BinarySource::System)
+        );
     }
 }

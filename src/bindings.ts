@@ -362,6 +362,17 @@ async getEngineStatus() : Promise<Result<EngineStatusDto, CoreErrorPayload>> {
 }
 },
 /**
+ * Clears the cached FFmpeg/encoder probe and re-runs real hardware detection.
+ */
+async reprobeMediaEngines() : Promise<Result<EngineStatusDto, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("reprobe_media_engines") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Lists installable assets for the current OS/arch with install and resume state.
  */
 async listDownloadableAssets() : Promise<Result<DownloadableAssetDto[], CoreErrorPayload>> {
@@ -748,6 +759,10 @@ stream_index: number; codec_name: string; language: string | null; title: string
  */
 export type BilingualOrder = "target_top" | "source_top" | "target_only" | "source_only"
 /**
+ * Origin classification for a resolved `ffmpeg` / `ffprobe` binary.
+ */
+export type BinarySource = "system" | "managed" | "manual"
+/**
  * Task cache disk usage summary.
  */
 export type CacheStatsDto = { total_bytes: number; cache_dir: string; task_count: number }
@@ -839,9 +854,17 @@ slot: string | null; featured: boolean; params_label: string | null; min_whisper
  */
 export type DurationViolation = { cue_id: number; duration_ms: number; min_ms: number; max_ms: number }
 /**
+ * Runtime probe result for a single compiled H.264 encoder candidate.
+ */
+export type EncoderProbeResult = { encoder: HardwareEncoder; codec_name: string; status: EncoderProbeStatus; probe_duration_ms: number | null; reason: string | null }
+/**
+ * Outcome of actually probing one H.264 encoder with a 1-frame blank encode.
+ */
+export type EncoderProbeStatus = "available" | "fallback" | "unavailable"
+/**
  * Availability status for external media/ASR binaries, Whisper models, and H.264 encoders.
  */
-export type EngineStatusDto = { ffmpeg_available: boolean; ffmpeg_path: string | null; ffprobe_available: boolean; ffprobe_path: string | null; whisper_bin_available: boolean; whisper_bin_path: string | null; cpu_whisper_bin_available: boolean; cpu_whisper_bin_path: string | null; whisper_model_available: boolean; whisper_model_path: string | null; whisper_model_name: string; available_encoders: HardwareEncoder[]; 
+export type EngineStatusDto = { ffmpeg_available: boolean; ffmpeg_path: string | null; ffmpeg_source: BinarySource | null; ffmpeg_version: string | null; ffprobe_available: boolean; ffprobe_path: string | null; ffprobe_source: BinarySource | null; ffprobe_version: string | null; ffmpeg_supports_libass: boolean; encoder_probes: EncoderProbeResult[]; whisper_bin_available: boolean; whisper_bin_path: string | null; cpu_whisper_bin_available: boolean; cpu_whisper_bin_path: string | null; whisper_model_available: boolean; whisper_model_path: string | null; whisper_model_name: string; available_encoders: HardwareEncoder[]; 
 /**
  * Runtime existence of every explicitly configured model, keyed by `ConfiguredLocalModel.id`.
  * 

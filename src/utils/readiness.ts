@@ -118,6 +118,14 @@ function evaluateEngines(engineStatus: EngineStatusDto | null): ReadinessItem {
   const ffmpegReady = engineStatus.ffmpeg_available;
   const ffprobeReady = engineStatus.ffprobe_available;
   if (ffmpegReady && ffprobeReady) {
+    if (engineStatus.ffmpeg_supports_libass === false) {
+      return {
+        dimension: 'engines',
+        status: 'missing',
+        reason: 'enginesLimitedLibass',
+        targetTab: 'engines',
+      };
+    }
     return {
       dimension: 'engines',
       status: 'ready',

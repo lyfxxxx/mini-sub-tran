@@ -480,7 +480,7 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
         <header class="flex items-start justify-between gap-3">
           <div class="min-w-0">
             <h3 class="text-sm font-semibold text-ink">{{ t('asr.engine.title') }}</h3>
-            <p class="text-xs text-ink-secondary mt-1 leading-relaxed">
+            <p v-if="!whisperBinReady" class="text-xs text-ink-secondary mt-1 leading-relaxed">
               {{ t('asr.engine.desc') }}
             </p>
           </div>
@@ -609,9 +609,6 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
         <header class="flex flex-wrap items-start justify-between gap-2">
           <div class="min-w-0">
             <h3 class="text-sm font-semibold text-ink">{{ t('asr.models.title') }}</h3>
-            <p class="text-xs text-ink-secondary mt-1 leading-relaxed">
-              {{ t('asr.models.desc') }}
-            </p>
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
             <button

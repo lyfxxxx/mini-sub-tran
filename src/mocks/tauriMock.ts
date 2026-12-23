@@ -974,11 +974,39 @@ function buildMockEngineStatus(
   for (const model of mockPool(settings)) {
     fileExists[model.id] = !missingModelIds.has(model.id);
   }
+  const classifySource = (p: string | null | undefined) => {
+    if (!p) {
+      return null;
+    }
+    if (p.startsWith('/mock/assets/')) {
+      return 'managed' as const;
+    }
+    if (p === '/mock/bin/ffmpeg' || p === '/mock/bin/ffprobe') {
+      return 'system' as const;
+    }
+    return 'manual' as const;
+  };
   return {
     ffmpeg_available: Boolean(settings.ffmpeg_path),
     ffmpeg_path: settings.ffmpeg_path,
+    ffmpeg_source: classifySource(settings.ffmpeg_path),
+    ffmpeg_version: settings.ffmpeg_path ? '7.1' : null,
     ffprobe_available: Boolean(settings.ffprobe_path),
     ffprobe_path: settings.ffprobe_path,
+    ffprobe_source: classifySource(settings.ffprobe_path),
+    ffprobe_version: settings.ffprobe_path ? '7.1' : null,
+    ffmpeg_supports_libass: Boolean(settings.ffmpeg_path),
+    encoder_probes: settings.ffmpeg_path
+      ? [
+          {
+            encoder: 'software_libx264',
+            codec_name: 'libx264',
+            status: 'fallback',
+            probe_duration_ms: 19,
+            reason: null,
+          },
+        ]
+      : [],
     whisper_bin_available: Boolean(settings.local_asr.whisper_bin_path),
     whisper_bin_path: settings.local_asr.whisper_bin_path,
     cpu_whisper_bin_available: Boolean(settings.local_asr.cpu_whisper_bin_path),
@@ -3223,6 +3251,10 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       return buildMockEngineStatus(settings, missingModelIds);
     },
 
+    async reprobeMediaEngines(): Promise<EngineStatusDto> {
+      return buildMockEngineStatus(settings, missingModelIds);
+    },
+
     async listDownloadableAssets(): Promise<DownloadableAssetDto[]> {
       return buildMockAssetCatalog(settings);
     },
@@ -3297,8 +3329,8 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
           settings.asr_fallback_model_ref = `local:${poolId}`;
         }
       } else if (kind === 'ffmpeg') {
-        settings.ffmpeg_path = dest;
-        settings.ffprobe_path = dest.replace(/ffmpeg(\.exe)?$/, 'ffprobe$1');
+        settings.ffmpeg_path = '/mock/assets/ffmpeg/ffmpeg';
+        settings.ffprobe_path = '/mock/assets/ffmpeg/ffprobe';
       } else if (request.asset_id.toLowerCase().includes('cpu')) {
         settings.local_asr.cpu_whisper_bin_path = dest;
       } else {

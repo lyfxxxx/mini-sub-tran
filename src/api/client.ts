@@ -139,6 +139,7 @@ export interface ApiClient {
   getExchangeRates(): Promise<ExchangeRatesSnapshot>;
   refreshExchangeRates(): Promise<ExchangeRatesSnapshot>;
   getEngineStatus(): Promise<EngineStatusDto>;
+  reprobeMediaEngines(): Promise<EngineStatusDto>;
   listDownloadableAssets(): Promise<DownloadableAssetDto[]>;
   /** Silently refreshes the remote manifest (24 h TTL) and returns the catalog. */
   refreshRemoteManifest(force: boolean): Promise<DownloadableAssetDto[]>;
@@ -245,6 +246,7 @@ export function createTauriApiClient(): ApiClient {
     getExchangeRates: async () => unwrapResult(await commands.getExchangeRates()),
     refreshExchangeRates: async () => unwrapResult(await commands.refreshExchangeRates()),
     getEngineStatus: async () => unwrapResult(await commands.getEngineStatus()),
+    reprobeMediaEngines: async () => unwrapResult(await commands.reprobeMediaEngines()),
     listDownloadableAssets: async () => unwrapResult(await commands.listDownloadableAssets()),
     refreshRemoteManifest: async (force) =>
       unwrapResult(await commands.refreshRemoteManifest(force)),
@@ -347,6 +349,7 @@ export const apiClient: ApiClient = {
   getExchangeRates: () => ensureClient().getExchangeRates(),
   refreshExchangeRates: () => ensureClient().refreshExchangeRates(),
   getEngineStatus: () => ensureClient().getEngineStatus(),
+  reprobeMediaEngines: () => ensureClient().reprobeMediaEngines(),
   listDownloadableAssets: () => ensureClient().listDownloadableAssets(),
   refreshRemoteManifest: (force) => ensureClient().refreshRemoteManifest(force),
   downloadAsset: (request) => ensureClient().downloadAsset(request),

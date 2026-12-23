@@ -3,7 +3,11 @@ pub mod ffmpeg;
 pub mod fonts;
 pub mod probe;
 
-pub use encoders::{detect_available_encoders, parse_encoders_output, HardwareEncoder};
+pub use encoders::{
+    detect_available_encoders, detect_ffprobe_version, inspect_ffmpeg_capabilities,
+    parse_encoders_output, parse_ffmpeg_version, parse_libass_support, probe_hardware_encoders,
+    EncoderProbeResult, EncoderProbeStatus, FfmpegCapabilities, HardwareEncoder,
+};
 pub use ffmpeg::{
     burn_hardsub, compress_audio_for_cloud, escape_ffmpeg_filter_path, extract_audio,
     extract_frame, mux_softsub, render_ass_frame_preview,
