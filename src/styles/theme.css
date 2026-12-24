@@ -357,19 +357,23 @@ details.clarity-details[open] .chev {
   transition: transform var(--dur-smooth) var(--ease-spring-snappy);
 }
 
-.clarity-switch input:checked + .clarity-switch-track {
+.clarity-switch input:checked + .clarity-switch-track,
+.clarity-switch[aria-checked='true'] > .clarity-switch-track {
   background-color: var(--accent);
 }
 
-.clarity-switch input:checked + .clarity-switch-track::before {
+.clarity-switch input:checked + .clarity-switch-track::before,
+.clarity-switch[aria-checked='true'] > .clarity-switch-track::before {
   transform: translateX(16px);
 }
 
-.clarity-switch input:disabled {
+.clarity-switch input:disabled,
+.clarity-switch:disabled {
   cursor: not-allowed;
 }
 
-.clarity-switch input:disabled + .clarity-switch-track {
+.clarity-switch input:disabled + .clarity-switch-track,
+.clarity-switch:disabled > .clarity-switch-track {
   opacity: 0.5;
 }
 

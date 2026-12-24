@@ -108,26 +108,59 @@
       "arch": "all",
       "backend": "all",
       "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
-      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f11",
-      "size_bytes": 59746816,
+      "sha256": "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+      "size_bytes": 59707625,
       "slot": "fast",
-      "featured": true,
+      "featured": false,
       "recommended": false,
       "quantization": "Q5_1",
       "params_label": "74M / 57 MB",
       "min_whisper_cli_version": "1.5.0",
       "probe_candidate": true,
+      "category": "general",
+      "recommended_languages": [],
       "display_titles": {
-        "zh-CN": "Base · 轻量",
-        "zh-TW": "Base · 輕量",
-        "en-US": "Base · Lightweight",
-        "ja-JP": "Base · 軽量"
+        "zh-CN": "Whisper Base",
+        "zh-TW": "Whisper Base",
+        "en-US": "Whisper Base",
+        "ja-JP": "Whisper Base"
       },
       "descriptions": {
-        "zh-CN": "内存占用低，适合所有机型与 AUTO 语种预探测。",
-        "zh-TW": "記憶體佔用低，適合所有機型與 AUTO 語種預偵測。",
-        "en-US": "Low memory footprint, fine on any machine and the default AUTO probe.",
-        "ja-JP": "メモリ使用量が少なく、どの環境でも動作する AUTO 言語検出用の既定モデル。"
+        "zh-CN": "AUTO 语种预探测专用轻量模型（不出现在转录模型下载列表中）。",
+        "zh-TW": "AUTO 語種預偵測專用輕量模型（不出現在轉錄模型下載清單中）。",
+        "en-US": "Dedicated lightweight model for AUTO language pre-detection.",
+        "ja-JP": "AUTO 言語プリ検出専用の軽量モデルです。"
+      }
+    },
+    {
+      "id": "ggml-small-q5_1",
+      "kind": "whisper_model",
+      "platform": "all",
+      "arch": "all",
+      "backend": "all",
+      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+      "sha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+      "size_bytes": 190085487,
+      "slot": "fast",
+      "featured": true,
+      "recommended": false,
+      "quantization": "Q5_1",
+      "params_label": "244M / 181 MB",
+      "min_whisper_cli_version": "1.5.0",
+      "probe_candidate": false,
+      "category": "general",
+      "recommended_languages": [],
+      "display_titles": {
+        "zh-CN": "Whisper Small",
+        "zh-TW": "Whisper Small",
+        "en-US": "Whisper Small",
+        "ja-JP": "Whisper Small"
+      },
+      "descriptions": {
+        "zh-CN": "轻量级多语种转录模型，低配或 CPU 设备可用，准确率明显高于 Base。",
+        "zh-TW": "輕量級多語種轉錄模型，低配或 CPU 裝置可用，準確率明顯高於 Base。",
+        "en-US": "Compact multilingual transcription model for CPU or entry hardware, clearly better than Base.",
+        "ja-JP": "CPU や軽量環境向けの多言語文字起こしモデル。Base より高精度です。"
       }
     },
     {
@@ -137,26 +170,28 @@
       "arch": "all",
       "backend": "all",
       "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin",
-      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f12",
-      "size_bytes": 574041195,
+      "sha256": "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
+      "size_bytes": 874188075,
       "slot": "balanced",
-      "featured": false,
+      "featured": true,
       "recommended": false,
       "quantization": "Q8_0",
-      "params_label": "809M / 574 MB",
+      "params_label": "809M / 834 MB",
       "min_whisper_cli_version": "1.6.0",
       "probe_candidate": false,
+      "category": "general",
+      "recommended_languages": ["zh", "ko", "fr", "es", "ru", "pt", "it", "yue"],
       "display_titles": {
-        "zh-CN": "Large v3 Turbo · 均衡",
-        "zh-TW": "Large v3 Turbo · 均衡",
-        "en-US": "Large v3 Turbo · Balanced",
-        "ja-JP": "Large v3 Turbo · バランス"
+        "zh-CN": "Whisper Large v3 Turbo",
+        "zh-TW": "Whisper Large v3 Turbo",
+        "en-US": "Whisper Large v3 Turbo",
+        "ja-JP": "Whisper Large v3 Turbo"
       },
       "descriptions": {
-        "zh-CN": "速度与质量折中，中端显卡的备选方案。",
-        "zh-TW": "速度與品質折中，中階顯卡的備選方案。",
-        "en-US": "Speed/quality compromise for mid-range GPUs.",
-        "ja-JP": "速度と品質のバランス型。ミドルレンジ GPU 向けの選択肢。"
+        "zh-CN": "多语种速度与精度兼顾的主力模型，推理速度约标准 Large v3 的 3 倍。",
+        "zh-TW": "多語種速度與精度兼顧的主力模型，推理速度約標準 Large v3 的 3 倍。",
+        "en-US": "Fast multilingual workhorse with roughly 3x the speed of standard Large v3.",
+        "ja-JP": "速度と精度のバランスに優れた多言語主力モデル（Large v3 比 約 3 倍高速）。"
       }
     },
     {
@@ -166,26 +201,28 @@
       "arch": "all",
       "backend": "all",
       "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin",
-      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f13",
-      "size_bytes": 539201632,
+      "sha256": "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
+      "size_bytes": 539212467,
       "slot": "balanced",
       "featured": true,
       "recommended": true,
       "quantization": "Q5_0",
-      "params_label": "769M / 539 MB",
+      "params_label": "769M / 514 MB",
       "min_whisper_cli_version": "1.5.0",
       "probe_candidate": false,
+      "category": "general",
+      "recommended_languages": ["other"],
       "display_titles": {
-        "zh-CN": "Medium · 均衡推荐",
-        "zh-TW": "Medium · 均衡推薦",
-        "en-US": "Medium · Recommended",
-        "ja-JP": "Medium · 推奨"
+        "zh-CN": "Whisper Medium",
+        "zh-TW": "Whisper Medium",
+        "en-US": "Whisper Medium",
+        "ja-JP": "Whisper Medium"
       },
       "descriptions": {
-        "zh-CN": "多语种质量与显存占用的最佳平衡，默认推荐。",
-        "zh-TW": "多語系品質與顯存佔用的最佳平衡，預設推薦。",
-        "en-US": "Best balance of multilingual quality and VRAM use; the default pick.",
-        "ja-JP": "多言語の品質と VRAM 使用量のバランスが最良。既定の推奨モデル。"
+        "zh-CN": "支持 99 种语言，4–6 GB 显存或核显设备兼顾速度与精度。",
+        "zh-TW": "支援 99 種語言，4–6 GB 顯存或內顯裝置兼顧速度與精度。",
+        "en-US": "Covers 99 languages with a balanced footprint for 4–6 GB GPUs.",
+        "ja-JP": "99 言語に対応し、VRAM 4–6 GB 環境で速度と精度を両立します。"
       }
     },
     {
@@ -195,26 +232,28 @@
       "arch": "all",
       "backend": "all",
       "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
-      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f14",
-      "size_bytes": 1081124352,
+      "sha256": "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1",
+      "size_bytes": 1081140203,
       "slot": "flagship",
       "featured": true,
       "recommended": false,
       "quantization": "Q5_0",
-      "params_label": "1550M / 1.01 GB",
+      "params_label": "1550M / 1.0 GB",
       "min_whisper_cli_version": "1.6.0",
       "probe_candidate": false,
+      "category": "general",
+      "recommended_languages": ["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "yue", "other"],
       "display_titles": {
-        "zh-CN": "Large v3 · 旗舰 (Q5_0)",
-        "zh-TW": "Large v3 · 旗艦 (Q5_0)",
-        "en-US": "Large v3 · Flagship (Q5_0)",
-        "ja-JP": "Large v3 · フラッグシップ (Q5_0)"
+        "zh-CN": "Whisper Large v3",
+        "zh-TW": "Whisper Large v3",
+        "en-US": "Whisper Large v3",
+        "ja-JP": "Whisper Large v3"
       },
       "descriptions": {
-        "zh-CN": "最高识别质量，显存友好的量化版本，适合 8 GB 以上显卡。",
-        "zh-TW": "最高辨識品質，顯存友善的量化版本，適合 8 GB 以上顯卡。",
-        "en-US": "Highest accuracy with a VRAM-friendly quantization for 8 GB+ GPUs.",
-        "ja-JP": "最高精度。VRAM 8 GB 以上の GPU 向けの量子化モデル。"
+        "zh-CN": "多语种最高精度模型。Q5_0 量化显著降低显存占用且精度损失极小，推荐优先选择。",
+        "zh-TW": "多語種最高精度模型。Q5_0 量化顯著降低顯存佔用且精度損失極小，推薦優先選擇。",
+        "en-US": "Highest multilingual accuracy; Q5_0 quantization saves VRAM with minimal loss.",
+        "ja-JP": "最高精度の多言語モデル。Q5_0 量子化で精度を保ちつつ VRAM を節約します。"
       }
     },
     {
@@ -224,26 +263,152 @@
       "arch": "all",
       "backend": "all",
       "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",
-      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f15",
-      "size_bytes": 3094723852,
+      "sha256": "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",
+      "size_bytes": 3095033483,
       "slot": "flagship",
       "featured": true,
       "recommended": false,
       "quantization": "FP16",
-      "params_label": "1550M / 2.88 GB",
+      "params_label": "1550M / 2.9 GB",
       "min_whisper_cli_version": "1.6.0",
       "probe_candidate": false,
+      "category": "general",
+      "recommended_languages": [],
       "display_titles": {
-        "zh-CN": "Large v3 · 旗舰 (FP16)",
-        "zh-TW": "Large v3 · 旗艦 (FP16)",
-        "en-US": "Large v3 · Flagship (FP16)",
-        "ja-JP": "Large v3 · フラッグシップ (FP16)"
+        "zh-CN": "Whisper Large v3",
+        "zh-TW": "Whisper Large v3",
+        "en-US": "Whisper Large v3",
+        "ja-JP": "Whisper Large v3"
       },
       "descriptions": {
-        "zh-CN": "全精度版本，需要 12 GB 以上显存。",
-        "zh-TW": "全精度版本，需要 12 GB 以上顯存。",
-        "en-US": "Full-precision build; needs 12 GB+ of VRAM.",
-        "ja-JP": "非圧縮の最高精度版。VRAM 12 GB 以上が必要。"
+        "zh-CN": "全精度无量化版本，理论精度上限最高，体积与显存占用显著大于 Q5_0。",
+        "zh-TW": "全精度無量化版本，理論精度上限最高，體積與顯存佔用顯著大於 Q5_0。",
+        "en-US": "Full-precision FP16 build; needs 12 GB+ VRAM and is larger than Q5_0.",
+        "ja-JP": "非圧縮 FP16 版。VRAM 12 GB 以上が必要で Q5_0 より大容量です。"
+      }
+    },
+    {
+      "id": "ggml-belle-whisper-large-v3-zh-q5_0",
+      "kind": "whisper_model",
+      "platform": "all",
+      "arch": "all",
+      "backend": "all",
+      "url": "https://huggingface.co/BRlin/Belle-whisper-large-v3-zh-ggml/resolve/main/ggml-belle-q5_0.bin",
+      "sha256": "fd49331e658edff46a6d7042535e73c356c4c2c1675060cca7162bda5effec6d",
+      "size_bytes": 1081140203,
+      "slot": "flagship",
+      "featured": false,
+      "recommended": false,
+      "quantization": "Q5_0",
+      "params_label": "1550M / 1.0 GB",
+      "min_whisper_cli_version": "1.6.0",
+      "probe_candidate": false,
+      "category": "language_specific",
+      "recommended_languages": ["zh"],
+      "display_titles": {
+        "zh-CN": "Belle-Whisper-large-v3-zh",
+        "zh-TW": "Belle-Whisper-large-v3-zh",
+        "en-US": "Belle-Whisper-large-v3-zh",
+        "ja-JP": "Belle-Whisper-large-v3-zh"
+      },
+      "descriptions": {
+        "zh-CN": "强化中文口语、方言口音与标点断句，纯中文场景通常优于通用大模型。",
+        "zh-TW": "強化中文口語、方言口音與標點斷句，純中文場景通常優於通用大模型。",
+        "en-US": "Fine-tuned for Mandarin speech, accents, and punctuation segmentation.",
+        "ja-JP": "中国語の話し言葉・アクセント・句読点に特化したファインチューニング版。"
+      }
+    },
+    {
+      "id": "ggml-distil-large-v3",
+      "kind": "whisper_model",
+      "platform": "all",
+      "arch": "all",
+      "backend": "all",
+      "url": "https://huggingface.co/distil-whisper/distil-large-v3-ggml/resolve/main/ggml-distil-large-v3.bin",
+      "sha256": "2883a11b90fb10ed592d826edeaee7d2929bf1ab985109fe9e1e7b4d2b69a298",
+      "size_bytes": 1519521155,
+      "slot": "balanced",
+      "featured": false,
+      "recommended": false,
+      "quantization": "FP16",
+      "params_label": "756M / 1.4 GB",
+      "min_whisper_cli_version": "1.6.0",
+      "probe_candidate": false,
+      "category": "language_specific",
+      "recommended_languages": ["en"],
+      "display_titles": {
+        "zh-CN": "Distil-Whisper Large v3",
+        "zh-TW": "Distil-Whisper Large v3",
+        "en-US": "Distil-Whisper Large v3",
+        "ja-JP": "Distil-Whisper Large v3"
+      },
+      "descriptions": {
+        "zh-CN": "蒸馏版英文专用模型，速度显著更快且长静音幻觉率更低。",
+        "zh-TW": "蒸餾版英文專用模型，速度顯著更快且長靜音幻覺率更低。",
+        "en-US": "Distilled English-only model with faster decoding and fewer hallucinations.",
+        "ja-JP": "英語専用の蒸留モデル。高速で無音区間のハルシネーションが少なめです。"
+      }
+    },
+    {
+      "id": "ggml-kotoba-whisper-v2.0-q5_0",
+      "kind": "whisper_model",
+      "platform": "all",
+      "arch": "all",
+      "backend": "all",
+      "url": "https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/ggml-kotoba-whisper-v2.0-q5_0.bin",
+      "sha256": "4a3b92192b5d3578ff854a5876213e2e27af0c2d357492c2d14271e82c303658",
+      "size_bytes": 537819875,
+      "slot": "balanced",
+      "featured": false,
+      "recommended": false,
+      "quantization": "Q5_0",
+      "params_label": "756M / 513 MB",
+      "min_whisper_cli_version": "1.6.0",
+      "probe_candidate": false,
+      "category": "language_specific",
+      "recommended_languages": ["ja"],
+      "display_titles": {
+        "zh-CN": "Kotoba-Whisper v2.0",
+        "zh-TW": "Kotoba-Whisper v2.0",
+        "en-US": "Kotoba-Whisper v2.0",
+        "ja-JP": "Kotoba-Whisper v2.0"
+      },
+      "descriptions": {
+        "zh-CN": "动漫、综艺与日语口语断句通常优于通用 Large v3。",
+        "zh-TW": "動漫、綜藝與日語口語斷句通常優於通用 Large v3。",
+        "en-US": "Japanese specialist excelling on anime, variety shows, and conversational speech.",
+        "ja-JP": "アニメ・バラエティ・話し言葉の区切りに強い日本語特化モデル。"
+      }
+    },
+    {
+      "id": "ggml-whisper-large-v3-turbo-german-q5_0",
+      "kind": "whisper_model",
+      "platform": "all",
+      "arch": "all",
+      "backend": "all",
+      "url": "https://huggingface.co/cstr/whisper-large-v3-turbo-german-ggml/resolve/main/ggml-model-q5_0.bin",
+      "sha256": "15e92e3db0993c52fffa781513eec9253475331c1be808f8fb409285c9d9d030",
+      "size_bytes": 574041195,
+      "slot": "balanced",
+      "featured": false,
+      "recommended": false,
+      "quantization": "Q5_0",
+      "params_label": "809M / 547 MB",
+      "min_whisper_cli_version": "1.6.0",
+      "probe_candidate": false,
+      "category": "language_specific",
+      "recommended_languages": ["de"],
+      "display_titles": {
+        "zh-CN": "whisper-large-v3-turbo-german",
+        "zh-TW": "whisper-large-v3-turbo-german",
+        "en-US": "whisper-large-v3-turbo-german",
+        "ja-JP": "whisper-large-v3-turbo-german"
+      },
+      "descriptions": {
+        "zh-CN": "兼顾速度与德语复合词、专有名词识别率。",
+        "zh-TW": "兼顧速度與德語複合詞、專有名詞辨識率。",
+        "en-US": "Fast German fine-tune improving compound words and proper nouns.",
+        "ja-JP": "ドイツ語の複合語と固有名詞の認識率を高めた高速モデル。"
       }
     }
   ]

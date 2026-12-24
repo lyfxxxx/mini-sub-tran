@@ -754,6 +754,7 @@ function createInitialSettings(): AppSettings {
     asr_routing_migrated: true,
     whisper_cli_download_dir: null,
     model_download_dir: null,
+    probe_download_dir: null,
     dedicated_probe_model_path: '/mock/assets/probe/ggml-base-q5_1.bin',
     configured_local_models: createInitialLocalModels(),
     asr_fallback_model_ref: 'local:mock-medium',
@@ -1020,6 +1021,9 @@ function buildMockEngineStatus(
     dedicated_probe_path: settings.dedicated_probe_model_path ?? null,
     effective_whisper_cli_dir: settings.whisper_cli_download_dir ?? '/mock/assets/whisper',
     effective_model_download_dir: settings.model_download_dir ?? '/mock/assets/models',
+    effective_probe_download_dir:
+      settings.probe_download_dir ??
+      `${settings.model_download_dir ?? '/mock/assets/models'}/probe`,
     whisper_cli_version: '1.7.4',
   };
 }
@@ -1035,14 +1039,43 @@ function buildMockAssetCatalog(settings: AppSettings): DownloadableAssetDto[] {
       'ggml-base-q5_1',
       'base',
       'Q5_1',
-      59_746_816,
+      59_707_625,
       'fast',
-      true,
+      false,
       false,
       true,
       '74M / 57 MB',
-      { 'zh-CN': 'Base · 轻量', 'zh-TW': 'Base · 輕量', 'en-US': 'Base · Lightweight', 'ja-JP': 'Base · 軽量' },
+      { 'zh-CN': 'Whisper Base', 'zh-TW': 'Whisper Base', 'en-US': 'Whisper Base', 'ja-JP': 'Whisper Base' },
       settings,
+      'general',
+      [],
+      {
+        'zh-CN': 'AUTO 语种预探测专用轻量模型（不出现在转录模型下载列表中）。',
+        'zh-TW': 'AUTO 語種預偵測專用輕量模型（不出現在轉錄模型下載清單中）。',
+        'en-US': 'Dedicated lightweight model for AUTO language pre-detection.',
+        'ja-JP': 'AUTO 言語プリ検出専用の軽量モデルです。',
+      },
+    ),
+    modelRow(
+      'ggml-small-q5_1',
+      'small',
+      'Q5_1',
+      190_085_487,
+      'fast',
+      true,
+      false,
+      false,
+      '244M / 181 MB',
+      { 'zh-CN': 'Whisper Small', 'zh-TW': 'Whisper Small', 'en-US': 'Whisper Small', 'ja-JP': 'Whisper Small' },
+      settings,
+      'general',
+      [],
+      {
+        'zh-CN': '轻量级多语种转录模型，低配或 CPU 设备可用，准确率明显高于 Base。',
+        'zh-TW': '輕量級多語種轉錄模型，低配或 CPU 裝置可用，準確率明顯高於 Base。',
+        'en-US': 'Compact multilingual transcription model for CPU or entry hardware, clearly better than Base.',
+        'ja-JP': 'CPU や軽量環境向けの多言語文字起こしモデル。Base より高精度です。',
+      },
     ),
     modelRow(
       'ggml-medium-q5_0',
@@ -1054,21 +1087,37 @@ function buildMockAssetCatalog(settings: AppSettings): DownloadableAssetDto[] {
       true,
       false,
       '769M / 539 MB',
-      { 'zh-CN': 'Medium · 均衡推荐', 'zh-TW': 'Medium · 均衡推薦', 'en-US': 'Medium · Recommended', 'ja-JP': 'Medium · 推奨' },
+      { 'zh-CN': 'Whisper Medium', 'zh-TW': 'Whisper Medium', 'en-US': 'Whisper Medium', 'ja-JP': 'Whisper Medium' },
       settings,
+      'general',
+      ['other'],
+      {
+        'zh-CN': '支持 99 种语言，4–6 GB 显存或核显设备兼顾速度与精度。',
+        'zh-TW': '支援 99 種語言，4–6 GB 顯存或內顯裝置兼顧速度與精度。',
+        'en-US': 'Covers 99 languages with a balanced footprint for 4–6 GB GPUs.',
+        'ja-JP': '99 言語に対応し、VRAM 4–6 GB 環境で速度と精度を両立します。',
+      },
     ),
     modelRow(
       'ggml-large-v3-turbo-q8_0',
-      'large-v3',
+      'large-v3-turbo',
       'Q8_0',
-      574_041_195,
+      874_188_075,
       'balanced',
+      true,
       false,
       false,
-      false,
-      '809M / 574 MB',
-      { 'zh-CN': 'Large v3 Turbo', 'zh-TW': 'Large v3 Turbo', 'en-US': 'Large v3 Turbo', 'ja-JP': 'Large v3 Turbo' },
+      '809M / 834 MB',
+      { 'zh-CN': 'Whisper Large v3 Turbo', 'zh-TW': 'Whisper Large v3 Turbo', 'en-US': 'Whisper Large v3 Turbo', 'ja-JP': 'Whisper Large v3 Turbo' },
       settings,
+      'general',
+      ['zh', 'ko', 'fr', 'es', 'ru', 'pt', 'it', 'yue'],
+      {
+        'zh-CN': '多语种速度与精度兼顾的主力模型，推理速度约标准 Large v3 的 3 倍。',
+        'zh-TW': '多語種速度與精度兼顧的主力模型，推理速度約標準 Large v3 的 3 倍。',
+        'en-US': 'Fast multilingual workhorse with roughly 3x the speed of standard Large v3.',
+        'ja-JP': '速度と精度のバランスに優れた多言語主力モデル（Large v3 比 約 3 倍高速）。',
+      },
     ),
     modelRow(
       'ggml-large-v3-q5_0',
@@ -1080,8 +1129,121 @@ function buildMockAssetCatalog(settings: AppSettings): DownloadableAssetDto[] {
       false,
       false,
       '1550M / 1.01 GB',
-      { 'zh-CN': 'Large v3 · 旗舰', 'zh-TW': 'Large v3 · 旗艦', 'en-US': 'Large v3 · Flagship', 'ja-JP': 'Large v3 · フラッグシップ' },
+      { 'zh-CN': 'Whisper Large v3', 'zh-TW': 'Whisper Large v3', 'en-US': 'Whisper Large v3', 'ja-JP': 'Whisper Large v3' },
       settings,
+      'general',
+      ['en', 'ja', 'ko', 'fr', 'de', 'es', 'ru', 'pt', 'it', 'yue', 'other'],
+      {
+        'zh-CN': '多语种最高精度模型。Q5_0 量化显著降低显存占用且精度损失极小，推荐优先选择。',
+        'zh-TW': '多語種最高精度模型。Q5_0 量化顯著降低顯存佔用且精度損失極小，推薦優先選擇。',
+        'en-US': 'Highest multilingual accuracy; Q5_0 quantization saves VRAM with minimal loss.',
+        'ja-JP': '最高精度の多言語モデル。Q5_0 量子化で精度を保ちつつ VRAM を節約します。',
+      },
+    ),
+    modelRow(
+      'ggml-large-v3',
+      'large-v3',
+      'FP16',
+      3_094_723_852,
+      'flagship',
+      true,
+      false,
+      false,
+      '1550M / 2.88 GB',
+      { 'zh-CN': 'Whisper Large v3', 'zh-TW': 'Whisper Large v3', 'en-US': 'Whisper Large v3', 'ja-JP': 'Whisper Large v3' },
+      settings,
+      'general',
+      [],
+      {
+        'zh-CN': '全精度无量化版本，理论精度上限最高，体积与显存占用显著大于 Q5_0。',
+        'zh-TW': '全精度無量化版本，理論精度上限最高，體積與顯存佔用顯著大於 Q5_0。',
+        'en-US': 'Full-precision FP16 build; needs 12 GB+ VRAM and is larger than Q5_0.',
+        'ja-JP': '非圧縮 FP16 版。VRAM 12 GB 以上が必要で Q5_0 より大容量です。',
+      },
+    ),
+    modelRow(
+      'ggml-belle-whisper-large-v3-zh-q5_0',
+      'large-v3',
+      'Q5_0',
+      1_081_124_352,
+      'flagship',
+      false,
+      false,
+      false,
+      '1550M / 1.01 GB',
+      { 'zh-CN': 'Belle-Whisper-large-v3-zh', 'zh-TW': 'Belle-Whisper-large-v3-zh', 'en-US': 'Belle-Whisper-large-v3-zh', 'ja-JP': 'Belle-Whisper-large-v3-zh' },
+      settings,
+      'language_specific',
+      ['zh'],
+      {
+        'zh-CN': '强化中文口语、方言口音与标点断句，纯中文场景通常优于通用大模型。',
+        'zh-TW': '強化中文口語、方言口音與標點斷句，純中文場景通常優於通用大模型。',
+        'en-US': 'Fine-tuned for Mandarin speech, accents, and punctuation segmentation.',
+        'ja-JP': '中国語の話し言葉・アクセント・句読点に特化したファインチューニング版。',
+      },
+    ),
+    modelRow(
+      'ggml-distil-large-v3',
+      'large-v3',
+      'FP16',
+      524_288_000,
+      'balanced',
+      false,
+      false,
+      false,
+      '756M / 500 MB',
+      { 'zh-CN': 'Distil-Whisper Large v3', 'zh-TW': 'Distil-Whisper Large v3', 'en-US': 'Distil-Whisper Large v3', 'ja-JP': 'Distil-Whisper Large v3' },
+      settings,
+      'language_specific',
+      ['en'],
+      {
+        'zh-CN': '蒸馏版英文专用模型，速度显著更快且长静音幻觉率更低。',
+        'zh-TW': '蒸餾版英文專用模型，速度顯著更快且長靜音幻覺率更低。',
+        'en-US': 'Distilled English-only model with faster decoding and fewer hallucinations.',
+        'ja-JP': '英語専用の蒸留モデル。高速で無音区間のハルシネーションが少なめです。',
+      },
+    ),
+    modelRow(
+      'ggml-kotoba-whisper-v2.0-q5_0',
+      'kotoba',
+      'Q5_0',
+      566_231_040,
+      'balanced',
+      false,
+      false,
+      false,
+      '756M / 540 MB',
+      { 'zh-CN': 'Kotoba-Whisper v2.0', 'zh-TW': 'Kotoba-Whisper v2.0', 'en-US': 'Kotoba-Whisper v2.0', 'ja-JP': 'Kotoba-Whisper v2.0' },
+      settings,
+      'language_specific',
+      ['ja'],
+      {
+        'zh-CN': '动漫、综艺与日语口语断句通常优于通用 Large v3。',
+        'zh-TW': '動漫、綜藝與日語口語斷句通常優於通用 Large v3。',
+        'en-US': 'Japanese specialist excelling on anime, variety shows, and conversational speech.',
+        'ja-JP': 'アニメ・バラエティ・話し言葉の区切りに強い日本語特化モデル。',
+      },
+    ),
+    modelRow(
+      'ggml-whisper-large-v3-turbo-german-q5_0',
+      'large-v3-turbo',
+      'Q5_0',
+      574_041_195,
+      'balanced',
+      false,
+      false,
+      false,
+      '809M / 547 MB',
+      { 'zh-CN': 'whisper-large-v3-turbo-german', 'zh-TW': 'whisper-large-v3-turbo-german', 'en-US': 'whisper-large-v3-turbo-german', 'ja-JP': 'whisper-large-v3-turbo-german' },
+      settings,
+      'language_specific',
+      ['de'],
+      {
+        'zh-CN': '兼顾速度与德语复合词、专有名词识别率。',
+        'zh-TW': '兼顧速度與德語複合詞、專有名詞辨識率。',
+        'en-US': 'Fast German fine-tune improving compound words and proper nouns.',
+        'ja-JP': 'ドイツ語の複合語と固有名詞の認識率を高めた高速モデル。',
+      },
     ),
   ];
 
@@ -1144,6 +1306,9 @@ function modelRow(
   paramsLabel: string,
   displayTitles: Record<string, string>,
   settings: AppSettings,
+  category: 'general' | 'language_specific' = 'general',
+  recommendedLanguages: string[] = [],
+  descriptions?: Record<string, string>,
 ): DownloadableAssetDto {
   return {
     id,
@@ -1165,8 +1330,10 @@ function modelRow(
     params_label: paramsLabel,
     min_whisper_cli_version: '1.5.0',
     probe_candidate: probeCandidate,
+    category,
+    recommended_languages: recommendedLanguages,
     display_titles: displayTitles,
-    descriptions: {
+    descriptions: descriptions ?? {
       'zh-CN': `${displayTitles['zh-CN']} 模型`,
       'zh-TW': `${displayTitles['zh-TW']} 模型`,
       'en-US': `${displayTitles['en-US']} model`,
@@ -3367,6 +3534,65 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
       return true;
     },
 
+    async cancelAssetDownload(assetId: string): Promise<boolean> {
+      const tracker = mockDownloads.get(assetId);
+      if (tracker) {
+        tracker.cancelled = true;
+        mockDownloads.delete(assetId);
+      }
+      emit(downloadProgressListeners, {
+        asset_id: assetId,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        completed: false,
+        phase: 'cancelled',
+        error: null,
+      });
+      return true;
+    },
+
+    async testNetworkConnectivity(request): Promise<{
+      results: Array<{
+        target: string;
+        host: string;
+        reachable: boolean;
+        latency_ms: number | null;
+        status_code: number | null;
+        error: string | null;
+      }>;
+    }> {
+      const hostOf = (raw: string | null | undefined, fallback: string) => {
+        const trimmed = (raw ?? '').trim();
+        if (!trimmed) return fallback;
+        try {
+          return new URL(trimmed).host;
+        } catch {
+          return trimmed;
+        }
+      };
+      const results = [
+        {
+          target: 'huggingface',
+          host: hostOf(request.hf_mirror_base, 'huggingface.co'),
+          reachable: true,
+          latency_ms: request.hf_mirror_base?.trim() ? 118 : 286,
+          status_code: 200,
+          error: null,
+        },
+      ];
+      if (request.include_github) {
+        results.push({
+          target: 'github',
+          host: hostOf(request.github_mirror_prefix, 'github.com'),
+          reachable: true,
+          latency_ms: request.github_mirror_prefix?.trim() ? 142 : 312,
+          status_code: 200,
+          error: null,
+        });
+      }
+      return { results };
+    },
+
     async detectNetworkRegion(): Promise<NetworkRegionDto> {
       return { region: 'global', suggested_github_mirror: null, suggested_hf_mirror: null };
     },
@@ -3488,6 +3714,14 @@ export function createMockApiClient(options: MockApiOptions = {}): ApiClient {
         }
       } else if (target === 'cli') {
         settings.whisper_cli_download_dir = newDir;
+      } else if (target === 'probe') {
+        settings.probe_download_dir = newDir;
+        if (settings.dedicated_probe_model_path) {
+          const name = settings.dedicated_probe_model_path.split(/[/\\]/).pop();
+          if (name) {
+            settings.dedicated_probe_model_path = `${newDir}/${name}`;
+          }
+        }
       } else {
         throw new CoreClientError({
           error_code: 'invalid_workflow',

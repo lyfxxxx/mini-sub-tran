@@ -222,28 +222,12 @@ export interface ProbeStatus {
 }
 
 export function getProbeStatus(
-  settings: AppSettings,
+  _settings: AppSettings,
   engineStatus: EngineStatusDto | null,
 ): ProbeStatus {
-  const candidates = localModels(settings)
-    .filter(
-      (model) =>
-        model.arch === 'multilingual' &&
-        (model.official_tier === 'base' || model.official_tier === 'small') &&
-        (engineStatus?.local_model_file_exists?.[model.id] ?? true),
-    )
-    .sort((a, b) => a.size_bytes - b.size_bytes);
   const blockedByMissingCli = !engineStatus?.whisper_bin_available;
   if (blockedByMissingCli) {
     return { available: false, reuseModelId: null, dedicatedPath: null, blockedByMissingCli };
-  }
-  if (candidates.length > 0) {
-    return {
-      available: true,
-      reuseModelId: candidates[0].id,
-      dedicatedPath: null,
-      blockedByMissingCli: false,
-    };
   }
   return {
     available: Boolean(engineStatus?.dedicated_probe_available),

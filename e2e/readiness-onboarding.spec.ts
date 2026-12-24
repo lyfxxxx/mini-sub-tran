@@ -64,7 +64,7 @@ test.describe('Readiness gate & first-run onboarding', () => {
     await page.getByTestId('download-whisper-cli-btn').click();
     await page.getByTestId('wizard-download-models-tile').click();
     await expect(page.getByTestId('download-whisper-models-modal')).toBeVisible();
-    await page.getByTestId('download-models-btn-ggml-base-q5_1').click();
+    await page.getByTestId('download-models-btn-ggml-small-q5_1').click();
     await expect(page.getByTestId('download-whisper-models-modal')).toHaveCount(0);
     await expect(page.getByTestId('wizard-next-btn')).toBeEnabled();
 

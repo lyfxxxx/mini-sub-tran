@@ -484,8 +484,17 @@ mod tests {
             Some("fast".into())
         );
         assert_eq!(
-            recommend_slot_for_hardware(&profile(32_768, Some(4_096), true)),
+            recommend_slot_for_hardware(&profile(16_384, Some(4_096), true)),
             Some("balanced".into())
+        );
+        let expected_32g_4g_vram = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "flagship"
+        } else {
+            "balanced"
+        };
+        assert_eq!(
+            recommend_slot_for_hardware(&profile(32_768, Some(4_096), true)),
+            Some(expected_32g_4g_vram.into())
         );
         assert_eq!(
             recommend_slot_for_hardware(&profile(32_768, Some(8_192), true)),

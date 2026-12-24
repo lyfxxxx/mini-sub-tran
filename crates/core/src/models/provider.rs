@@ -259,6 +259,9 @@ pub struct AppSettings {
     /// Optional download directory for GGML models; empty means `{assets_dir}/models`.
     #[serde(default)]
     pub model_download_dir: Option<String>,
+    /// Optional download directory for the dedicated AUTO probe; empty means `{effective_models_dir}/probe`.
+    #[serde(default)]
+    pub probe_download_dir: Option<String>,
     /// Dedicated AUTO language-probe model. Never mirrored into `configured_local_models`.
     #[serde(default)]
     pub dedicated_probe_model_path: Option<String>,
@@ -316,6 +319,7 @@ impl Default for AppSettings {
             asr_routing_migrated: false,
             whisper_cli_download_dir: None,
             model_download_dir: None,
+            probe_download_dir: None,
             dedicated_probe_model_path: None,
             configured_local_models: Vec::new(),
             asr_fallback_model_ref: None,

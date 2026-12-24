@@ -57,6 +57,7 @@ pub enum DownloadPhase {
     Extracting,
     Completed,
     Paused,
+    Cancelled,
     Failed,
 }
 

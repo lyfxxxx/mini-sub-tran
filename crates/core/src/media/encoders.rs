@@ -186,11 +186,7 @@ pub(crate) fn build_encoder_probe_args(encoder: &HardwareEncoder, target_os: &st
 
 fn summarize_probe_stderr(stderr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
-    let last_line = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .next_back()?;
+    let last_line = text.lines().map(str::trim).rfind(|l| !l.is_empty())?;
     let truncated: String = last_line.chars().take(MAX_PROBE_REASON_CHARS).collect();
     if truncated.is_empty() {
         None
@@ -245,7 +241,12 @@ async fn probe_single_encoder(ffmpeg_bin: &Path, encoder: HardwareEncoder) -> En
                 EncoderProbeStatus::Unavailable
             },
             probe_duration_ms: None,
-            reason: Some(err.to_string().chars().take(MAX_PROBE_REASON_CHARS).collect()),
+            reason: Some(
+                err.to_string()
+                    .chars()
+                    .take(MAX_PROBE_REASON_CHARS)
+                    .collect(),
+            ),
         },
         Err(_) => EncoderProbeResult {
             encoder,
@@ -514,7 +515,9 @@ mod tests {
     #[test]
     fn parse_ffmpeg_version_extracts_compact_versions() {
         assert_eq!(
-            parse_ffmpeg_version("ffmpeg version 7.1-full_build-www.gyan.dev Copyright (c) 2000-2024"),
+            parse_ffmpeg_version(
+                "ffmpeg version 7.1-full_build-www.gyan.dev Copyright (c) 2000-2024"
+            ),
             Some("7.1".to_string())
         );
         assert_eq!(

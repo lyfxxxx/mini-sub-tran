@@ -2,7 +2,7 @@ use super::{clean_opt_str, detect_system_fonts_async, to_payload};
 use crate::events::{DownloadPhase, DownloadProgressEvent};
 use crate::state::AppState;
 use mini_sub_core::{
-    builtin_manifest, detect_ffprobe_version, effective_models_dir, effective_whisper_cli_dir,
+    detect_ffprobe_version, effective_models_dir, effective_probe_dir, effective_whisper_cli_dir,
     extract_archive_safely, inspect_ffmpeg_capabilities, inspect_ggml_header,
     load_effective_manifest, probe_network_region, resolve_asset_url, resolve_ffmpeg_bin,
     resolve_ffprobe_bin_opt, validate_path_segment, AppDatabase, AppSettings, AssetEntry,
@@ -55,6 +55,7 @@ pub struct EngineStatusDto {
     pub dedicated_probe_path: Option<String>,
     pub effective_whisper_cli_dir: String,
     pub effective_model_download_dir: String,
+    pub effective_probe_download_dir: String,
     pub whisper_cli_version: Option<String>,
 }
 
@@ -103,6 +104,10 @@ pub struct DownloadableAssetDto {
     pub params_label: Option<String>,
     pub min_whisper_cli_version: Option<String>,
     pub probe_candidate: bool,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub recommended_languages: Vec<String>,
     pub display_titles: BTreeMap<String, String>,
     pub descriptions: BTreeMap<String, String>,
 }
@@ -113,6 +118,36 @@ pub struct ImportAssetResultDto {
     pub engine_status: EngineStatusDto,
     /// `true` when importing `ffmpeg` also registered the `ffprobe` found in the same folder.
     pub auto_linked_ffprobe: bool,
+}
+
+/// Result of probing one download host (Hugging Face or GitHub) with the user's draft proxy/mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct ConnectivityTargetResult {
+    pub target: String,
+    pub host: String,
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub status_code: Option<u16>,
+    pub error: Option<String>,
+}
+
+/// Request payload for checking mirror/proxy connectivity without persisting settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, Default)]
+pub struct NetworkConnectivityRequest {
+    #[serde(default)]
+    pub github_mirror_prefix: Option<String>,
+    #[serde(default)]
+    pub hf_mirror_base: Option<String>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub include_github: bool,
+}
+
+/// Aggregated connectivity probe results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct NetworkConnectivityResultDto {
+    pub results: Vec<ConnectivityTargetResult>,
 }
 
 /// Task cache disk usage summary.
@@ -154,8 +189,7 @@ pub(crate) fn classify_binary_source(
     let norm_resolved = normalize_path_for_compare(resolved_path);
     let norm_assets = normalize_path_for_compare(assets_dir);
     if !norm_assets.is_empty()
-        && (norm_resolved == norm_assets
-            || norm_resolved.starts_with(&format!("{norm_assets}/")))
+        && (norm_resolved == norm_assets || norm_resolved.starts_with(&format!("{norm_assets}/")))
     {
         return Some(BinarySource::Managed);
     }
@@ -223,12 +257,13 @@ pub(crate) async fn engine_status_impl(
                     )
                 } else {
                     let probe_opt = ffprobe_path.as_deref();
-                    let (caps, fp_ver) = tokio::join!(inspect_ffmpeg_capabilities(ff_path), async {
-                        match probe_opt {
-                            Some(p) => detect_ffprobe_version(p).await,
-                            None => None,
-                        }
-                    });
+                    let (caps, fp_ver) =
+                        tokio::join!(inspect_ffmpeg_capabilities(ff_path), async {
+                            match probe_opt {
+                                Some(p) => detect_ffprobe_version(p).await,
+                                None => None,
+                            }
+                        });
                     let entry = crate::state::CachedFfmpegProbe {
                         ffmpeg_path: ff_path.to_path_buf(),
                         ffprobe_path: ffprobe_path.clone(),
@@ -334,6 +369,9 @@ pub(crate) async fn engine_status_impl(
         effective_model_download_dir: effective_models_dir(&settings, &state.assets_dir)
             .to_string_lossy()
             .into_owned(),
+        effective_probe_download_dir: effective_probe_dir(&settings, &state.assets_dir)
+            .to_string_lossy()
+            .into_owned(),
         whisper_cli_version,
     })
 }
@@ -374,13 +412,46 @@ async fn detect_whisper_cli_version(bin: Option<&str>) -> Option<String> {
     .ok()??;
 
     let text = format!(
-        "{}{}",
+        "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    text.split_whitespace()
-        .find_map(|token| mini_sub_core::parse_version_triplet(token).map(|_| token.to_string()))
-        .map(|raw| raw.trim_start_matches(['v', 'V']).to_string())
+    parse_whisper_cli_version_output(&text)
+}
+
+/// Extracts a dotted `major.minor.patch` version string (e.g. `1.7.4`) from `whisper-cli --version`.
+///
+/// Rejects bare integers (`"1"`) and two-part GPU specs (`"compute capability 8.9"`) so runtime
+/// banners are never mistaken for a version number.
+fn parse_whisper_cli_version_output(text: &str) -> Option<String> {
+    let pick_triplet = |line: &str| {
+        line.split_whitespace().find_map(|token| {
+            let trimmed = token
+                .trim_matches(|ch: char| matches!(ch, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+            if trimmed.matches('.').count() < 2 {
+                return None;
+            }
+            mini_sub_core::parse_version_triplet(trimmed)?;
+            Some(trimmed.trim_start_matches(['v', 'V']).to_string())
+        })
+    };
+
+    let candidate_lines = text.lines().filter(|line| {
+        let lower = line.to_ascii_lowercase();
+        !lower.contains("compute capability")
+            && !lower.contains("ggml_cuda_init")
+            && !lower.contains("ggml_vulkan")
+            && !lower.contains("device ")
+    });
+
+    candidate_lines
+        .clone()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("whisper") || lower.contains("version")
+        })
+        .find_map(pick_triplet)
+        .or_else(|| candidate_lines.filter_map(pick_triplet).next())
 }
 
 /// Repairs only the `whisper-cli` binary paths from the effective engine directory and `PATH`.
@@ -417,10 +488,10 @@ pub(crate) fn heal_local_asr(settings: &mut AppSettings, assets_dir: &Path) -> b
     changed
 }
 
-/// Resolves the catalog entry for `asset_id` from the manifest compiled into the binary.
-fn catalog_entry(asset_id: &str) -> Option<AssetEntry> {
+/// Resolves the catalog entry for `asset_id` from the effective manifest (remote cache or built-in).
+pub(crate) fn catalog_entry(assets_dir: &Path, asset_id: &str) -> Option<AssetEntry> {
     let wanted = asset_id.trim();
-    builtin_manifest()
+    load_effective_manifest(assets_dir)
         .assets
         .into_iter()
         .find(|entry| entry.id == wanted)
@@ -498,6 +569,10 @@ fn display_name_for(entry: &AssetEntry) -> String {
         .to_string()
 }
 
+fn model_storage_filename(entry: &AssetEntry) -> String {
+    format!("{}.bin", slugify_asset_id(&entry.id))
+}
+
 fn dest_path_for(
     state: &AppState,
     kind: AssetKind,
@@ -507,8 +582,44 @@ fn dest_path_for(
     // (destination, extraction target, catalog "already installed") resolves through it.
     let settings = state.db.load_settings()?;
     let base = effective_asset_dir(&settings, &state.assets_dir, kind);
-    let file_name = resolve_safe_asset_filename(None, &entry.url, &entry.id)?;
+    let file_name = if kind == AssetKind::WhisperModel {
+        model_storage_filename(entry)
+    } else {
+        resolve_safe_asset_filename(None, &entry.url, &entry.id)?
+    };
     Ok(base.join(file_name))
+}
+
+/// Resolves the target file path and expected size for either a normal catalog asset or `probe:<id>`.
+pub(crate) fn resolve_dest_for_asset_id(
+    state: &AppState,
+    asset_id: &str,
+) -> Option<(PathBuf, u64)> {
+    let clean = asset_id.trim();
+    if let Some(raw_id) = clean.strip_prefix("probe:") {
+        let entry = catalog_entry(&state.assets_dir, raw_id)?;
+        let settings = state.db.load_settings().ok()?;
+        let probe_dir = effective_probe_dir(&settings, &state.assets_dir);
+        return Some((
+            probe_dir.join(model_storage_filename(&entry)),
+            entry.size_bytes,
+        ));
+    }
+    let entry = catalog_entry(&state.assets_dir, clean)?;
+    let dest = dest_path_for(state, entry.kind, &entry).ok()?;
+    Some((dest, entry.size_bytes))
+}
+
+/// Removes `<dest>.part` when present.
+pub(crate) fn remove_part_file_sync(dest: &Path) {
+    let mut part = dest.as_os_str().to_os_string();
+    part.push(".part");
+    let _ = std::fs::remove_file(PathBuf::from(part));
+}
+
+/// Checks synchronously whether `path` exists and matches `expected_sha256`.
+pub(crate) fn file_sha256_matches_sync(path: &Path, expected_sha256: &str) -> bool {
+    mini_sub_core::file_sha256_matches_sync(path, expected_sha256)
 }
 
 /// Effective directory for one asset kind, honoring `model_download_dir` / `whisper_cli_download_dir`.
@@ -571,6 +682,8 @@ pub(crate) fn list_downloadable_assets_impl(
             params_label: entry.params_label.clone(),
             min_whisper_cli_version: entry.min_whisper_cli_version.clone(),
             probe_candidate: entry.probe_candidate,
+            category: None,
+            recommended_languages: Vec::new(),
             display_titles: entry.display_titles.clone(),
             descriptions: entry.descriptions.clone(),
         });
@@ -583,6 +696,14 @@ pub(crate) fn list_downloadable_assets_impl(
     {
         let dest = dest_path_for(state, AssetKind::WhisperModel, entry)?;
         let tier = model_tier(&entry.id);
+        let managed_id = format!("managed-{}", slugify_asset_id(&entry.id));
+        let expected_name = model_storage_filename(entry);
+        let already_installed = settings.configured_local_models.iter().any(|model| {
+            let matches_entry = model.id == managed_id
+                || model.file_name.eq_ignore_ascii_case(&expected_name)
+                || Path::new(&model.path) == dest.as_path();
+            matches_entry && Path::new(&model.path).is_file()
+        }) || dest.is_file();
         out.push(DownloadableAssetDto {
             id: entry.id.clone(),
             kind: AssetKind::WhisperModel,
@@ -597,13 +718,15 @@ pub(crate) fn list_downloadable_assets_impl(
             url: entry.url.clone(),
             sha256: entry.sha256.clone(),
             size_bytes: entry.size_bytes,
-            already_installed: dest.is_file(),
+            already_installed,
             partial_bytes: partial_bytes(&dest),
             slot: entry.slot.clone(),
             featured: entry.featured,
             params_label: entry.params_label.clone(),
             min_whisper_cli_version: entry.min_whisper_cli_version.clone(),
             probe_candidate: entry.probe_candidate,
+            category: entry.category.clone(),
+            recommended_languages: entry.recommended_languages.clone(),
             display_titles: entry.display_titles.clone(),
             descriptions: entry.descriptions.clone(),
         });
@@ -656,17 +779,14 @@ pub async fn pause_asset_download(
     state: State<'_, AppState>,
     asset_id: String,
 ) -> Result<bool, CoreErrorPayload> {
-    let cancelled = state.cancel_download(asset_id.trim());
-    let (downloaded_bytes, total_bytes) = catalog_entry(&asset_id)
-        .map(|entry| {
-            let dest = dest_path_for(&state, entry.kind, &entry)
-                .unwrap_or_else(|_| state.assets_dir.join(&entry.id));
-            (partial_bytes(&dest), entry.size_bytes)
-        })
+    let clean_id = asset_id.trim().to_string();
+    let cancelled = state.cancel_download(&clean_id);
+    let (downloaded_bytes, total_bytes) = resolve_dest_for_asset_id(&state, &clean_id)
+        .map(|(dest, size)| (partial_bytes(&dest), size))
         .unwrap_or((0, 0));
 
     let _ = DownloadProgressEvent {
-        asset_id: asset_id.trim().to_string(),
+        asset_id: clean_id,
         downloaded_bytes,
         total_bytes,
         completed: false,
@@ -676,6 +796,83 @@ pub async fn pause_asset_download(
     .emit(&app);
 
     Ok(cancelled)
+}
+
+/// Cancels an in-flight (or paused) download and deletes its `.part` residue file.
+#[tauri::command]
+#[specta::specta]
+pub async fn cancel_asset_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<bool, CoreErrorPayload> {
+    let clean_id = asset_id.trim().to_string();
+    state.mark_download_discarded(&clean_id);
+    let cancelled = state.cancel_download(&clean_id);
+    if let Some((dest, _)) = resolve_dest_for_asset_id(&state, &clean_id) {
+        remove_part_file_sync(&dest);
+    }
+    if !cancelled {
+        // No running task will consume the discard flag (e.g. cancelling an already-paused item);
+        // clear it now so a future pause does not delete the new `.part` file.
+        let _ = state.take_download_discarded(&clean_id);
+    }
+
+    let _ = DownloadProgressEvent {
+        asset_id: clean_id,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        completed: false,
+        phase: DownloadPhase::Cancelled,
+        error: None,
+    }
+    .emit(&app);
+
+    Ok(cancelled)
+}
+
+/// Probes Hugging Face (and optionally GitHub) with a 5-second HEAD request using draft proxy/mirror settings.
+#[tauri::command]
+#[specta::specta]
+pub async fn test_network_connectivity(
+    request: NetworkConnectivityRequest,
+) -> Result<NetworkConnectivityResultDto, CoreErrorPayload> {
+    let mirrors = MirrorConfig {
+        github_mirror_prefix: clean_opt_str(request.github_mirror_prefix),
+        hf_mirror_base: clean_opt_str(request.hf_mirror_base),
+        proxy_url: clean_opt_str(request.proxy_url),
+    };
+    let mut targets: Vec<(&'static str, String)> = vec![(
+        "huggingface",
+        resolve_asset_url(
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
+            &mirrors,
+        ),
+    )];
+    if request.include_github {
+        targets.push((
+            "github",
+            resolve_asset_url(
+                "https://github.com/mini-sub-tran/mini-sub-tran/releases/latest",
+                &mirrors,
+            ),
+        ));
+    }
+
+    let mut results = Vec::with_capacity(targets.len());
+    for (target, url) in targets {
+        let probed = mini_sub_core::probe_url_head(&url, mirrors.proxy_url.as_deref()).await;
+        results.push(ConnectivityTargetResult {
+            target: target.to_string(),
+            host: probed.host,
+            reachable: probed.reachable,
+            latency_ms: probed.latency_ms,
+            status_code: probed.status_code,
+            error: probed.error,
+        });
+    }
+
+    Ok(NetworkConnectivityResultDto { results })
 }
 
 /// Silently probes the network region once and caches the result for the whole session.
@@ -710,7 +907,7 @@ pub async fn download_asset(
         proxy_url: clean_opt_str(request.proxy_url).or(default_mirrors.proxy_url),
     };
 
-    let catalog = catalog_entry(&request.asset_id);
+    let catalog = catalog_entry(&state.assets_dir, &request.asset_id);
     let kind = match request
         .kind
         .or_else(|| catalog.as_ref().map(|entry| entry.kind))
@@ -746,13 +943,46 @@ pub async fn download_asset(
 
     let resolved_url = resolve_asset_url(&url, &mirrors);
     let effective_dir = effective_asset_dir(&initial_settings, &state.assets_dir, kind);
-    let file_name =
-        resolve_safe_asset_filename(clean_opt_str(request.file_name), &url, &request.asset_id)
-            .map_err(to_payload)?;
+    let file_name = if let Some(explicit) = clean_opt_str(request.file_name) {
+        resolve_safe_asset_filename(Some(explicit), &url, &request.asset_id).map_err(to_payload)?
+    } else if kind == AssetKind::WhisperModel {
+        catalog
+            .as_ref()
+            .map(model_storage_filename)
+            .unwrap_or_else(|| format!("{}.bin", slugify_asset_id(&request.asset_id)))
+    } else {
+        resolve_safe_asset_filename(None, &url, &request.asset_id).map_err(to_payload)?
+    };
     let dest = effective_dir.join(&file_name);
     let asset_id = request.asset_id.trim().to_string();
     let expected_total = catalog.as_ref().map(|entry| entry.size_bytes).unwrap_or(0);
 
+    // Pre-download deduplication: skip network download when a matching verified model already exists.
+    if kind == AssetKind::WhisperModel && dest.is_file() {
+        let dest_check = dest.clone();
+        let sha_check = sha256.clone();
+        let already_valid =
+            tokio::task::spawn_blocking(move || file_sha256_matches_sync(&dest_check, &sha_check))
+                .await
+                .unwrap_or(false);
+        if already_valid {
+            let dest_str = dest.to_string_lossy().into_owned();
+            persist_downloaded_asset_settings(&state.db, kind, &asset_id, &file_name, &dest_str)
+                .map_err(to_payload)?;
+            let _ = DownloadProgressEvent {
+                asset_id,
+                downloaded_bytes: expected_total,
+                total_bytes: expected_total,
+                completed: true,
+                phase: DownloadPhase::Completed,
+                error: None,
+            }
+            .emit(&app);
+            return Ok(dest_str);
+        }
+    }
+
+    let _ = state.take_download_discarded(&asset_id);
     let token = CancellationToken::new();
     state.register_download(&asset_id, token.clone());
 
@@ -839,8 +1069,13 @@ async fn run_download(
         let (downloaded, total) = (partial_bytes(dest), expected_total);
         return match err {
             CoreError::Cancelled => {
-                // Report the bytes already on disk so the UI can offer "resume" with real progress.
-                emit_phase(DownloadPhase::Paused, downloaded, total, false, None);
+                if state.take_download_discarded(asset_id) {
+                    remove_part_file_sync(dest);
+                    emit_phase(DownloadPhase::Cancelled, 0, 0, false, None);
+                } else {
+                    // Report the bytes already on disk so the UI can offer "resume" with real progress.
+                    emit_phase(DownloadPhase::Paused, downloaded, total, false, None);
+                }
                 Err(CoreError::Cancelled)
             }
             other => {
@@ -1071,7 +1306,7 @@ pub(crate) fn merge_downloaded_asset_into_settings(
 }
 
 /// Stable, filesystem-safe suffix for a pool id derived from a manifest asset id.
-fn slugify_asset_id(asset_id: &str) -> String {
+pub(crate) fn slugify_asset_id(asset_id: &str) -> String {
     let mut out = String::with_capacity(asset_id.len());
     for ch in asset_id.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -1577,6 +1812,30 @@ mod tests {
         assert!(medium.featured);
         assert!(medium.params_label.is_some());
         assert!(medium.display_titles.contains_key("zh-CN"));
+    }
+
+    #[test]
+    fn parse_whisper_cli_version_output_ignores_bare_integers() {
+        assert_eq!(
+            parse_whisper_cli_version_output(
+                "ggml_cuda_init: found 1 CUDA devices:\nDevice 0: RTX 4070"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_whisper_cli_version_output("whisper-cli v1.7.4\nfound 1 CUDA devices"),
+            Some("1.7.4".to_string())
+        );
+        assert_eq!(
+            parse_whisper_cli_version_output("whisper.cpp 1.8.0-rc1"),
+            Some("1.8.0-rc1".to_string())
+        );
+        assert_eq!(
+            parse_whisper_cli_version_output(
+                "Device 0: NVIDIA GeForce RTX 4070 Ti SUPER, compute capability 8.9, VMM: yes"
+            ),
+            None
+        );
     }
 
     #[test]

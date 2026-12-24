@@ -1417,6 +1417,7 @@ impl RoutingFixture {
         };
         settings.configured_local_models =
             vec![base_model.clone(), medium_model.clone(), ja_model.clone()];
+        settings.dedicated_probe_model_path = Some(base_path.to_string_lossy().into_owned());
         settings.asr_fallback_model_ref = Some("local:medium-1".to_string());
         settings.asr_auto_pre_detect = true;
         settings.asr_language_routes.insert(
@@ -1591,6 +1592,7 @@ async fn g2_9_unknown_imported_bin_is_never_used_as_the_auto_probe() {
         .settings
         .configured_local_models
         .retain(|m| m.id == "ja-1" || m.id == "medium-1");
+    fixture.settings.dedicated_probe_model_path = None;
     fixture.settings.local_asr.model_path = Some(fixture.ja_model.path.clone());
     fixture.db.save_settings(&fixture.settings).unwrap();
     let state_path = fixture._tmp.path().join("dl_state_unknown.txt");

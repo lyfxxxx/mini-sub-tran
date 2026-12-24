@@ -6,7 +6,7 @@
 //! silently pinning a wrong language.
 
 use super::{normalize_whisper_lang, read_wav_pcm_layout, WavPcmLayout};
-use crate::asr::resolve::{normalize_route_lang_key, probe_candidate_models, PreLidOutcome};
+use crate::asr::resolve::{normalize_route_lang_key, PreLidOutcome};
 use crate::error::{sanitize_secret_text, CoreError, CoreResult};
 use crate::media::configure_tokio_command;
 use crate::models::{AppSettings, PreLidSample};
@@ -84,14 +84,11 @@ pub struct SlicedWindow {
     pub silent: bool,
 }
 
-/// Resolves the best dedicated probe model.
+/// Resolves the locked dedicated AUTO language-probe model.
 ///
-/// Priority: official multilingual `base`/`small` models already in the pool (smallest first), then
-/// the dedicated probe download, and never an unknown imported `.bin`.
-pub fn select_probe_model(settings: &AppSettings, assets_dir: &Path) -> Option<PathBuf> {
-    if let Some(best) = probe_candidate_models(settings, assets_dir).first() {
-        return Some(PathBuf::from(&best.path));
-    }
+/// Uses only `dedicated_probe_model_path` so the probe behavior is deterministic and never
+/// silently switches between arbitrary pool models.
+pub fn select_probe_model(settings: &AppSettings, _assets_dir: &Path) -> Option<PathBuf> {
     let dedicated = settings
         .dedicated_probe_model_path
         .as_deref()
@@ -917,12 +914,9 @@ mod tests {
             ],
             ..AppSettings::default()
         };
-        assert_eq!(
-            select_probe_model(&settings, tmp.path()),
-            Some(base.clone())
-        );
+        // Pool base/small models are never reused; only the dedicated probe model is used.
+        assert_eq!(select_probe_model(&settings, tmp.path()), None);
 
-        // With no official model only the dedicated probe download may be used.
         settings.configured_local_models.clear();
         assert_eq!(select_probe_model(&settings, tmp.path()), None);
 

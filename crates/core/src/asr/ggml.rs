@@ -82,8 +82,12 @@ fn arch_from_vocab(n_vocab: i32) -> WhisperModelArch {
 }
 
 /// Maps the GGML `ftype` field to a human-readable quantization label.
+///
+/// Modern GGML/whisper.cpp files encode a format-version prefix in the thousands place
+/// (e.g. `2008` = Q5_0, `2009` = Q5_1); normalize values `>= 1000` before matching.
 pub fn quantization_label(ftype: i32) -> String {
-    match ftype {
+    let normalized = if ftype >= 1000 { ftype % 1000 } else { ftype };
+    match normalized {
         0 => "FP32".to_string(),
         1 => "FP16".to_string(),
         2 => "Q4_0".to_string(),
@@ -96,7 +100,7 @@ pub fn quantization_label(ftype: i32) -> String {
         12 => "Q4_K".to_string(),
         13 => "Q5_K".to_string(),
         14 => "Q6_K".to_string(),
-        other => format!("GGML (ftype {other})"),
+        _ => format!("GGML (ftype {ftype})"),
     }
 }
 
@@ -254,5 +258,9 @@ mod tests {
         assert_eq!(quantization_label(12), "Q4_K");
         assert_eq!(quantization_label(13), "Q5_K");
         assert_eq!(quantization_label(14), "Q6_K");
+        assert_eq!(quantization_label(2007), "Q8_0");
+        assert_eq!(quantization_label(2008), "Q5_0");
+        assert_eq!(quantization_label(2009), "Q5_1");
+        assert_eq!(quantization_label(2099), "GGML (ftype 2099)");
     }
 }

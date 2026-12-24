@@ -5,8 +5,8 @@
 use super::assets::{engine_status_impl, EngineStatusDto};
 use crate::state::AppState;
 use mini_sub_core::{
-    available_space_for, detect_hardware_profile, effective_models_dir, effective_whisper_cli_dir,
-    inspect_ggml_header, load_effective_manifest,
+    available_space_for, detect_hardware_profile, effective_models_dir, effective_probe_dir,
+    effective_whisper_cli_dir, inspect_ggml_header, load_effective_manifest,
     refresh_remote_manifest as refresh_manifest_remote, validate_path_segment, AppSettings,
     AssetKind, ConfiguredLocalModel, CoreError, CoreErrorPayload, GgmlHeaderInfo,
     HardwareProfileDto, MirrorConfig, ResumableDownloader, DEFAULT_REMOTE_MANIFEST_URL,
@@ -133,9 +133,9 @@ pub(crate) async fn update_storage_dir_impl(
     }
 
     let clean_target = target.trim().to_ascii_lowercase();
-    if clean_target != "model" && clean_target != "cli" {
+    if clean_target != "model" && clean_target != "cli" && clean_target != "probe" {
         return Err(CoreError::InvalidWorkflow(format!(
-            "unknown storage target '{target}' (expected model or cli)"
+            "unknown storage target '{target}' (expected model, cli, or probe)"
         )));
     }
 
@@ -148,10 +148,10 @@ pub(crate) async fn update_storage_dir_impl(
     }
 
     let mut settings = state.db.load_settings()?;
-    let old_dir = if clean_target == "model" {
-        effective_models_dir(&settings, &state.assets_dir)
-    } else {
-        effective_whisper_cli_dir(&settings, &state.assets_dir)
+    let old_dir = match clean_target.as_str() {
+        "model" => effective_models_dir(&settings, &state.assets_dir),
+        "probe" => effective_probe_dir(&settings, &state.assets_dir),
+        _ => effective_whisper_cli_dir(&settings, &state.assets_dir),
     };
     let target_dir = PathBuf::from(&check.dir_path);
 
@@ -188,6 +188,64 @@ pub(crate) async fn update_storage_dir_impl(
                     })??;
             }
             repoint_managed_models_after_move(&mut settings, &old_dir, &target_dir, &managed);
+            // Move the dedicated probe alongside the model directory only when using the default subdirectory.
+            let probe_uses_default = settings
+                .probe_download_dir
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if probe_uses_default {
+                if let Some(raw_probe) = settings.dedicated_probe_model_path.clone() {
+                    let probe_path = PathBuf::from(raw_probe.trim());
+                    let legacy_probe_dir = state.assets_dir.join("probe");
+                    if probe_path.is_file()
+                        && (is_inside(&probe_path, &old_dir)
+                            || is_inside(&probe_path, &legacy_probe_dir))
+                    {
+                        if let Some(file_name) = probe_path.file_name() {
+                            let new_probe_dir = target_dir.join("probe");
+                            if std::fs::create_dir_all(&new_probe_dir).is_ok() {
+                                let new_probe_path = new_probe_dir.join(file_name);
+                                if !paths_equivalent(&probe_path, &new_probe_path) {
+                                    let moved_ok = std::fs::rename(&probe_path, &new_probe_path)
+                                        .is_ok()
+                                        || (std::fs::copy(&probe_path, &new_probe_path).is_ok()
+                                            && std::fs::remove_file(&probe_path).is_ok());
+                                    if moved_ok {
+                                        settings.dedicated_probe_model_path =
+                                            Some(new_probe_path.to_string_lossy().into_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if clean_target == "probe" {
+            if let Some(raw_probe) = settings.dedicated_probe_model_path.clone() {
+                let probe_path = PathBuf::from(raw_probe.trim());
+                let legacy_probe_dir = state.assets_dir.join("probe");
+                if probe_path.is_file()
+                    && (is_inside(&probe_path, &old_dir)
+                        || is_inside(&probe_path, &legacy_probe_dir))
+                {
+                    if let Some(file_name) = probe_path.file_name() {
+                        if std::fs::create_dir_all(&target_dir).is_ok() {
+                            let new_probe_path = target_dir.join(file_name);
+                            if !paths_equivalent(&probe_path, &new_probe_path) {
+                                let moved_ok = std::fs::rename(&probe_path, &new_probe_path)
+                                    .is_ok()
+                                    || (std::fs::copy(&probe_path, &new_probe_path).is_ok()
+                                        && std::fs::remove_file(&probe_path).is_ok());
+                                if moved_ok {
+                                    settings.dedicated_probe_model_path =
+                                        Some(new_probe_path.to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } else {
             let from = old_dir.clone();
             let to = target_dir.clone();
@@ -202,6 +260,7 @@ pub(crate) async fn update_storage_dir_impl(
 
     match clean_target.as_str() {
         "model" => settings.model_download_dir = Some(check.dir_path.clone()),
+        "probe" => settings.probe_download_dir = Some(check.dir_path.clone()),
         _ => settings.whisper_cli_download_dir = Some(check.dir_path.clone()),
     }
     state.db.save_settings(&settings)?;
@@ -736,25 +795,53 @@ pub(crate) async fn download_dedicated_probe_impl(
             CoreError::Storage("no probe candidate is published in the manifest".to_string())
         })?;
 
-    let file_name = entry
-        .url
-        .split(['?', '#'])
-        .next()
-        .and_then(|base| base.rsplit('/').next())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(&entry.id)
-        .to_string();
+    let file_name = format!("{}.bin", super::assets::slugify_asset_id(&entry.id));
     validate_path_segment("probe file name", &file_name)?;
 
-    let probe_dir = state.assets_dir.join("probe");
+    let probe_dir = effective_probe_dir(&settings, &state.assets_dir);
     std::fs::create_dir_all(&probe_dir)?;
     let dest = probe_dir.join(&file_name);
     let mirrors = MirrorConfig::from_settings(&settings);
     let resolved_url = mini_sub_core::resolve_asset_url(&entry.url, &mirrors);
 
     let asset_id = format!("probe:{}", entry.id);
+    if dest.is_file() {
+        let dest_check = dest.clone();
+        let sha_check = entry.sha256.clone();
+        let already_valid = tokio::task::spawn_blocking(move || {
+            super::assets::file_sha256_matches_sync(&dest_check, &sha_check)
+        })
+        .await
+        .unwrap_or(false);
+        if already_valid {
+            let mut latest = state.db.load_settings()?;
+            latest.dedicated_probe_model_path = Some(dest.to_string_lossy().into_owned());
+            state.db.save_settings(&latest)?;
+            let _ = DownloadProgressEvent {
+                asset_id,
+                downloaded_bytes: entry.size_bytes,
+                total_bytes: entry.size_bytes,
+                completed: true,
+                phase: DownloadPhase::Completed,
+                error: None,
+            }
+            .emit(app);
+            return engine_status_impl(state).await;
+        }
+    }
+
+    let _ = state.take_download_discarded(&asset_id);
     let token = CancellationToken::new();
     state.register_download(&asset_id, token.clone());
+    let _ = DownloadProgressEvent {
+        asset_id: asset_id.clone(),
+        downloaded_bytes: 0,
+        total_bytes: entry.size_bytes,
+        completed: false,
+        phase: DownloadPhase::Downloading,
+        error: None,
+    }
+    .emit(app);
     let result = ResumableDownloader::download_verified(
         &resolved_url,
         &dest,
@@ -775,11 +862,59 @@ pub(crate) async fn download_dedicated_probe_impl(
     )
     .await;
     state.unregister_download(&asset_id);
-    result?;
+    if let Err(err) = result {
+        match &err {
+            CoreError::Cancelled => {
+                if state.take_download_discarded(&asset_id) {
+                    super::assets::remove_part_file_sync(&dest);
+                    let _ = DownloadProgressEvent {
+                        asset_id,
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        completed: false,
+                        phase: DownloadPhase::Cancelled,
+                        error: None,
+                    }
+                    .emit(app);
+                } else {
+                    let _ = DownloadProgressEvent {
+                        asset_id,
+                        downloaded_bytes: 0,
+                        total_bytes: entry.size_bytes,
+                        completed: false,
+                        phase: DownloadPhase::Paused,
+                        error: None,
+                    }
+                    .emit(app);
+                }
+            }
+            other => {
+                let _ = DownloadProgressEvent {
+                    asset_id,
+                    downloaded_bytes: 0,
+                    total_bytes: entry.size_bytes,
+                    completed: false,
+                    phase: DownloadPhase::Failed,
+                    error: Some(other.to_payload()),
+                }
+                .emit(app);
+            }
+        }
+        return Err(err);
+    }
 
     let mut latest = state.db.load_settings()?;
     latest.dedicated_probe_model_path = Some(dest.to_string_lossy().into_owned());
     state.db.save_settings(&latest)?;
+    let _ = DownloadProgressEvent {
+        asset_id,
+        downloaded_bytes: entry.size_bytes,
+        total_bytes: entry.size_bytes,
+        completed: true,
+        phase: DownloadPhase::Completed,
+        error: None,
+    }
+    .emit(app);
 
     engine_status_impl(state).await
 }
@@ -884,6 +1019,7 @@ fn reveal_whitelist(state: &AppState, settings: &AppSettings) -> Vec<PathBuf> {
     let mut out = vec![
         state.assets_dir.clone(),
         effective_models_dir(settings, &state.assets_dir),
+        effective_probe_dir(settings, &state.assets_dir),
         effective_whisper_cli_dir(settings, &state.assets_dir),
     ];
     if let Some(raw) = settings
@@ -1307,7 +1443,8 @@ mod tests {
             // Lower-case the whole string: on a case-preserving FS at least one segment will
             // differ in case from the canonical form (skip when the tempdir is already lower).
             let lower = real_model.to_string_lossy().to_lowercase();
-            if lower == real_model.to_string_lossy() {
+            // Skip when the tempdir is already lower-case or the filesystem is case-sensitive.
+            if lower == real_model.to_string_lossy() || !Path::new(&lower).is_file() {
                 return;
             }
             lower
@@ -1436,6 +1573,41 @@ mod tests {
         assert!(
             matches!(err, CoreError::InvalidWorkflow(ref msg) if msg.contains("outside")),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_storage_dir_probe_updates_setting_and_migrates_probe_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(&tmp);
+        let old_probe_dir = state.assets_dir.join("models").join("probe");
+        std::fs::create_dir_all(&old_probe_dir).unwrap();
+        let old_probe_file = old_probe_dir.join("ggml-base-q5_1.bin");
+        std::fs::write(&old_probe_file, b"probe-bytes").unwrap();
+
+        let mut settings = db_of(&state).load_settings().unwrap();
+        settings.dedicated_probe_model_path = Some(old_probe_file.to_string_lossy().into_owned());
+        db_of(&state).save_settings(&settings).unwrap();
+
+        let new_probe_dir = tmp.path().join("custom-probe");
+        let status =
+            update_storage_dir_impl(&state, "probe", &new_probe_dir.to_string_lossy(), true)
+                .await
+                .unwrap();
+
+        let expected_file = new_probe_dir.join("ggml-base-q5_1.bin");
+        assert!(expected_file.is_file());
+        assert!(!old_probe_file.exists());
+        assert!(status.dedicated_probe_available);
+        assert!(paths_equivalent(
+            Path::new(&status.effective_probe_download_dir),
+            &new_probe_dir
+        ));
+
+        let reloaded = db_of(&state).load_settings().unwrap();
+        assert_eq!(
+            reloaded.dedicated_probe_model_path.as_deref(),
+            Some(expected_file.to_string_lossy().as_ref())
         );
     }
 }

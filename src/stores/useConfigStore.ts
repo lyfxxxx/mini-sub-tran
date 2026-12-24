@@ -16,6 +16,8 @@ import type {
   GgmlHeaderInfo,
   HardwareProfileDto,
   ImportAssetResultDto,
+  NetworkConnectivityRequest,
+  NetworkConnectivityResultDto,
   LlmProviderDto,
   NetworkRegionDto,
   ProviderTestResult,
@@ -106,6 +108,15 @@ export function defaultSettingsFallback(): AppSettings {
   };
 }
 
+export interface ActiveWhisperModelDownload {
+  assetId: string;
+  phase: DownloadPhase;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  catalogEntry: DownloadableAssetDto | null;
+}
+
 export const useConfigStore = defineStore('config', () => {
   const settings = ref<AppSettings>(defaultSettingsFallback());
   const workflowPresets = ref<WorkflowPreset[]>([]);
@@ -117,6 +128,7 @@ export const useConfigStore = defineStore('config', () => {
   const cacheStats = ref<CacheStatsDto | null>(null);
   const downloadCatalog = ref<DownloadableAssetDto[]>([]);
   const activeDownloads = ref<Record<string, DownloadState>>({});
+  const cancelledDownloadIds = new Set<string>();
   const networkRegion = ref<NetworkRegionDto | null>(null);
   const hardwareProfile = ref<HardwareProfileDto | null>(null);
   const testingProviderIds = ref<Record<string, boolean>>({});
@@ -271,7 +283,7 @@ export const useConfigStore = defineStore('config', () => {
   }
 
   async function updateStorageDir(
-    target: 'model' | 'cli',
+    target: 'model' | 'cli' | 'probe',
     newDir: string,
     migrateExisting: boolean,
   ): Promise<EngineStatusDto> {
@@ -313,9 +325,46 @@ export const useConfigStore = defineStore('config', () => {
   }
 
   async function downloadDedicatedProbe(): Promise<EngineStatusDto> {
-    engineStatus.value = await apiClient.downloadDedicatedProbe();
-    await loadSettings();
-    return engineStatus.value;
+    const candidate = downloadCatalog.value
+      .filter((item) => item.kind === 'whisper_model' && item.probe_candidate)
+      .sort((a, b) => a.size_bytes - b.size_bytes)[0];
+    const probeKey = candidate ? `probe:${candidate.id}` : 'probe:default';
+    activeDownloads.value = {
+      ...activeDownloads.value,
+      [probeKey]: {
+        assetId: probeKey,
+        phase: 'downloading',
+        downloadedBytes: 0,
+        totalBytes: candidate?.size_bytes ?? 0,
+        error: null,
+      },
+    };
+    try {
+      engineStatus.value = await apiClient.downloadDedicatedProbe();
+      await Promise.all([loadSettings(), loadDownloadCatalog()]);
+      const next = { ...activeDownloads.value };
+      delete next[probeKey];
+      activeDownloads.value = next;
+      return engineStatus.value;
+    } catch (err) {
+      const code = err instanceof CoreClientError ? err.errorCode : 'other';
+      const next = { ...activeDownloads.value };
+      if (code === 'cancelled') {
+        if (next[probeKey]?.phase !== 'paused') {
+          delete next[probeKey];
+        }
+      } else {
+        next[probeKey] = {
+          assetId: probeKey,
+          phase: 'failed',
+          downloadedBytes: 0,
+          totalBytes: candidate?.size_bytes ?? 0,
+          error: code,
+        };
+      }
+      activeDownloads.value = next;
+      throw err;
+    }
   }
 
   async function deleteDedicatedProbe(): Promise<EngineStatusDto> {
@@ -407,6 +456,24 @@ export const useConfigStore = defineStore('config', () => {
   }
 
   function handleDownloadProgress(ev: DownloadProgressEvent): void {
+    if (ev.phase === 'cancelled') {
+      const next = { ...activeDownloads.value };
+      delete next[ev.asset_id];
+      activeDownloads.value = next;
+      void loadDownloadCatalog().catch(() => undefined);
+      return;
+    }
+
+    if (ev.phase === 'completed') {
+      const next = { ...activeDownloads.value };
+      delete next[ev.asset_id];
+      activeDownloads.value = next;
+      void Promise.all([refreshEngineStatus(), loadSettings(), loadDownloadCatalog()]).catch(
+        () => undefined,
+      );
+      return;
+    }
+
     activeDownloads.value = {
       ...activeDownloads.value,
       [ev.asset_id]: {
@@ -417,16 +484,66 @@ export const useConfigStore = defineStore('config', () => {
         error: ev.error?.error_code ?? null,
       },
     };
-
-    if (ev.phase === 'completed') {
-      void Promise.all([refreshEngineStatus(), loadSettings(), loadDownloadCatalog()]).catch(
-        () => undefined,
-      );
-    }
   }
+
+  function clearFailedDownloads(): void {
+    const next: Record<string, DownloadState> = {};
+    for (const [id, entry] of Object.entries(activeDownloads.value)) {
+      if (entry.phase !== 'failed') {
+        next[id] = entry;
+      }
+    }
+    activeDownloads.value = next;
+  }
+
+  async function testNetworkConnectivity(
+    request: NetworkConnectivityRequest,
+  ): Promise<NetworkConnectivityResultDto> {
+    return apiClient.testNetworkConnectivity(request);
+  }
+
+  const activeWhisperModelDownloads = computed<ActiveWhisperModelDownload[]>(() => {
+    const out: ActiveWhisperModelDownload[] = [];
+    for (const [assetId, entry] of Object.entries(activeDownloads.value)) {
+      if (assetId.startsWith('probe:')) {
+        continue;
+      }
+      if (
+        entry.phase !== 'downloading' &&
+        entry.phase !== 'verifying' &&
+        entry.phase !== 'extracting' &&
+        entry.phase !== 'paused'
+      ) {
+        continue;
+      }
+      const catalogEntry =
+        downloadCatalog.value.find((item) => item.id === assetId) ?? null;
+      const isWhisperModel = catalogEntry
+        ? catalogEntry.kind === 'whisper_model' && !catalogEntry.probe_candidate
+        : assetId.startsWith('ggml-');
+      if (!isWhisperModel) {
+        continue;
+      }
+      const totalBytes = entry.totalBytes > 0 ? entry.totalBytes : (catalogEntry?.size_bytes ?? 0);
+      const percent =
+        totalBytes > 0
+          ? Math.min(100, Math.round((entry.downloadedBytes / totalBytes) * 100))
+          : 0;
+      out.push({
+        assetId,
+        phase: entry.phase,
+        downloadedBytes: entry.downloadedBytes,
+        totalBytes,
+        percent,
+        catalogEntry,
+      });
+    }
+    return out;
+  });
 
   /** Starts (or resumes) one catalog asset download and tracks its phases. */
   async function startAssetDownload(assetId: string): Promise<void> {
+    cancelledDownloadIds.delete(assetId);
     const entry = downloadCatalog.value.find((item) => item.id === assetId);
     activeDownloads.value = {
       ...activeDownloads.value,
@@ -442,6 +559,12 @@ export const useConfigStore = defineStore('config', () => {
       await apiClient.downloadAsset({ asset_id: assetId });
     } catch (err) {
       const code = err instanceof CoreClientError ? err.errorCode : 'other';
+      if (code === 'cancelled' && cancelledDownloadIds.delete(assetId)) {
+        const next = { ...activeDownloads.value };
+        delete next[assetId];
+        activeDownloads.value = next;
+        return;
+      }
       const existing = activeDownloads.value[assetId];
       activeDownloads.value = {
         ...activeDownloads.value,
@@ -461,6 +584,15 @@ export const useConfigStore = defineStore('config', () => {
 
   async function pauseAssetDownload(assetId: string): Promise<void> {
     await apiClient.pauseAssetDownload(assetId);
+  }
+
+  async function cancelAssetDownload(assetId: string): Promise<void> {
+    cancelledDownloadIds.add(assetId);
+    await apiClient.cancelAssetDownload(assetId);
+    const next = { ...activeDownloads.value };
+    delete next[assetId];
+    activeDownloads.value = next;
+    await loadDownloadCatalog().catch(() => undefined);
   }
 
   async function importLocalAssetWithStatus(
@@ -830,6 +962,7 @@ export const useConfigStore = defineStore('config', () => {
     cacheStats,
     downloadCatalog,
     activeDownloads,
+    activeWhisperModelDownloads,
     networkRegion,
     hardwareProfile,
     testingProviderIds,
@@ -881,6 +1014,9 @@ export const useConfigStore = defineStore('config', () => {
     loadDownloadCatalog,
     startAssetDownload,
     pauseAssetDownload,
+    cancelAssetDownload,
+    clearFailedDownloads,
+    testNetworkConnectivity,
     importLocalAssetWithStatus,
     loadSystemFonts,
     refreshCacheStats,

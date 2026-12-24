@@ -1,8 +1,8 @@
 use mini_sub_core::{
-    migrate_legacy_asr_settings_if_needed, AppDatabase, CoreResult, EncoderProbeResult,
-    EventSink, FileSecretStore, HardwareProfileDto, JobScheduler, SecretStore, TaskCacheStore,
+    migrate_legacy_asr_settings_if_needed, AppDatabase, CoreResult, EncoderProbeResult, EventSink,
+    FileSecretStore, HardwareProfileDto, JobScheduler, SecretStore, TaskCacheStore,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,8 @@ pub struct AppState {
     tray_sleep_active: Arc<AtomicBool>,
     /// Cancellation handles for in-flight asset downloads, keyed by `asset_id`.
     pub active_downloads: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Asset ids whose cancellation requested deleting `.part` (Cancel vs Pause).
+    pub discarded_downloads: Arc<Mutex<HashSet<String>>>,
     /// One-shot, cached network-region probe result; never blocks cold start twice.
     pub detected_region: Arc<tokio::sync::OnceCell<NetworkRegionDto>>,
     /// One-shot hardware capability probe backing the model recommendation banner.
@@ -86,6 +88,7 @@ impl AppState {
             scheduler,
             tray_sleep_active: Arc::new(AtomicBool::new(false)),
             active_downloads: Arc::new(Mutex::new(HashMap::new())),
+            discarded_downloads: Arc::new(Mutex::new(HashSet::new())),
             detected_region: Arc::new(tokio::sync::OnceCell::new()),
             hardware_profile: Arc::new(tokio::sync::OnceCell::new()),
             ffmpeg_probe_cache: Arc::new(tokio::sync::Mutex::new(None)),
@@ -94,9 +97,27 @@ impl AppState {
 
     /// Registers a cancellation token for `asset_id`, replacing any stale handle.
     pub fn register_download(&self, asset_id: &str, token: CancellationToken) {
+        if let Ok(mut discarded) = self.discarded_downloads.lock() {
+            discarded.remove(asset_id);
+        }
         if let Ok(mut guard) = self.active_downloads.lock() {
             guard.insert(asset_id.to_string(), token);
         }
+    }
+
+    /// Marks `asset_id` so cancellation deletes its `.part` file instead of pausing.
+    pub fn mark_download_discarded(&self, asset_id: &str) {
+        if let Ok(mut discarded) = self.discarded_downloads.lock() {
+            discarded.insert(asset_id.to_string());
+        }
+    }
+
+    /// Consumes the discard flag for `asset_id`.
+    pub fn take_download_discarded(&self, asset_id: &str) -> bool {
+        self.discarded_downloads
+            .lock()
+            .map(|mut discarded| discarded.remove(asset_id))
+            .unwrap_or(false)
     }
 
     /// Cancels an in-flight download, keeping the `.part` file so a later run resumes it.
