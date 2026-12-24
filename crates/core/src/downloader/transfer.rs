@@ -17,6 +17,105 @@ const HASH_BUFFER_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Result of a lightweight HTTP `HEAD` connectivity check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadProbeResult {
+    pub host: String,
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub status_code: Option<u16>,
+    pub error: Option<String>,
+}
+
+/// Checks synchronously whether `path` exists and matches `expected_sha256`.
+pub fn file_sha256_matches_sync(path: &Path, expected_sha256: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; HASH_BUFFER_BYTES];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex.eq_ignore_ascii_case(expected_sha256.trim())
+}
+
+/// Sends a lightweight 5-second `HEAD` request to test reachability through an optional proxy.
+pub async fn probe_url_head(url: &str, proxy: Option<&str>) -> HeadProbeResult {
+    let clean_proxy = proxy.map(str::trim).filter(|s| !s.is_empty());
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .unwrap_or_else(|| url.to_string());
+
+    let mut builder = Client::builder().timeout(Duration::from_secs(5));
+    if let Some(proxy_raw) = clean_proxy {
+        match Proxy::all(proxy_raw) {
+            Ok(p) => builder = builder.proxy(p),
+            Err(err) => {
+                return HeadProbeResult {
+                    host,
+                    reachable: false,
+                    latency_ms: None,
+                    status_code: None,
+                    error: Some(sanitize_secret_text(&format!("invalid proxy url: {err}"))),
+                };
+            }
+        }
+    }
+    let client = match builder.build() {
+        Ok(c) => c,
+        Err(err) => {
+            return HeadProbeResult {
+                host,
+                reachable: false,
+                latency_ms: None,
+                status_code: None,
+                error: Some(sanitize_secret_text(&format!("http client init failed: {err}"))),
+            };
+        }
+    };
+
+    let start = std::time::Instant::now();
+    match client.head(url).send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let reachable = resp.status().is_success()
+                || resp.status().is_redirection()
+                || code == 403
+                || code == 405;
+            HeadProbeResult {
+                host,
+                reachable,
+                latency_ms: Some(start.elapsed().as_millis() as u64),
+                status_code: Some(code),
+                error: if reachable {
+                    None
+                } else {
+                    Some(format!("HTTP {code}"))
+                },
+            }
+        }
+        Err(err) => HeadProbeResult {
+            host,
+            reachable: false,
+            latency_ms: None,
+            status_code: None,
+            error: Some(sanitize_download_error(&format_error_chain(&err), clean_proxy)),
+        },
+    }
+}
+
 /// Resumable, streaming HTTP downloader with SHA-256 verification and atomic commit.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResumableDownloader;

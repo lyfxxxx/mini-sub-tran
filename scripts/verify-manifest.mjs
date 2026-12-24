@@ -172,6 +172,21 @@ export function verifyManifestV2Fields(entry, entryName) {
       `Asset '${entryName}' has invalid slot '${String(entry.slot)}' (expected fast, balanced, or flagship)`,
     );
   }
+  if (entry.category !== undefined && entry.category !== 'general' && entry.category !== 'language_specific') {
+    errors.push(
+      `Asset '${entryName}' has invalid category '${String(entry.category)}' (expected general or language_specific)`,
+    );
+  }
+  if (entry.recommended_languages !== undefined) {
+    if (
+      !Array.isArray(entry.recommended_languages) ||
+      entry.recommended_languages.some((lang) => !nonEmptyTrimmed(lang))
+    ) {
+      errors.push(
+        `Asset '${entryName}' recommended_languages must be an array of non-empty strings`,
+      );
+    }
+  }
   for (const flag of ['featured', 'recommended', 'probe_candidate']) {
     if (entry[flag] !== undefined && typeof entry[flag] !== 'boolean') {
       errors.push(`Asset '${entryName}' ${flag} must be a boolean`);
@@ -217,11 +232,6 @@ export function verifyManifestV2Fields(entry, entryName) {
     // A v1 manifest carries no slot at all; only a partially-upgraded entry is suspicious.
     if (entry.slot !== undefined && !MANIFEST_SLOTS.has(entry.slot)) {
       errors.push(`Asset '${entryName}' whisper_model slot must be one of fast/balanced/flagship`);
-    }
-    if (entry.probe_candidate === true && entry.featured === false) {
-      errors.push(
-        `Asset '${entryName}' is a probe candidate but hidden (featured must not be false while it is the only probe)`,
-      );
     }
     if (entry.probe_candidate === true) {
       const size = entry.size_bytes;

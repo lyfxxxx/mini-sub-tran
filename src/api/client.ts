@@ -14,6 +14,8 @@ import {
   type DownloadableAssetDto,
   type DownloadAssetRequest,
   type DownloadProgressEvent,
+  type NetworkConnectivityRequest,
+  type NetworkConnectivityResultDto,
   type EngineStatusDto,
   type ExchangeRatesSnapshot,
   type GgmlHeaderInfo,
@@ -145,6 +147,8 @@ export interface ApiClient {
   refreshRemoteManifest(force: boolean): Promise<DownloadableAssetDto[]>;
   downloadAsset(request: DownloadAssetRequest): Promise<string>;
   pauseAssetDownload(assetId: string): Promise<boolean>;
+  cancelAssetDownload(assetId: string): Promise<boolean>;
+  testNetworkConnectivity(request: NetworkConnectivityRequest): Promise<NetworkConnectivityResultDto>;
   detectNetworkRegion(): Promise<NetworkRegionDto>;
   importLocalAsset(assetKind: string, sourcePath: string): Promise<ImportAssetResultDto>;
   /** Cached CPU/RAM/GPU probe backing the model recommendation banner. */
@@ -252,6 +256,8 @@ export function createTauriApiClient(): ApiClient {
       unwrapResult(await commands.refreshRemoteManifest(force)),
     downloadAsset: async (request) => unwrapResult(await commands.downloadAsset(request)),
     pauseAssetDownload: async (assetId) => unwrapResult(await commands.pauseAssetDownload(assetId)),
+    cancelAssetDownload: async (assetId) => unwrapResult(await commands.cancelAssetDownload(assetId)),
+    testNetworkConnectivity: async (request) => unwrapResult(await commands.testNetworkConnectivity(request)),
     detectNetworkRegion: async () => unwrapResult(await commands.detectNetworkRegion()),
     importLocalAsset: async (assetKind, sourcePath) =>
       unwrapResult(await commands.importLocalAsset(assetKind, sourcePath)),
@@ -354,6 +360,8 @@ export const apiClient: ApiClient = {
   refreshRemoteManifest: (force) => ensureClient().refreshRemoteManifest(force),
   downloadAsset: (request) => ensureClient().downloadAsset(request),
   pauseAssetDownload: (assetId) => ensureClient().pauseAssetDownload(assetId),
+  cancelAssetDownload: (assetId) => ensureClient().cancelAssetDownload(assetId),
+  testNetworkConnectivity: (request) => ensureClient().testNetworkConnectivity(request),
   detectNetworkRegion: () => ensureClient().detectNetworkRegion(),
   importLocalAsset: (assetKind, sourcePath) =>
     ensureClient().importLocalAsset(assetKind, sourcePath),

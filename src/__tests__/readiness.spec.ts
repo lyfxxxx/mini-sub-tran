@@ -94,6 +94,7 @@ function engines(overrides: Partial<EngineStatusDto> = {}): EngineStatusDto {
     dedicated_probe_path: '/assets/probe/ggml-base-q5_1.bin',
     effective_whisper_cli_dir: '/assets/whisper',
     effective_model_download_dir: '/assets/models',
+    effective_probe_download_dir: '/assets/models/probe',
     whisper_cli_version: '1.7.4',
     ...overrides,
   } as EngineStatusDto;
@@ -268,20 +269,27 @@ describe('readiness state machine (5+1)', () => {
     ).toMatchObject({ status: 'degraded', reason: 'cliMissing' });
   });
 
-  it('reuses an official model as the AUTO probe and only falls back to the dedicated probe', () => {
-    const reuse = getProbeStatus(settings(), engines());
-    expect(reuse).toMatchObject({ available: true, reuseModelId: 'local-base' });
+  it('locks the AUTO probe strictly to the dedicated probe model', () => {
+    const withPoolBase = getProbeStatus(
+      settings(),
+      engines({ dedicated_probe_available: false, dedicated_probe_path: null }),
+    );
+    expect(withPoolBase).toMatchObject({
+      available: false,
+      reuseModelId: null,
+      dedicatedPath: null,
+    });
 
-    const withoutOfficial = settings({ configured_local_models: [LOCAL_MEDIUM] });
-    expect(getProbeStatus(withoutOfficial, engines())).toMatchObject({
+    const withDedicated = getProbeStatus(settings({ configured_local_models: [LOCAL_MEDIUM] }), engines());
+    expect(withDedicated).toMatchObject({
       available: true,
       reuseModelId: null,
       dedicatedPath: '/assets/probe/ggml-base-q5_1.bin',
     });
 
     expect(
-      getProbeStatus(withoutOfficial, engines({ dedicated_probe_available: false })),
-    ).toMatchObject({ available: false });
+      getProbeStatus(settings({ configured_local_models: [LOCAL_MEDIUM] }), engines({ dedicated_probe_available: false })),
+    ).toMatchObject({ available: false, reuseModelId: null });
 
     expect(getProbeStatus(settings(), engines({ whisper_bin_available: false }))).toMatchObject({
       available: false,

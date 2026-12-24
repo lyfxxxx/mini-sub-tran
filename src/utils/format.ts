@@ -1,4 +1,5 @@
 import type {
+  ConfiguredLocalModel,
   Currency,
   CurrencyAmount,
   HardwareEncoder,
@@ -198,6 +199,64 @@ export function parseCueTimestamp(raw: string): number | null {
     return null;
   }
   return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
+}
+
+const GGML_FTYPE_LABELS: Record<number, string> = {
+  0: 'FP32',
+  1: 'FP16',
+  2: 'Q4_0',
+  3: 'Q4_1',
+  7: 'Q8_0',
+  8: 'Q5_0',
+  9: 'Q5_1',
+  10: 'Q2_K',
+  11: 'Q3_K',
+  12: 'Q4_K',
+  13: 'Q5_K',
+  14: 'Q6_K',
+};
+
+/**
+ * Normalizes GGML quantization strings, converting legacy version-encoded values
+ * like `GGML (ftype 2008)` into `Q5_0`.
+ */
+export function formatQuantizationLabel(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) {
+    return '';
+  }
+  const match = /^GGML\s*\(ftype\s+(\d+)\)$/i.exec(trimmed);
+  if (!match) {
+    return trimmed;
+  }
+  const parsed = Number.parseInt(match[1], 10);
+  const normalized = parsed >= 1000 ? parsed % 1000 : parsed;
+  return GGML_FTYPE_LABELS[normalized] ?? trimmed;
+}
+
+/** Returns `true` only when `official_tier` adds new info beyond `display_name`. */
+export function shouldShowOfficialTier(model: Pick<ConfiguredLocalModel, 'display_name' | 'official_tier'>): boolean {
+  const tier = (model.official_tier ?? '').trim();
+  if (!tier) {
+    return false;
+  }
+  return tier.toLowerCase() !== model.display_name.trim().toLowerCase();
+}
+
+/** Builds a deduplicated dropdown option label for a configured local model. */
+export function formatLocalModelOptionLabel(
+  model: Pick<ConfiguredLocalModel, 'display_name' | 'quantization' | 'size_bytes'>,
+  localLabel: string,
+): string {
+  const details = [localLabel];
+  const quant = formatQuantizationLabel(model.quantization);
+  if (quant) {
+    details.push(quant);
+  }
+  if (model.size_bytes > 0) {
+    details.push(formatBytes(model.size_bytes));
+  }
+  return `${model.display_name}（${details.join(' · ')}）`;
 }
 
 export function formatBytes(bytes: number): string {

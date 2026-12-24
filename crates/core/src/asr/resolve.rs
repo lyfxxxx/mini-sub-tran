@@ -178,6 +178,14 @@ pub fn effective_models_dir(settings: &AppSettings, assets_dir: &Path) -> PathBu
         .unwrap_or_else(|| assets_dir.join("models"))
 }
 
+/// Effective download directory for the dedicated AUTO language-probe model.
+///
+/// Defaults to `{effective_models_dir}/probe` when no explicit override is configured.
+pub fn effective_probe_dir(settings: &AppSettings, assets_dir: &Path) -> PathBuf {
+    non_empty_path(settings.probe_download_dir.as_deref())
+        .unwrap_or_else(|| effective_models_dir(settings, assets_dir).join("probe"))
+}
+
 fn non_empty_path(raw: Option<&str>) -> Option<PathBuf> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())

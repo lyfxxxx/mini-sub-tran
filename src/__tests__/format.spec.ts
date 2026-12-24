@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { fileBasename, truncateMiddleFilename } from '@/utils/format';
+import {
+  fileBasename,
+  formatQuantizationLabel,
+  shouldShowOfficialTier,
+  truncateMiddleFilename,
+} from '@/utils/format';
 
 describe('truncateMiddleFilename (UX-08)', () => {
   it('keeps short filenames untouched', () => {
@@ -50,5 +55,26 @@ describe('truncateMiddleFilename (UX-08)', () => {
     expect(display.endsWith('.mp4')).toBe(true);
     expect(display).toContain('EP12');
     expect(display.length).toBeLessThanOrEqual(32);
+  });
+});
+
+describe('formatQuantizationLabel & shouldShowOfficialTier', () => {
+  it('normalizes version-encoded GGML ftypes to readable quantization names', () => {
+    expect(formatQuantizationLabel('GGML (ftype 2008)')).toBe('Q5_0');
+    expect(formatQuantizationLabel('GGML (ftype 2009)')).toBe('Q5_1');
+    expect(formatQuantizationLabel('GGML (ftype 2007)')).toBe('Q8_0');
+    expect(formatQuantizationLabel('Q5_0')).toBe('Q5_0');
+    expect(formatQuantizationLabel('GGML (ftype 2099)')).toBe('GGML (ftype 2099)');
+  });
+
+  it('hides official_tier when it duplicates display_name', () => {
+    expect(
+      shouldShowOfficialTier({ display_name: 'large-v3-turbo', official_tier: 'large-v3-turbo' }),
+    ).toBe(false);
+    expect(
+      shouldShowOfficialTier({ display_name: 'Large v3 Turbo', official_tier: 'large-v3-turbo' }),
+    ).toBe(true);
+    expect(shouldShowOfficialTier({ display_name: 'medium', official_tier: 'medium' })).toBe(false);
+    expect(shouldShowOfficialTier({ display_name: 'Kotoba', official_tier: null })).toBe(false);
   });
 });

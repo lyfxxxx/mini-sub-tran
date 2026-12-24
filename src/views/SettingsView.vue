@@ -3,7 +3,13 @@ import { computed, reactive, ref, watch } from 'vue';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import { Check, FolderOpen, HardDrive, Loader2, Minus, Plus, RefreshCw, Save, Trash2 } from 'lucide-vue-next';
 import { isMockRuntime } from '@/api/client';
-import type { AppSettings, Currency, ExportFormat, ThemeMode } from '@/bindings';
+import type {
+  AppSettings,
+  ConnectivityTargetResult,
+  Currency,
+  ExportFormat,
+  ThemeMode,
+} from '@/bindings';
 import AccordionPanel from '@/components/AccordionPanel.vue';
 import TargetLanguageSelector from '@/components/TargetLanguageSelector.vue';
 import NumericTick from '@/components/NumericTick.vue';
@@ -82,6 +88,9 @@ const draft = reactive({
   default_export_dir: configStore.settings.default_export_dir ?? '',
   default_export_format: configStore.settings.default_export_format as ExportFormat,
   cloud_concurrency: configStore.settings.cloud_concurrency,
+  proxy_url: configStore.settings.proxy_url ?? '',
+  hf_mirror_base: configStore.settings.hf_mirror_base ?? '',
+  github_mirror_prefix: configStore.settings.github_mirror_prefix ?? '',
   display_currency: (configStore.settings.display_currency ?? '') as '' | Currency,
   use_manual_exchange_rates: Boolean(configStore.settings.use_manual_exchange_rates),
   manual_exchange_rates: buildManualRatesMap(configStore.settings),
@@ -93,6 +102,9 @@ const saving = ref(false);
 const clearingCache = ref(false);
 const savedToast = ref(false);
 const rateRefreshNotice = ref<string | null>(null);
+const testingNetwork = ref(false);
+const networkTestResults = ref<ConnectivityTargetResult[]>([]);
+const networkTestError = ref<string | null>(null);
 let activeSavePromise: Promise<void> | null = null;
 let pendingFlush = false;
 let pendingToast = false;
@@ -207,6 +219,12 @@ const hasUnsavedChanges = computed(() => {
   const saved = configStore.settings;
   const draftExportDir = draft.default_export_dir.trim() || null;
   const savedExportDir = (saved.default_export_dir ?? '').trim() || null;
+  const draftProxy = draft.proxy_url.trim() || null;
+  const savedProxy = (saved.proxy_url ?? '').trim() || null;
+  const draftHfMirror = draft.hf_mirror_base.trim() || null;
+  const savedHfMirror = (saved.hf_mirror_base ?? '').trim() || null;
+  const draftGhMirror = draft.github_mirror_prefix.trim() || null;
+  const savedGhMirror = (saved.github_mirror_prefix ?? '').trim() || null;
   const draftConcurrency = Math.max(1, Number(draft.cloud_concurrency) || 1);
   const draftDisplayCurrency = draft.display_currency || null;
   const savedDisplayCurrency = saved.display_currency ?? null;
@@ -217,6 +235,9 @@ const hasUnsavedChanges = computed(() => {
   return (
     draft.default_target_language.trim() !== saved.default_target_language ||
     draftExportDir !== savedExportDir ||
+    draftProxy !== savedProxy ||
+    draftHfMirror !== savedHfMirror ||
+    draftGhMirror !== savedGhMirror ||
     draft.default_export_format !== saved.default_export_format ||
     draftConcurrency !== saved.cloud_concurrency ||
     draftDisplayCurrency !== savedDisplayCurrency ||
@@ -236,6 +257,9 @@ function hydrateDraftFromSettings(s: AppSettings): void {
   draft.default_export_dir = s.default_export_dir ?? '';
   draft.default_export_format = s.default_export_format;
   draft.cloud_concurrency = s.cloud_concurrency;
+  draft.proxy_url = s.proxy_url ?? '';
+  draft.hf_mirror_base = s.hf_mirror_base ?? '';
+  draft.github_mirror_prefix = s.github_mirror_prefix ?? '';
   draft.display_currency = (s.display_currency ?? '') as '' | Currency;
   draft.use_manual_exchange_rates = Boolean(s.use_manual_exchange_rates);
   draft.manual_exchange_rates = buildManualRatesMap(s);
@@ -281,6 +305,9 @@ async function persistSettings(showToast = false): Promise<void> {
           default_export_dir: draft.default_export_dir.trim() || null,
           default_export_format: draft.default_export_format,
           cloud_concurrency: Math.max(1, draft.cloud_concurrency || 1),
+          proxy_url: draft.proxy_url.trim() || null,
+          hf_mirror_base: draft.hf_mirror_base.trim() || null,
+          github_mirror_prefix: draft.github_mirror_prefix.trim() || null,
           display_currency: draft.display_currency || null,
           use_manual_exchange_rates: draft.use_manual_exchange_rates,
           manual_exchange_rates: manualPayload,
@@ -345,6 +372,36 @@ function onCustomHexInput(event: Event): void {
 
 function selectExportFormat(format: ExportFormat): void {
   draft.default_export_format = format;
+}
+
+function resetNetworkDraft(): void {
+  draft.proxy_url = '';
+  draft.hf_mirror_base = '';
+  draft.github_mirror_prefix = '';
+  networkTestResults.value = [];
+  networkTestError.value = null;
+}
+
+async function runSettingsNetworkTest(): Promise<void> {
+  if (testingNetwork.value) {
+    return;
+  }
+  testingNetwork.value = true;
+  networkTestError.value = null;
+  networkTestResults.value = [];
+  try {
+    const res = await configStore.testNetworkConnectivity({
+      proxy_url: draft.proxy_url.trim() || null,
+      hf_mirror_base: draft.hf_mirror_base.trim() || null,
+      github_mirror_prefix: draft.github_mirror_prefix.trim() || null,
+      include_github: true,
+    });
+    networkTestResults.value = res.results;
+  } catch (err) {
+    networkTestError.value = String(err);
+  } finally {
+    testingNetwork.value = false;
+  }
 }
 
 function stepConcurrency(delta: -1 | 1): void {
@@ -845,6 +902,139 @@ async function clearAllCache(): Promise<void> {
                   </div>
                 </div>
               </AccordionPanel>
+            </div>
+          </div>
+        </section>
+
+        <!-- Unit card 3b: network & download channels -->
+        <section data-testid="settings-network-section" class="clarity-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-border-soft flex items-center justify-between gap-3">
+            <h2 class="text-sm font-semibold text-ink min-w-0 truncate">{{ t('settings.networkSection') }}</h2>
+            <span class="text-xs px-2 py-0.5 rounded-full bg-surface-muted text-ink-secondary shrink-0">
+              {{ t('settings.manualSaveBadge') }}
+            </span>
+          </div>
+
+          <div class="divide-y divide-border-soft">
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch]">
+                <div class="text-sm font-medium text-ink">{{ t('models.proxyUrl') }}</div>
+                <div class="text-xs text-ink-muted mt-0.5">{{ t('settings.networkHint') }}</div>
+              </div>
+              <div class="sm:w-[300px] shrink-0">
+                <input
+                  v-model="draft.proxy_url"
+                  data-testid="settings-proxy-url-input"
+                  type="text"
+                  placeholder="http://127.0.0.1:7890"
+                  :aria-label="t('models.proxyUrl')"
+                  class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-xs text-ink font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                />
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch] flex items-center gap-2 flex-wrap">
+                <span class="text-sm font-medium text-ink">{{ t('models.hfMirror') }}</span>
+                <button
+                  type="button"
+                  data-testid="settings-fill-hf-mirror"
+                  class="text-xs font-medium text-accent-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded"
+                  @click="draft.hf_mirror_base = 'https://hf-mirror.com'"
+                >
+                  {{ t('models.downloadChannel.fillHfMirror') }}
+                </button>
+              </div>
+              <div class="sm:w-[300px] shrink-0">
+                <input
+                  v-model="draft.hf_mirror_base"
+                  data-testid="settings-hf-mirror-input"
+                  type="text"
+                  placeholder="https://hf-mirror.com"
+                  :aria-label="t('models.hfMirror')"
+                  class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-xs text-ink font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                />
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
+              <div class="min-w-0 max-w-[65ch] flex items-center gap-2 flex-wrap">
+                <span class="text-sm font-medium text-ink">{{ t('models.githubMirror') }}</span>
+                <button
+                  type="button"
+                  data-testid="settings-fill-gh-mirror"
+                  class="text-xs font-medium text-accent-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded"
+                  @click="draft.github_mirror_prefix = 'https://ghfast.top/'"
+                >
+                  {{ t('models.downloadChannel.fillGhMirror') }}
+                </button>
+              </div>
+              <div class="sm:w-[300px] shrink-0">
+                <input
+                  v-model="draft.github_mirror_prefix"
+                  data-testid="settings-gh-mirror-input"
+                  type="text"
+                  placeholder="https://ghfast.top/"
+                  :aria-label="t('models.githubMirror')"
+                  class="w-full rounded-[10px] border border-hairline bg-input-bg px-3 py-2 text-xs text-ink font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                />
+              </div>
+            </div>
+
+            <div class="px-5 py-3.5 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs text-ink-muted">{{ t('models.downloadChannel.testHint') }}</span>
+                <div class="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="settings-reset-network-btn"
+                    class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="resetNetworkDraft"
+                  >
+                    {{ t('models.downloadChannel.resetDirect') }}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="settings-test-network-btn"
+                    :disabled="testingNetwork"
+                    class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="runSettingsNetworkTest"
+                  >
+                    <Loader2 v-if="testingNetwork" class="w-3.5 h-3.5 animate-spin" />
+                    <span>{{ testingNetwork ? t('models.downloadChannel.testingBtn') : t('models.downloadChannel.testBtn') }}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div
+                v-if="networkTestResults.length > 0 || networkTestError"
+                data-testid="settings-network-test-results"
+                class="rounded-[10px] border border-hairline bg-surface-muted px-3 py-2.5 space-y-1.5 text-xs"
+              >
+                <p v-if="networkTestError" class="text-rose-700 dark:text-rose-300">{{ networkTestError }}</p>
+                <div
+                  v-for="item in networkTestResults"
+                  :key="item.target"
+                  class="flex flex-wrap items-center justify-between gap-2"
+                  :class="item.reachable ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'"
+                >
+                  <span class="inline-flex items-center gap-1.5">
+                    <span
+                      class="w-2 h-2 rounded-full shrink-0"
+                      :class="item.reachable ? 'bg-emerald-500' : 'bg-rose-500'"
+                      aria-hidden="true"
+                    />
+                    <span>{{ item.target === 'huggingface' ? 'Hugging Face' : 'GitHub' }} ({{ item.host }})</span>
+                  </span>
+                  <span class="tabular-nums">
+                    {{
+                      item.reachable
+                        ? t('models.downloadChannel.reachableMs', { ms: item.latency_ms ?? 0 })
+                        : item.error || t('models.downloadChannel.unreachable')
+                    }}
+                  </span>
+                </div>
+              </div>
             </div>
           </div>
         </section>

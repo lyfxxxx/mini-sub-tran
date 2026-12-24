@@ -407,6 +407,28 @@ async pauseAssetDownload(assetId: string) : Promise<Result<boolean, CoreErrorPay
 }
 },
 /**
+ * Cancels an in-flight (or paused) download and deletes its `.part` residue file.
+ */
+async cancelAssetDownload(assetId: string) : Promise<Result<boolean, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("cancel_asset_download", { assetId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Probes Hugging Face (and optionally GitHub) with a 5-second HEAD request using draft proxy/mirror settings.
+ */
+async testNetworkConnectivity(request: NetworkConnectivityRequest) : Promise<Result<NetworkConnectivityResultDto, CoreErrorPayload>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("test_network_connectivity", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Silently probes the network region once and caches the result for the whole session.
  */
 async detectNetworkRegion() : Promise<Result<NetworkRegionDto, CoreErrorPayload>> {
@@ -639,6 +661,10 @@ whisper_cli_download_dir?: string | null;
  */
 model_download_dir?: string | null; 
 /**
+ * Optional download directory for the dedicated AUTO probe; empty means `{effective_models_dir}/probe`.
+ */
+probe_download_dir?: string | null; 
+/**
  * Dedicated AUTO language-probe model. Never mirrored into `configured_local_models`.
  */
 dedicated_probe_model_path?: string | null; 
@@ -775,6 +801,10 @@ export type CacheStatsDto = { total_bytes: number; cache_dir: string; task_count
  */
 export type ConfiguredLocalModel = { id: string; display_name: string; file_name: string; path: string; size_bytes: number; source: LocalModelSource; quantization: string; arch: WhisperModelArch; official_tier?: string | null }
 /**
+ * Result of probing one download host (Hugging Face or GitHub) with the user's draft proxy/mirror.
+ */
+export type ConnectivityTargetResult = { target: string; host: string; reachable: boolean; latency_ms: number | null; status_code: number | null; error: string | null }
+/**
  * Structured wire representation of `CoreError` for frontend i18n rendering.
  */
 export type CoreErrorPayload = { error_code: string; params: Partial<{ [key in string]: string }> }
@@ -828,7 +858,7 @@ export type DownloadAssetRequest = { asset_id: string; kind?: AssetKind | null; 
 /**
  * Lifecycle stage of a resumable asset download.
  */
-export type DownloadPhase = "downloading" | "verifying" | "extracting" | "completed" | "paused" | "failed"
+export type DownloadPhase = "downloading" | "verifying" | "extracting" | "completed" | "paused" | "cancelled" | "failed"
 /**
  * Resumable asset download progress notification.
  */
@@ -848,7 +878,7 @@ partial_bytes: number;
 /**
  * Manifest v2 recommendation bucket (`fast` / `balanced` / `flagship`); `None` for engines.
  */
-slot: string | null; featured: boolean; params_label: string | null; min_whisper_cli_version: string | null; probe_candidate: boolean; display_titles: Partial<{ [key in string]: string }>; descriptions: Partial<{ [key in string]: string }> }
+slot: string | null; featured: boolean; params_label: string | null; min_whisper_cli_version: string | null; probe_candidate: boolean; category?: string | null; recommended_languages?: string[]; display_titles: Partial<{ [key in string]: string }>; descriptions: Partial<{ [key in string]: string }> }
 /**
  * Duration outside the configured readable bounds (`< min_ms` or `> max_ms`).
  */
@@ -870,7 +900,7 @@ export type EngineStatusDto = { ffmpeg_available: boolean; ffmpeg_path: string |
  * 
  * Kept out of the persisted settings so a stale `true` can never survive a file deletion.
  */
-local_model_file_exists: Partial<{ [key in string]: boolean }>; dedicated_probe_available: boolean; dedicated_probe_path: string | null; effective_whisper_cli_dir: string; effective_model_download_dir: string; whisper_cli_version: string | null }
+local_model_file_exists: Partial<{ [key in string]: boolean }>; dedicated_probe_available: boolean; dedicated_probe_path: string | null; effective_whisper_cli_dir: string; effective_model_download_dir: string; effective_probe_download_dir: string; whisper_cli_version: string | null }
 /**
  * Cached USD-based exchange rates used for display conversion.
  * 
@@ -984,6 +1014,14 @@ export type MediaProbe = { path: string; format_name: string; duration_ms: numbe
  * Optional unit prices per 1M tokens for an LLM model.
  */
 export type ModelPricing = { input_per_million: number; cached_input_per_million: number | null; output_per_million: number; currency: Currency }
+/**
+ * Request payload for checking mirror/proxy connectivity without persisting settings.
+ */
+export type NetworkConnectivityRequest = { github_mirror_prefix?: string | null; hf_mirror_base?: string | null; proxy_url?: string | null; include_github?: boolean }
+/**
+ * Aggregated connectivity probe results.
+ */
+export type NetworkConnectivityResultDto = { results: ConnectivityTargetResult[] }
 /**
  * Coarse network region that decides which mirror presets are suggested.
  */

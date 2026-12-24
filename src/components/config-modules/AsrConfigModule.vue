@@ -1,19 +1,23 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import {
+  Check,
   CheckCircle2,
+  ChevronRight,
+  Copy,
   Download,
   FolderOpen,
-  HardDrive,
   Loader2,
   Plus,
   RefreshCw,
   Trash2,
 } from 'lucide-vue-next';
 import { CoreClientError } from '@/api/client';
-import type { AsrProviderDto, ConfiguredLocalModel, Currency } from '@/bindings';
+import type { AsrProviderDto, ConfiguredLocalModel, Currency, DownloadableAssetDto } from '@/bindings';
 import AccordionPanel from '@/components/AccordionPanel.vue';
 import SegmentedControl from '@/components/SegmentedControl.vue';
+import ToastBanner from '@/components/ToastBanner.vue';
+import DownloadChannelBar from '@/components/config-modules/DownloadChannelBar.vue';
 import CloudAsrEditorModal from '@/components/config-modules/asr-modals/CloudAsrEditorModal.vue';
 import DeleteConfiguredModelModal from '@/components/config-modules/asr-modals/DeleteConfiguredModelModal.vue';
 import DownloadWhisperModelsModal from '@/components/config-modules/asr-modals/DownloadWhisperModelsModal.vue';
@@ -21,10 +25,14 @@ import ImportLocalModelModal from '@/components/config-modules/asr-modals/Import
 import StorageDirModal from '@/components/config-modules/asr-modals/StorageDirModal.vue';
 import EngineImportModal from '@/components/config-modules/EngineImportModal.vue';
 import { useI18n } from '@/composables/useI18n';
-import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { ALL_CURRENCIES } from '@/utils/currency';
-import { formatBytes } from '@/utils/format';
+import {
+  formatBytes,
+  formatLocalModelOptionLabel,
+  formatQuantizationLabel,
+  shouldShowOfficialTier,
+} from '@/utils/format';
 import {
   autoPreDetectEnabled,
   fallbackModelRef,
@@ -34,29 +42,55 @@ import {
   getRuleHealth,
   languageRoutes,
   localModels,
-  normalizeRouteLangKey,
   parseModelRef,
   READINESS_STATUS_TONE,
 } from '@/utils/readiness';
 
-const props = withDefaults(defineProps<{ host?: 'wizard' | 'workbench' }>(), {
-  host: 'workbench',
-});
+const props = withDefaults(
+  defineProps<{
+    host?: 'wizard' | 'workbench';
+    openDownloadModalSignal?: number;
+  }>(),
+  {
+    host: 'workbench',
+    openDownloadModalSignal: 0,
+  },
+);
 
-const { t, translateCoreError } = useI18n();
-const appStore = useAppStore();
+const MAINSTREAM_RULE_LANGS = [
+  'zh',
+  'en',
+  'ja',
+  'ko',
+  'fr',
+  'de',
+  'es',
+  'ru',
+  'pt',
+  'it',
+  'yue',
+] as const;
+
+const { t, translateCoreError, currentLocale } = useI18n();
 const configStore = useConfigStore();
 
 const actionError = ref<string | null>(null);
 const modelFilter = ref<'all' | 'local' | 'cloud'>('all');
 const wizardBranch = ref<'local' | 'cloud'>(configStore.settings.active_asr_mode === 'cloud' ? 'cloud' : 'local');
 const wizardVisibleModels = ref(6);
-const ruleHelpOpen = ref(false);
 const deleteTarget = ref<string | null>(null);
+const engineDetailsOpen = ref(false);
+const copiedCliPath = ref(false);
+const selectedNewRuleLang = ref<string>('ja');
+const probeError = ref<string | null>(null);
+const probeChannelOpen = ref(false);
+const backgroundNotice = ref<string | null>(null);
+
+let copiedTimer: number | undefined;
 
 const downloadModalOpen = ref(false);
 const storageModalOpen = ref(false);
-const storageTarget = ref<'model' | 'cli'>('model');
+const storageTarget = ref<'model' | 'cli' | 'probe'>('model');
 const importModelOpen = ref(false);
 const cloudEditorOpen = ref(false);
 const cloudEditorId = ref<string | null>(null);
@@ -104,6 +138,44 @@ const ruleHealth = computed(() =>
   ),
 );
 const whisperBinReady = computed(() => Boolean(engineStatus.value?.whisper_bin_available));
+const probeInteractive = computed(() => whisperBinReady.value && probe.value.available);
+
+const probeCandidate = computed(() =>
+  configStore.downloadCatalog
+    .filter((item) => item.kind === 'whisper_model' && item.probe_candidate)
+    .sort((a, b) => a.size_bytes - b.size_bytes)[0] ?? null,
+);
+const probeAssetKey = computed(() =>
+  probeCandidate.value ? `probe:${probeCandidate.value.id}` : 'probe:default',
+);
+const probeDownloadState = computed(() => configStore.activeDownloads[probeAssetKey.value] ?? null);
+const probeDownloading = computed(() => {
+  const phase = probeDownloadState.value?.phase;
+  return phase === 'downloading' || phase === 'verifying' || phase === 'extracting';
+});
+const probePaused = computed(() => probeDownloadState.value?.phase === 'paused');
+const probeFailed = computed(() => probeDownloadState.value?.phase === 'failed');
+const probePercent = computed(() => {
+  const state = probeDownloadState.value;
+  if (!state || state.totalBytes <= 0) {
+    return 0;
+  }
+  return Math.min(100, Math.round((state.downloadedBytes / state.totalBytes) * 100));
+});
+
+const availableNewRuleLangs = computed(() =>
+  MAINSTREAM_RULE_LANGS.filter((lang) => !routes.value[lang]),
+);
+
+watch(
+  availableNewRuleLangs,
+  (list) => {
+    if (list.length > 0 && !list.includes(selectedNewRuleLang.value as (typeof MAINSTREAM_RULE_LANGS)[number])) {
+      selectedNewRuleLang.value = list[0];
+    }
+  },
+  { immediate: true },
+);
 
 const filterOptions = computed(() => [
   { id: 'all', label: t('asr.filter.all'), testId: 'model-pool-filter-all' },
@@ -131,7 +203,7 @@ interface RefOption {
 const refOptions = computed<RefOption[]>(() => {
   const locals: RefOption[] = models.value.map((model) => ({
     value: `local:${model.id}`,
-    label: `${model.display_name}${model.official_tier ? ` · ${model.official_tier}` : ''}`,
+    label: formatLocalModelOptionLabel(model, t('asr.filter.local')),
     group: 'local',
     disabled: !whisperBinReady.value || engineStatus.value?.local_model_file_exists?.[model.id] === false,
   }));
@@ -146,11 +218,11 @@ const refOptions = computed<RefOption[]>(() => {
   return [...locals, ...clouds];
 });
 
-function labelForRef(ref: string | null): string {
-  if (!ref) {
+function labelForRef(refValue: string | null): string {
+  if (!refValue) {
     return t('asr.routing.fallbackUnset');
   }
-  return refOptions.value.find((option) => option.value === ref)?.label ?? ref;
+  return refOptions.value.find((option) => option.value === refValue)?.label ?? refValue;
 }
 
 const fallbackBoundLocalMissing = computed(() => {
@@ -166,6 +238,16 @@ const fallbackBoundLocalMissing = computed(() => {
     !whisperBinReady.value ||
     engineStatus.value?.local_model_file_exists?.[model.id] === false
   );
+});
+
+const fallbackTone = computed<'emerald' | 'amber' | 'rose'>(() => {
+  if (fallbackBoundLocalMissing.value) {
+    return 'rose';
+  }
+  if (!fallbackRef.value) {
+    return 'amber';
+  }
+  return 'emerald';
 });
 
 const visibleRows = computed(() => {
@@ -202,6 +284,25 @@ async function downloadWhisperCli(): Promise<void> {
   }
 }
 
+async function copyCliPath(): Promise<void> {
+  const path = engineStatus.value?.whisper_bin_path;
+  if (!path) {
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(path);
+    copiedCliPath.value = true;
+    if (copiedTimer) {
+      window.clearTimeout(copiedTimer);
+    }
+    copiedTimer = window.setTimeout(() => {
+      copiedCliPath.value = false;
+    }, 1800);
+  } catch {
+    copiedCliPath.value = false;
+  }
+}
+
 function reportError(err: unknown): void {
   actionError.value =
     err instanceof CoreClientError
@@ -223,6 +324,15 @@ function providerBindings(provider: AsrProviderDto) {
 
 function healthOf(lang: string) {
   return ruleHealth.value.find((item) => item.lang === lang);
+}
+
+function displayRuleLang(lang: string): string {
+  const key = `asr.routing.langs.${lang}`;
+  const translated = t(key);
+  if (translated !== key) {
+    return `${translated} (${lang})`;
+  }
+  return lang;
 }
 
 async function setBackend(next: string): Promise<void> {
@@ -262,17 +372,12 @@ async function toggleRoute(lang: string, enabled: boolean): Promise<void> {
   }
 }
 
-async function toggleLock(lang: string, locked: boolean): Promise<void> {
-  try {
-    await configStore.upsertAsrLanguageRoute(lang, { lock_detected_language: locked });
-  } catch (err) {
-    reportError(err);
-  }
-}
-
 async function addLanguageRule(): Promise<void> {
-  const candidates = ['zh', 'en', 'ja', 'ko', 'fr', 'de', 'es'];
-  const next = candidates.find((lang) => !routes.value[lang]);
+  const next = availableNewRuleLangs.value.includes(
+    selectedNewRuleLang.value as (typeof MAINSTREAM_RULE_LANGS)[number],
+  )
+    ? selectedNewRuleLang.value
+    : availableNewRuleLangs.value[0];
   if (!next) {
     return;
   }
@@ -298,6 +403,9 @@ async function removeRule(lang: string): Promise<void> {
 }
 
 async function toggleAutoPreDetect(enabled: boolean): Promise<void> {
+  if (!probeInteractive.value) {
+    return;
+  }
   try {
     await configStore.setAsrAutoPreDetect(enabled);
   } catch (err) {
@@ -306,11 +414,33 @@ async function toggleAutoPreDetect(enabled: boolean): Promise<void> {
 }
 
 async function downloadProbe(): Promise<void> {
+  probeError.value = null;
   try {
     await configStore.downloadDedicatedProbe();
+    probeChannelOpen.value = false;
   } catch (err) {
-    reportError(err);
+    const code = err instanceof CoreClientError ? err.errorCode : 'other';
+    if (code === 'cancelled') {
+      return;
+    }
+    probeError.value =
+      err instanceof CoreClientError
+        ? translateCoreError(err.payload)
+        : translateCoreError({ error_code: 'other', params: { detail: String(err) } });
   }
+}
+
+async function pauseProbe(): Promise<void> {
+  await configStore.pauseAssetDownload(probeAssetKey.value).catch((err) => {
+    probeError.value = String(err);
+  });
+}
+
+async function cancelProbe(): Promise<void> {
+  probeError.value = null;
+  await configStore.cancelAssetDownload(probeAssetKey.value).catch((err) => {
+    probeError.value = String(err);
+  });
 }
 
 async function deleteProbe(): Promise<void> {
@@ -332,7 +462,74 @@ async function reveal(path: string | null | undefined): Promise<void> {
   }
 }
 
-function openStorage(target: 'model' | 'cli'): void {
+const backgroundDownloads = computed(() => configStore.activeWhisperModelDownloads);
+const allBackgroundPaused = computed(
+  () =>
+    backgroundDownloads.value.length > 0 &&
+    backgroundDownloads.value.every((item) => item.phase === 'paused'),
+);
+
+watch(
+  () => props.openDownloadModalSignal,
+  (val) => {
+    if (val && val > 0) {
+      downloadModalOpen.value = true;
+    }
+  },
+);
+
+watch(
+  () => backgroundDownloads.value.length,
+  (len) => {
+    if (len === 0) {
+      backgroundNotice.value = null;
+    }
+  },
+);
+
+function bgModelTitle(entry: DownloadableAssetDto | null, fallbackId: string): string {
+  if (!entry) {
+    return fallbackId;
+  }
+  const key = currentLocale.value;
+  return (
+    entry.display_titles[key] ??
+    entry.display_titles[key.split('-')[0]] ??
+    entry.display_titles['en-US'] ??
+    entry.display_name ??
+    fallbackId
+  );
+}
+
+function handleDownloadModalClose(): void {
+  downloadModalOpen.value = false;
+  if (backgroundDownloads.value.length > 0) {
+    backgroundNotice.value = t('asr.backgroundDownloads.closedModalNotice');
+  }
+}
+
+async function pauseBackgroundDownload(assetId: string): Promise<void> {
+  await configStore.pauseAssetDownload(assetId).catch((err) => reportError(err));
+}
+
+async function resumeBackgroundDownload(assetId: string): Promise<void> {
+  try {
+    await configStore.startAssetDownload(assetId);
+    await Promise.all([
+      configStore.refreshEngineStatus(),
+      configStore.loadSettings(),
+      configStore.loadDownloadCatalog(),
+    ]);
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+async function cancelBackgroundDownload(assetId: string): Promise<void> {
+  await configStore.cancelAssetDownload(assetId).catch((err) => reportError(err));
+}
+
+function openStorage(target: 'model' | 'cli' | 'probe'): void {
   storageTarget.value = target;
   storageModalOpen.value = true;
 }
@@ -430,10 +627,9 @@ async function saveWizardCloud(): Promise<void> {
       proxy_url: wizardCloud.value.proxy.trim() ? wizardCloud.value.proxy.trim() : null,
       asr_fallback_model_ref: `cloud:${wizardCloud.value.id}`,
     });
-    // Promote a draft probe that covered exactly this payload: Step 3 unlocks without a re-test.
-    const probe = wizardCloudDraftProbe.value;
-    if (probe && probe.snapshot === wizardCloudSnapshot()) {
-      await configStore.confirmProviderVerified('asr', wizardCloud.value.id, probe.granularity);
+    const probeSnapshot = wizardCloudDraftProbe.value;
+    if (probeSnapshot && probeSnapshot.snapshot === wizardCloudSnapshot()) {
+      await configStore.confirmProviderVerified('asr', wizardCloud.value.id, probeSnapshot.granularity);
     }
     wizardCloudDraftProbe.value = null;
     wizardCloud.value.apiKey = '';
@@ -475,53 +671,74 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
 
     <!-- ============================ WORKBENCH ============================ -->
     <template v-if="host === 'workbench'">
-      <!-- Card 1: local engine + AUTO probe -->
-      <section data-testid="asr-card-engine" class="clarity-card p-4 space-y-3">
-        <header class="flex items-start justify-between gap-3">
-          <div class="min-w-0">
-            <h3 class="text-sm font-semibold text-ink">{{ t('asr.engine.title') }}</h3>
-            <p v-if="!whisperBinReady" class="text-xs text-ink-secondary mt-1 leading-relaxed">
+      <ToastBanner
+        data-testid="asr-background-download-toast"
+        :message="backgroundNotice"
+        tone="info"
+        @close="backgroundNotice = null"
+      />
+      <!-- Card 1: local inference engine (Scheme A: ready badge in header, download hidden when ready) -->
+      <section data-testid="asr-card-engine" class="clarity-card overflow-hidden">
+        <div class="p-4 space-y-3">
+          <header class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-2 min-w-0">
+              <h3 class="text-sm font-semibold text-ink">{{ t('asr.engine.title') }}</h3>
+              <span
+                v-if="whisperBinReady"
+                data-testid="whisper-cli-ready-badge"
+                class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-emerald-500/30 bg-emerald-500/12 text-xs font-medium text-emerald-700 dark:text-emerald-300"
+              >
+                <span class="w-2 h-2 rounded-full bg-emerald-500" aria-hidden="true" />
+                <span>{{ t('asr.engine.readyBadge') }}</span>
+              </span>
+              <span
+                v-else
+                data-testid="whisper-cli-missing-badge"
+                class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-hairline bg-surface-muted text-xs font-medium text-ink-muted"
+              >
+                <span class="w-2 h-2 rounded-full bg-ink-muted" aria-hidden="true" />
+                <span>{{ t('asr.engine.notInstalled') }}</span>
+              </span>
+            </div>
+            <SegmentedControl
+              v-if="whisperBinReady"
+              :model-value="settings.local_asr.backend"
+              :options="backendOptions"
+              size="sm"
+              :aria-label="t('asr.engine.backendLabel')"
+              data-testid="whisper-backend-select"
+              @update:model-value="setBackend"
+            />
+          </header>
+
+          <div class="rounded-[10px] border border-hairline bg-surface-muted px-3.5 py-2.5 space-y-1">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span
+                  class="w-2 h-2 rounded-full shrink-0"
+                  :class="whisperBinReady ? 'bg-emerald-500' : 'bg-ink-muted'"
+                  aria-hidden="true"
+                />
+                <span class="text-sm font-semibold text-ink">whisper-cli</span>
+              </div>
+              <span
+                v-if="whisperBinReady && engineStatus?.whisper_cli_version"
+                data-testid="whisper-cli-version"
+                class="text-xs text-ink-muted tabular-nums"
+              >
+                v{{ engineStatus.whisper_cli_version }}
+              </span>
+            </div>
+            <p v-if="!whisperBinReady" class="text-xs text-ink-secondary leading-relaxed">
               {{ t('asr.engine.desc') }}
             </p>
           </div>
-          <SegmentedControl
-            v-if="whisperBinReady"
-            :model-value="settings.local_asr.backend"
-            :options="backendOptions"
-            size="sm"
-            :aria-label="t('asr.engine.backendLabel')"
-            data-testid="whisper-backend-select"
-            @update:model-value="setBackend"
-          />
-        </header>
 
-        <div class="flex flex-wrap items-center justify-between gap-2 py-2 border-t border-soft">
-          <div class="min-w-0 space-y-0.5">
-            <p class="text-xs font-medium text-ink">
-              whisper-cli
-              <span
-                v-if="!whisperBinReady"
-                data-testid="whisper-cli-missing-badge"
-                class="ml-1 px-1.5 py-0.5 rounded-[6px] border border-hairline bg-surface-muted text-ink-muted"
-              >
-                {{ t('asr.engine.notInstalled') }}
-              </span>
-            </p>
-            <p
-              data-testid="whisper-cli-path"
-              class="text-xs text-ink-muted font-mono break-all tabular-nums"
-            >
-              {{ engineStatus?.whisper_bin_path ?? t('asr.engine.pathUnset') }}
-            </p>
-            <p v-if="engineStatus?.whisper_cli_version" class="text-xs text-ink-muted tabular-nums">
-              {{ t('asr.engine.version', { version: engineStatus.whisper_cli_version }) }}
-            </p>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5">
+          <div v-if="!whisperBinReady" class="flex flex-wrap items-center gap-2">
             <button
               type="button"
               data-testid="download-whisper-cli-btn"
-              class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface-muted text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border border-hairline bg-surface-muted text-xs font-semibold text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="downloadWhisperCli"
             >
               <Download class="w-3.5 h-3.5" />
@@ -530,86 +747,108 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
             <button
               type="button"
               data-testid="import-whisper-cli-btn"
-              class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="cliImportOpen = true"
             >
               <FolderOpen class="w-3.5 h-3.5" />
               <span>{{ t('asr.engine.import') }}</span>
             </button>
-            <button
-              type="button"
-              data-testid="change-cli-dir-btn"
-              class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              @click="openStorage('cli')"
-            >
-              {{ t('asr.engine.changeDir') }}
-            </button>
-            <button
-              type="button"
-              data-testid="reveal-cli-dir-btn"
-              class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              @click="reveal(engineStatus?.whisper_bin_path ?? engineStatus?.effective_whisper_cli_dir)"
-            >
-              {{ t('asr.engine.openDir') }}
-            </button>
           </div>
         </div>
 
-        <div
-          data-testid="probe-status-row"
-          class="flex flex-wrap items-center justify-between gap-2 py-2 border-t border-soft"
-          :class="{ 'opacity-60': !whisperBinReady }"
-        >
-          <div class="min-w-0 space-y-0.5">
-            <p class="text-xs font-medium text-ink">{{ t('asr.probe.title') }}</p>
-            <p class="text-xs text-ink-muted leading-relaxed">
-              <template v-if="probe.blockedByMissingCli">
-                {{ t('asr.probe.blocked') }}
-              </template>
-              <template v-else-if="probe.reuseModelId">
-                {{ t('asr.probe.reuse', { model: probe.reuseModelId }) }}
-              </template>
-              <template v-else-if="probe.dedicatedPath">
-                {{ t('asr.probe.dedicatedReady') }}
-              </template>
-              <template v-else>
-                {{ t('asr.probe.missing') }}
-              </template>
-            </p>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5">
-            <button
-              v-if="!probe.available && !probe.reuseModelId"
-              type="button"
-              data-testid="download-probe-btn"
-              class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              :disabled="!whisperBinReady"
-              @click="downloadProbe"
-            >
-              {{ t('asr.probe.download') }}
-            </button>
-            <button
-              v-if="probe.dedicatedPath"
-              type="button"
-              data-testid="delete-probe-btn"
-              class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              @click="deleteProbe"
-            >
-              {{ t('asr.probe.delete') }}
-            </button>
-            <span class="text-xs text-ink-muted tabular-nums">
-              {{ probe.available ? t('asr.probe.ready') : t('asr.probe.optional') }}
+        <div class="border-t border-hairline">
+          <button
+            type="button"
+            data-testid="whisper-details-toggle"
+            :data-open="engineDetailsOpen ? 'true' : 'false'"
+            :aria-expanded="engineDetailsOpen"
+            class="w-full flex items-center justify-between gap-2 px-4 py-2.5 text-left hover:bg-hover-bg transition-[background-color] duration-[150ms] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+            @click="engineDetailsOpen = !engineDetailsOpen"
+          >
+            <span class="inline-flex items-center gap-2 text-xs font-semibold text-ink">
+              <ChevronRight class="w-3.5 h-3.5 text-ink-muted chevron-rotate shrink-0" />
+              <span>{{ t('asr.engine.detailsToggle') }}</span>
             </span>
-          </div>
+          </button>
+
+          <AccordionPanel :open="engineDetailsOpen">
+            <div class="px-4 pb-4 space-y-3">
+              <div class="rounded-[10px] bg-surface-muted px-3 divide-y divide-soft border border-hairline">
+                <div class="grid grid-cols-1 sm:grid-cols-[120px_minmax(0,1fr)_auto] items-center gap-2 py-2.5">
+                  <span class="text-xs font-medium text-ink-secondary">{{ t('asr.engine.pathLabel') }}</span>
+                  <span
+                    data-testid="whisper-cli-path"
+                    class="text-xs text-ink font-mono break-all tabular-nums"
+                  >
+                    {{ engineStatus?.whisper_bin_path ?? t('asr.engine.pathUnset') }}
+                  </span>
+                  <button
+                    v-if="engineStatus?.whisper_bin_path"
+                    type="button"
+                    data-testid="copy-whisper-cli-path-btn"
+                    class="inline-flex items-center gap-1 px-2 py-1 rounded-[7px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="copyCliPath"
+                  >
+                    <Check v-if="copiedCliPath" class="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                    <Copy v-else class="w-3 h-3" />
+                    <span>{{ copiedCliPath ? t('asr.engine.copied') : t('asr.engine.copyPath') }}</span>
+                  </button>
+                </div>
+                <div
+                  v-if="engineStatus?.whisper_cli_version"
+                  class="grid grid-cols-1 sm:grid-cols-[120px_minmax(0,1fr)] items-center gap-2 py-2.5"
+                >
+                  <span class="text-xs font-medium text-ink-secondary">{{ t('asr.engine.versionLabel') }}</span>
+                  <span class="text-xs text-ink tabular-nums">v{{ engineStatus.whisper_cli_version }}</span>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="reveal-cli-dir-btn"
+                  class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @click="reveal(engineStatus?.whisper_bin_path ?? engineStatus?.effective_whisper_cli_dir)"
+                >
+                  {{ t('asr.engine.openDir') }}
+                </button>
+                <button
+                  type="button"
+                  data-testid="change-cli-dir-btn"
+                  class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @click="openStorage('cli')"
+                >
+                  {{ t('asr.engine.changeDir') }}
+                </button>
+                <button
+                  v-if="whisperBinReady"
+                  type="button"
+                  data-testid="import-whisper-cli-btn"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @click="cliImportOpen = true"
+                >
+                  <FolderOpen class="w-3.5 h-3.5" />
+                  <span>{{ t('asr.engine.import') }}</span>
+                </button>
+                <button
+                  v-if="whisperBinReady"
+                  type="button"
+                  data-testid="redownload-whisper-cli-btn"
+                  class="sm:ml-auto px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  @click="downloadWhisperCli"
+                >
+                  {{ t('asr.engine.redownload') }}
+                </button>
+              </div>
+            </div>
+          </AccordionPanel>
         </div>
       </section>
 
       <!-- Card 2: explicit model pool -->
       <section data-testid="asr-card-models" class="clarity-card p-4 space-y-3">
-        <header class="flex flex-wrap items-start justify-between gap-2">
-          <div class="min-w-0">
-            <h3 class="text-sm font-semibold text-ink">{{ t('asr.models.title') }}</h3>
-          </div>
+        <header class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold text-ink">{{ t('asr.models.title') }}</h3>
           <div class="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
@@ -620,6 +859,18 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
             >
               <Download class="w-3.5 h-3.5" />
               <span>{{ t('asr.models.download') }}</span>
+              <span
+                v-if="backgroundDownloads.length > 0"
+                data-testid="open-download-models-badge"
+                class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full text-xs font-semibold tabular-nums"
+                :class="
+                  allBackgroundPaused
+                    ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                    : 'bg-accent-soft text-accent-text'
+                "
+              >
+                {{ backgroundDownloads.length }}
+              </span>
             </button>
             <button
               type="button"
@@ -650,6 +901,110 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
           </div>
         </header>
 
+        <div
+          v-if="backgroundDownloads.length > 0"
+          data-testid="asr-background-downloads-banner"
+          aria-live="polite"
+          class="rounded-[10px] border p-3 space-y-2"
+          :class="
+            allBackgroundPaused
+              ? 'border-amber-500/30 bg-amber-500/8'
+              : 'border-[var(--accent)]/30 bg-accent-soft/50'
+          "
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span class="inline-flex items-center gap-2 font-semibold text-ink">
+              <span
+                class="w-2 h-2 rounded-full shrink-0"
+                :class="allBackgroundPaused ? 'bg-amber-500' : 'bg-[var(--accent)] animate-status-pulse'"
+                aria-hidden="true"
+              />
+              <span>
+                {{
+                  allBackgroundPaused
+                    ? t('asr.backgroundDownloads.bannerPausedTitle', { count: backgroundDownloads.length })
+                    : t('asr.backgroundDownloads.bannerActiveTitle', { count: backgroundDownloads.length })
+                }}
+              </span>
+            </span>
+            <button
+              type="button"
+              data-testid="open-download-models-from-banner"
+              class="text-xs font-medium text-accent-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded"
+              @click="downloadModalOpen = true"
+            >
+              {{ t('asr.backgroundDownloads.openModalLink') }}
+            </button>
+          </div>
+
+          <div class="space-y-1.5">
+            <div
+              v-for="item in backgroundDownloads"
+              :key="item.assetId"
+              :data-testid="`asr-bg-download-row-${item.assetId}`"
+              class="rounded-[8px] border border-hairline bg-surface p-2.5 space-y-1.5"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span class="font-semibold text-ink truncate">{{ bgModelTitle(item.catalogEntry, item.assetId) }}</span>
+                  <span
+                    class="px-1.5 py-0.5 rounded-[6px] border text-xs font-medium"
+                    :class="
+                      item.phase === 'paused'
+                        ? 'border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                        : 'border-sky-500/30 bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                    "
+                  >
+                    {{
+                      item.phase === 'paused'
+                        ? t('asr.backgroundDownloads.statusPaused')
+                        : item.phase === 'verifying'
+                          ? t('asr.backgroundDownloads.statusVerifying')
+                          : t('asr.backgroundDownloads.statusDownloading')
+                    }}
+                  </span>
+                  <span class="tabular-nums text-ink-secondary">{{ item.percent }}%</span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    v-if="item.phase === 'paused'"
+                    type="button"
+                    :data-testid="`asr-bg-resume-${item.assetId}`"
+                    class="px-2 py-1 rounded-[7px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="resumeBackgroundDownload(item.assetId)"
+                  >
+                    {{ t('asr.probe.resumeBtn') }}
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    :data-testid="`asr-bg-pause-${item.assetId}`"
+                    class="px-2 py-1 rounded-[7px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="pauseBackgroundDownload(item.assetId)"
+                  >
+                    {{ t('asr.probe.pauseBtn') }}
+                  </button>
+                  <button
+                    type="button"
+                    :data-testid="`asr-bg-cancel-${item.assetId}`"
+                    class="px-2 py-1 rounded-[7px] border border-hairline bg-surface text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    @click="cancelBackgroundDownload(item.assetId)"
+                  >
+                    {{ item.phase === 'paused' ? t('asr.probe.cancelCleanBtn') : t('asr.probe.cancelBtn') }}
+                  </button>
+                </div>
+              </div>
+              <div class="h-1.5 rounded-full bg-hairline overflow-hidden">
+                <div
+                  class="progress-track-scale h-full"
+                  :class="item.phase === 'paused' ? 'bg-amber-500' : 'bg-[var(--accent)] progress-shimmer'"
+                  :style="{ transform: `scaleX(${item.percent / 100})` }"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
         <SegmentedControl
           v-model="modelFilter"
           data-testid="model-pool-filter"
@@ -666,7 +1021,7 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
               ? `configured-model-row-${row.model.id}`
               : `configured-cloud-row-${row.provider.id}`"
             class="py-2.5 flex flex-wrap items-start justify-between gap-2"
-            :class="{ 'bg-amber-500/8': row.kind === 'local' && (isRowMissing(row.model) || fallbackBoundLocalMissing && fallbackRef === `local:${row.model.id}`) }"
+            :class="{ 'bg-amber-500/8': row.kind === 'local' && (isRowMissing(row.model) || (fallbackBoundLocalMissing && fallbackRef === `local:${row.model.id}`)) }"
           >
             <template v-if="row.kind === 'local'">
               <div class="min-w-0 space-y-0.5">
@@ -676,7 +1031,7 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
                     {{ row.model.arch === 'english_only' ? t('asr.models.archEn') : row.model.arch === 'multilingual' ? t('asr.models.archMulti') : t('asr.models.archUnknown') }}
                   </span>
                   <span class="px-1.5 py-0.5 rounded-[6px] border border-hairline bg-surface-muted text-xs text-ink-muted">
-                    {{ row.model.quantization }}
+                    {{ formatQuantizationLabel(row.model.quantization) }}
                   </span>
                   <span
                     v-if="fallbackRef === `local:${row.model.id}`"
@@ -695,7 +1050,7 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
                 <p class="text-xs text-ink-muted font-mono break-all">{{ row.model.path }}</p>
                 <p class="text-xs text-ink-muted tabular-nums">
                   {{ formatBytes(row.model.size_bytes) }}
-                  <span v-if="row.model.official_tier"> · {{ row.model.official_tier }}</span>
+                  <span v-if="shouldShowOfficialTier(row.model)"> · {{ row.model.official_tier }}</span>
                   <span v-if="isRowMissing(row.model)" class="text-amber-700 dark:text-amber-300">
                     · {{ whisperBinReady ? t('asr.models.fileMissing') : t('asr.models.missingCli') }}
                   </span>
@@ -802,19 +1157,64 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
         </ul>
       </section>
 
-      <!-- Card 3: per-language routing -->
+      <!-- Card 3: per-language routing + semantic fallback + merged AUTO probe -->
       <section data-testid="asr-card-routing" class="clarity-card p-4 space-y-3">
         <header class="min-w-0">
           <h3 class="text-sm font-semibold text-ink">{{ t('asr.routing.title') }}</h3>
-          <p class="text-xs text-ink-secondary mt-1 leading-relaxed">
-            {{ t('asr.routing.desc') }}
-          </p>
         </header>
 
-        <div class="space-y-1 py-2 border-t border-soft">
-          <label for="asr-fallback" class="text-xs font-medium text-ink">
-            {{ t('asr.routing.fallbackLabel') }}
-          </label>
+        <!-- Semantic Fallback Container -->
+        <div
+          data-testid="asr-fallback-box"
+          class="rounded-[10px] border p-3 space-y-2 transition-[background-color,border-color] duration-[150ms]"
+          :class="
+            fallbackTone === 'emerald'
+              ? 'border-emerald-500/30 bg-emerald-500/10'
+              : fallbackTone === 'rose'
+                ? 'border-rose-500/30 bg-rose-500/10'
+                : 'border-amber-500/30 bg-amber-500/10'
+          "
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 flex-wrap">
+              <label for="asr-fallback" class="text-xs font-semibold text-ink">
+                {{ t('asr.routing.fallbackTitle') }}
+              </label>
+              <span
+                class="px-1.5 py-0.5 rounded-[6px] border text-xs font-medium"
+                :class="
+                  fallbackTone === 'emerald'
+                    ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : fallbackTone === 'rose'
+                      ? 'border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                      : 'border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                "
+              >
+                {{ t('asr.routing.requiredBadge') }}
+              </span>
+            </div>
+            <span
+              data-testid="asr-fallback-status-badge"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-xs font-medium"
+              :class="
+                fallbackTone === 'emerald'
+                  ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  : fallbackTone === 'rose'
+                    ? 'border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                    : 'border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+              "
+            >
+              <Check v-if="fallbackTone === 'emerald'" class="w-3 h-3" />
+              <span>
+                {{
+                  fallbackTone === 'emerald'
+                    ? t('asr.routing.configuredBadge')
+                    : t('asr.routing.unsetBadge')
+                }}
+              </span>
+            </span>
+          </div>
+
           <select
             id="asr-fallback"
             data-testid="asr-fallback-select"
@@ -843,55 +1243,255 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
               </option>
             </optgroup>
           </select>
-          <p class="text-xs leading-relaxed" :class="fallbackBoundLocalMissing ? 'text-rose-700 dark:text-rose-300' : 'text-ink-muted'">
-            <template v-if="fallbackBoundLocalMissing">
-              {{ t('asr.routing.fallbackMissing', { model: labelForRef(fallbackRef) }) }}
-            </template>
-            <template v-else-if="!fallbackRef">
-              {{ t('asr.routing.fallbackRequired') }}
-            </template>
-            <template v-else>
-              {{ t('asr.routing.fallbackHint') }}
-            </template>
+
+          <p
+            v-if="fallbackBoundLocalMissing"
+            class="text-xs text-rose-700 dark:text-rose-300"
+          >
+            {{ t('asr.routing.fallbackMissing', { model: labelForRef(fallbackRef) }) }}
+          </p>
+          <p
+            v-else-if="!fallbackRef"
+            class="text-xs text-amber-700 dark:text-amber-300"
+          >
+            {{ t('asr.routing.fallbackRequired') }}
           </p>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-2 py-2 border-t border-soft">
-          <div class="min-w-0">
-            <p class="text-xs font-medium text-ink">{{ t('asr.routing.autoPreDetect') }}</p>
-            <p class="text-xs text-ink-muted leading-relaxed">
-              {{ probe.blockedByMissingCli ? t('asr.probe.blocked') : t('asr.routing.autoPreDetectHint') }}
-            </p>
+        <!-- Merged AUTO language probe + 3-point consistency toggle -->
+        <div
+          data-testid="probe-status-row"
+          class="rounded-[10px] border border-hairline bg-surface-muted p-3 space-y-2.5"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span
+                  class="w-2 h-2 rounded-full shrink-0"
+                  :class="
+                    !whisperBinReady
+                      ? 'bg-ink-muted'
+                      : probe.available
+                        ? 'bg-emerald-500'
+                        : probeFailed || probeError
+                          ? 'bg-rose-500'
+                          : 'bg-amber-500'
+                  "
+                  aria-hidden="true"
+                />
+                <span class="text-xs font-semibold text-ink">{{ t('asr.probe.title') }}</span>
+                <span
+                  class="px-1.5 py-0.5 rounded-[6px] border text-xs font-medium"
+                  :class="
+                    !whisperBinReady
+                      ? 'border-hairline bg-surface text-ink-muted'
+                      : probe.available
+                        ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                        : probeFailed || probeError
+                          ? 'border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                          : 'border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                  "
+                >
+                  {{
+                    !whisperBinReady
+                      ? t('asr.probe.disabledBadge')
+                      : probe.available
+                        ? t('asr.probe.readyBadge')
+                        : probeDownloading
+                          ? t('asr.probe.downloadingBadge')
+                          : probePaused
+                            ? t('asr.probe.pausedBadge')
+                            : probeFailed || probeError
+                              ? t('asr.probe.failedBadge')
+                              : t('asr.probe.missingBadge')
+                  }}
+                </span>
+              </div>
+              <p
+                v-if="probe.blockedByMissingCli"
+                class="text-xs text-ink-muted"
+              >
+                {{ t('asr.probe.blocked') }}
+              </p>
+              <p
+                v-else-if="probe.dedicatedPath"
+                class="text-xs text-ink-secondary"
+              >
+                {{ t('asr.probe.readyModelLabel') }}
+              </p>
+              <p
+                v-else
+                class="text-xs text-ink-secondary"
+              >
+                {{ t('asr.probe.needProbeHint') }}
+              </p>
+              <p
+                v-if="engineStatus?.effective_probe_download_dir"
+                class="text-xs text-ink-muted font-mono truncate max-w-[46ch]"
+                :title="engineStatus.effective_probe_download_dir"
+                data-testid="probe-storage-dir-label"
+              >
+                {{ t('asr.probe.storageDirLabel') }} {{ engineStatus.effective_probe_download_dir }}
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                v-if="!probe.available && !probeDownloading && !probePaused"
+                type="button"
+                data-testid="download-probe-btn"
+                class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                :disabled="!whisperBinReady"
+                @click="downloadProbe"
+              >
+                {{ probeFailed || probeError ? t('asr.probe.retryBtn') : t('asr.probe.downloadBtn') }}
+              </button>
+              <button
+                type="button"
+                data-testid="change-probe-dir-btn"
+                class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                :disabled="probeDownloading"
+                @click="openStorage('probe')"
+              >
+                {{ t('asr.probe.changeDir') }}
+              </button>
+              <button
+                v-if="probe.dedicatedPath"
+                type="button"
+                data-testid="open-probe-dir-btn"
+                class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="reveal(probe.dedicatedPath)"
+              >
+                {{ t('asr.probe.openDir') }}
+              </button>
+              <button
+                v-if="probe.dedicatedPath"
+                type="button"
+                data-testid="delete-probe-btn"
+                class="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                @click="deleteProbe"
+              >
+                {{ t('asr.probe.delete') }}
+              </button>
+            </div>
           </div>
-          <button
-            type="button"
-            data-testid="asr-auto-pre-detect-switch"
-            role="switch"
-            :aria-checked="autoPreDetectEnabled(settings)"
-            :disabled="!whisperBinReady"
-            class="clarity-switch disabled:opacity-50"
-            @click="toggleAutoPreDetect(!autoPreDetectEnabled(settings))"
-          >
-            <span class="clarity-switch-track"><span /></span>
-          </button>
-        </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-2 py-2 border-t border-soft">
-          <p class="text-xs font-medium text-ink">{{ t('asr.routing.rulesTitle') }}</p>
-          <div class="flex items-center gap-1.5">
+          <!-- Inline probe progress -->
+          <div
+            v-if="probeDownloading || probePaused"
+            data-testid="probe-download-progress"
+            class="rounded-[8px] bg-surface border border-hairline p-2.5 space-y-2"
+          >
+            <div class="h-1.5 rounded-full bg-hairline overflow-hidden">
+              <div
+                class="progress-track-scale h-full bg-[var(--accent)]"
+                :class="{ 'progress-shimmer': probeDownloading }"
+                :style="{ transform: `scaleX(${probePercent / 100})` }"
+              />
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-secondary">
+              <span class="tabular-nums">{{ probePercent }}%</span>
+              <div class="flex items-center gap-1.5">
+                <button
+                  v-if="probeDownloading"
+                  type="button"
+                  data-testid="probe-pause-btn"
+                  class="px-2 py-1 rounded-[7px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg"
+                  @click="pauseProbe"
+                >
+                  {{ t('asr.probe.pauseBtn') }}
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  data-testid="probe-resume-btn"
+                  class="px-2 py-1 rounded-[7px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg"
+                  @click="downloadProbe"
+                >
+                  {{ t('asr.probe.resumeBtn') }}
+                </button>
+                <button
+                  type="button"
+                  data-testid="probe-cancel-btn"
+                  class="px-2 py-1 rounded-[7px] border border-hairline bg-surface text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+                  @click="cancelProbe"
+                >
+                  {{ probePaused ? t('asr.probe.cancelCleanBtn') : t('asr.probe.cancelBtn') }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Inline probe error (stays right inside the probe box!) -->
+          <div
+            v-else-if="probeError"
+            role="alert"
+            data-testid="probe-download-error"
+            class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[8px] border border-rose-500/30 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <span>{{ probeError }}</span>
             <button
               type="button"
-              data-testid="toggle-lock-lang-help-btn"
-              class="px-2 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-              :aria-expanded="ruleHelpOpen"
-              @click="ruleHelpOpen = !ruleHelpOpen"
+              data-testid="probe-check-channel-btn"
+              class="px-2 py-1 rounded-[7px] border border-rose-500/30 bg-surface text-xs font-medium text-ink hover:bg-hover-bg shrink-0"
+              @click="probeChannelOpen = !probeChannelOpen"
             >
-              {{ t('asr.routing.lockHelp') }}
+              {{ t('asr.modal.download.checkChannel') }}
             </button>
+          </div>
+
+          <DownloadChannelBar
+            v-if="probeChannelOpen"
+            mode="hf"
+            host="workbench"
+            :show-global-settings-link="true"
+          />
+
+          <div
+            class="flex items-center justify-between gap-3 pt-2.5 border-t border-soft"
+            :class="{ 'opacity-60': !probeInteractive }"
+          >
+            <div class="min-w-0 space-y-0.5">
+              <p class="text-xs font-medium text-ink">{{ t('asr.routing.autoPreDetect') }}</p>
+              <p v-if="!whisperBinReady" class="text-xs text-ink-muted">
+                {{ t('asr.probe.blocked') }}
+              </p>
+              <p v-else-if="!probe.available" class="text-xs text-ink-muted">
+                {{ t('asr.routing.autoPreDetectNeedProbe') }}
+              </p>
+            </div>
+            <label class="clarity-switch" :aria-label="t('asr.routing.autoPreDetect')">
+              <input
+                type="checkbox"
+                data-testid="asr-auto-pre-detect-switch"
+                :checked="autoPreDetectEnabled(settings) && probeInteractive"
+                :disabled="!probeInteractive"
+                @change="toggleAutoPreDetect(($event.target as HTMLInputElement).checked)"
+              />
+              <span class="clarity-switch-track" aria-hidden="true" />
+            </label>
+          </div>
+        </div>
+
+        <!-- Per-language rules (without redundant lock-language UI) -->
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-soft">
+          <p class="text-xs font-semibold text-ink">{{ t('asr.routing.rulesTitle') }}</p>
+          <div class="flex items-center gap-1.5">
+            <select
+              v-if="availableNewRuleLangs.length > 0"
+              v-model="selectedNewRuleLang"
+              data-testid="add-rule-lang-select"
+              :aria-label="t('asr.routing.selectLangAria')"
+              class="rounded-[8px] border border-hairline bg-surface px-2 py-1 text-xs text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            >
+              <option v-for="lang in availableNewRuleLangs" :key="lang" :value="lang">
+                {{ displayRuleLang(lang) }}
+              </option>
+            </select>
             <button
               type="button"
               data-testid="add-language-rule-btn"
-              class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              :disabled="availableNewRuleLangs.length === 0"
+              class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               @click="addLanguageRule"
             >
               <Plus class="w-3 h-3" />
@@ -900,22 +1500,27 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
           </div>
         </div>
 
-        <AccordionPanel :open="ruleHelpOpen">
-          <p class="px-3 py-2 text-xs text-ink-muted leading-relaxed">
-            {{ t('asr.routing.lockHelpText') }}
-          </p>
-        </AccordionPanel>
-
         <ul v-if="Object.keys(routes).length > 0" class="divide-y divide-soft border-t border-hairline">
           <li
             v-for="(route, lang) in routes"
             :key="lang"
             :data-testid="`asr-rule-row-${lang}`"
-            class="py-2.5 space-y-2"
+            class="py-2.5 space-y-2 transition-opacity duration-[150ms]"
+            :class="{ 'opacity-60': !route.enabled }"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="text-sm font-medium text-ink tabular-nums">{{ lang }}</span>
+              <div class="flex items-center gap-2 min-w-0 flex-wrap">
+                <span class="text-sm font-medium text-ink tabular-nums">{{ displayRuleLang(lang) }}</span>
+                <span
+                  class="px-1.5 py-0.5 rounded-[6px] border text-xs font-medium"
+                  :class="
+                    route.enabled
+                      ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                      : 'border-hairline bg-surface-muted text-ink-muted'
+                  "
+                >
+                  {{ route.enabled ? t('asr.routing.ruleEnabledBadge') : t('asr.routing.ruleDisabledBadge') }}
+                </span>
                 <span
                   v-if="healthOf(lang)?.status === 'degraded'"
                   data-testid="rule-degraded-badge"
@@ -925,30 +1530,19 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
                 </span>
               </div>
               <div class="flex items-center gap-2">
-                <label class="inline-flex items-center gap-1.5 text-xs text-ink-secondary">
+                <label class="clarity-switch" :aria-label="displayRuleLang(lang)">
                   <input
-                    :data-testid="`rule-lock-${lang}`"
                     type="checkbox"
-                    :checked="route.lock_detected_language"
-                    class="accent-[var(--accent)]"
-                    @change="toggleLock(lang, ($event.target as HTMLInputElement).checked)"
+                    :data-testid="`rule-enabled-${lang}`"
+                    :checked="route.enabled"
+                    @change="toggleRoute(lang, ($event.target as HTMLInputElement).checked)"
                   />
-                  <span>{{ t('asr.routing.lockLang') }}</span>
+                  <span class="clarity-switch-track" aria-hidden="true" />
                 </label>
                 <button
                   type="button"
-                  role="switch"
-                  :aria-checked="route.enabled"
-                  :data-testid="`rule-enabled-${lang}`"
-                  class="clarity-switch"
-                  @click="toggleRoute(lang, !route.enabled)"
-                >
-                  <span class="clarity-switch-track"><span /></span>
-                </button>
-                <button
-                  type="button"
                   :data-testid="`delete-rule-${lang}`"
-                  class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  class="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                   @click="removeRule(lang)"
                 >
                   <Trash2 class="w-3 h-3" />
@@ -1087,7 +1681,7 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
                     </span>
                   </p>
                   <p class="text-xs text-ink-muted tabular-nums">
-                    {{ formatBytes(model.size_bytes) }} · {{ model.quantization }}
+                    {{ formatBytes(model.size_bytes) }} · {{ formatQuantizationLabel(model.quantization) }}
                     <span v-if="isRowMissing(model)" class="text-amber-700 dark:text-amber-300">
                       · {{ whisperBinReady ? t('asr.models.fileMissing') : t('asr.models.missingCli') }}
                     </span>
@@ -1225,13 +1819,14 @@ const fallbackTagText = computed(() => t('asr.models.fallbackTag'));
     <!-- Modals -->
     <DownloadWhisperModelsModal
       :open="downloadModalOpen"
-      @close="downloadModalOpen = false"
+      @close="handleDownloadModalClose"
       @open-storage="openStorage('model')"
       @imported="downloadModalOpen = false"
     />
     <StorageDirModal
       :open="storageModalOpen"
       :initial-target="storageTarget"
+      :lock-target="true"
       @close="storageModalOpen = false"
       @applied="storageModalOpen = false"
     />

@@ -1,19 +1,25 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { ChevronRight, Globe, Network, Zap } from 'lucide-vue-next';
+import { ChevronRight, Globe, Loader2, Network, Zap } from 'lucide-vue-next';
+import type { ConnectivityTargetResult } from '@/bindings';
 import AccordionPanel from '@/components/AccordionPanel.vue';
 import { useI18n } from '@/composables/useI18n';
+import { useAppStore } from '@/stores/useAppStore';
 import { useConfigStore } from '@/stores/useConfigStore';
 
 const props = withDefaults(
   defineProps<{
     mode: 'github' | 'hf' | 'both';
     host: 'wizard' | 'workbench';
+    showGlobalSettingsLink?: boolean;
   }>(),
-  { host: 'workbench' },
+  { host: 'workbench', showGlobalSettingsLink: false },
 );
 
+const emit = defineEmits<{ openSettings: [] }>();
+
 const { t } = useI18n();
+const appStore = useAppStore();
 const configStore = useConfigStore();
 
 const expanded = ref(false);
@@ -21,6 +27,9 @@ const githubDraft = ref('');
 const hfDraft = ref('');
 const proxyDraft = ref('');
 const dirty = ref(false);
+const testing = ref(false);
+const testResults = ref<ConnectivityTargetResult[]>([]);
+const testError = ref<string | null>(null);
 
 const showsGithub = computed(() => props.mode === 'github' || props.mode === 'both');
 const showsHf = computed(() => props.mode === 'hf' || props.mode === 'both');
@@ -104,6 +113,62 @@ async function commitDrafts(): Promise<void> {
   });
   dirty.value = false;
 }
+
+async function fillMirror(kind: 'hf' | 'github'): Promise<void> {
+  if (kind === 'hf') {
+    hfDraft.value = 'https://hf-mirror.com';
+  } else {
+    githubDraft.value = 'https://ghfast.top/';
+  }
+  dirty.value = true;
+  await commitDrafts();
+}
+
+async function resetDirect(): Promise<void> {
+  githubDraft.value = '';
+  hfDraft.value = '';
+  proxyDraft.value = '';
+  dirty.value = true;
+  await commitDrafts();
+  testResults.value = [];
+  testError.value = null;
+}
+
+async function runConnectivityTest(): Promise<void> {
+  if (testing.value) {
+    return;
+  }
+  testing.value = true;
+  testError.value = null;
+  testResults.value = [];
+  try {
+    const res = await configStore.testNetworkConnectivity({
+      github_mirror_prefix: showsGithub.value && githubDraft.value.trim() ? githubDraft.value.trim() : null,
+      hf_mirror_base: showsHf.value && hfDraft.value.trim() ? hfDraft.value.trim() : null,
+      proxy_url: proxyDraft.value.trim() ? proxyDraft.value.trim() : null,
+      include_github: showsGithub.value,
+    });
+    testResults.value = res.results;
+  } catch (err) {
+    testError.value = String(err);
+  } finally {
+    testing.value = false;
+  }
+}
+
+function goGlobalSettings(): void {
+  emit('openSettings');
+  appStore.navigateTo('settings');
+}
+
+function expand(): void {
+  if (!expanded.value) {
+    syncDrafts();
+    expanded.value = true;
+  }
+}
+
+defineExpose({ expand });
 </script>
 
 <template>
@@ -215,6 +280,87 @@ async function commitDrafts(): Promise<void> {
           {{ t('models.proxyContext.sharedHint') }}
         </span>
       </label>
+      </div>
+
+      <div class="pt-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="download-channel-test-btn"
+            :disabled="testing"
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink hover:bg-hover-bg disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            @click="runConnectivityTest"
+          >
+            <Loader2 v-if="testing" class="w-3 h-3 animate-spin" />
+            <span>{{ testing ? t('models.downloadChannel.testingBtn') : t('models.downloadChannel.testBtn') }}</span>
+          </button>
+          <button
+            v-if="showsHf"
+            type="button"
+            data-testid="download-channel-fill-hf"
+            class="px-2 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            @click="fillMirror('hf')"
+          >
+            {{ t('models.downloadChannel.fillHfMirror') }}
+          </button>
+          <button
+            v-if="showsGithub"
+            type="button"
+            data-testid="download-channel-fill-gh"
+            class="px-2 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            @click="fillMirror('github')"
+          >
+            {{ t('models.downloadChannel.fillGhMirror') }}
+          </button>
+          <button
+            type="button"
+            data-testid="download-channel-reset"
+            class="px-2 py-1 rounded-[8px] border border-hairline bg-surface text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover-bg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            @click="resetDirect"
+          >
+            {{ t('models.downloadChannel.resetDirect') }}
+          </button>
+        </div>
+
+        <button
+          v-if="showGlobalSettingsLink"
+          type="button"
+          data-testid="download-channel-open-settings"
+          class="text-xs font-medium text-accent-text hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded"
+          @click="goGlobalSettings"
+        >
+          {{ t('models.downloadChannel.openGlobalSettings') }}
+        </button>
+      </div>
+
+      <div
+        v-if="testResults.length > 0 || testError"
+        data-testid="download-channel-test-results"
+        class="mt-2 rounded-[8px] border border-hairline bg-surface px-2.5 py-2 space-y-1 text-xs"
+      >
+        <p v-if="testError" class="text-rose-700 dark:text-rose-300">{{ testError }}</p>
+        <div
+          v-for="item in testResults"
+          :key="item.target"
+          class="flex flex-wrap items-center justify-between gap-2"
+          :class="item.reachable ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'"
+        >
+          <span class="inline-flex items-center gap-1.5">
+            <span
+              class="w-2 h-2 rounded-full shrink-0"
+              :class="item.reachable ? 'bg-emerald-500' : 'bg-rose-500'"
+              aria-hidden="true"
+            />
+            <span>{{ item.target === 'huggingface' ? 'Hugging Face' : 'GitHub' }} ({{ item.host }})</span>
+          </span>
+          <span class="tabular-nums">
+            {{
+              item.reachable
+                ? t('models.downloadChannel.reachableMs', { ms: item.latency_ms ?? 0 })
+                : item.error || t('models.downloadChannel.unreachable')
+            }}
+          </span>
+        </div>
       </div>
     </AccordionPanel>
   </div>

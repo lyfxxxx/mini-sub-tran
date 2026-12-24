@@ -2877,7 +2877,7 @@ describe('Readiness review fixes: asset state, model switching and primary-butto
     expect(saveSpy.mock.calls.at(-1)?.[0]?.asr_fallback_model_ref).toBe('local:mock-kotoba');
 
     // Toggling the Japanese rule off keeps the row but disables it.
-    await wrapper.get('[data-testid="rule-enabled-ja"]').trigger('click');
+    await wrapper.get('[data-testid="rule-enabled-ja"]').setValue(false);
     await flushPromises();
     expect(saveSpy.mock.calls.at(-1)?.[0]?.asr_language_routes?.ja?.enabled).toBe(false);
 
@@ -2887,10 +2887,219 @@ describe('Readiness review fixes: asset state, model switching and primary-butto
       'local:mock-base',
     );
 
-    await wrapper.get('[data-testid="asr-auto-pre-detect-switch"]').trigger('click');
+    await wrapper.get('[data-testid="asr-auto-pre-detect-switch"]').setValue(false);
     await flushPromises();
     expect(saveSpy.mock.calls.at(-1)?.[0]?.asr_auto_pre_detect).toBe(false);
     wrapper.unmount();
+  });
+
+  it('AsrConfigModule hides download CTA when ready, disables 3-point switch without probe, and omits lock-language UI', async () => {
+    const base = createMockApiClient();
+    setApiClient({
+      ...base,
+      getEngineStatus: async () => {
+        const status = await base.getEngineStatus();
+        return {
+          ...status,
+          whisper_bin_available: true,
+          whisper_cli_version: '1.7.4',
+          dedicated_probe_available: false,
+          dedicated_probe_path: null,
+        };
+      },
+      getSettings: async () => {
+        const loaded = await base.getSettings();
+        return {
+          ...loaded,
+          configured_local_models: [
+            {
+              id: 'turbo-1',
+              display_name: 'large-v3-turbo',
+              file_name: 'ggml-large-v3-turbo-q5_0.bin',
+              path: '/mock/models/ggml-large-v3-turbo-q5_0.bin',
+              size_bytes: 573_000_000,
+              source: 'imported',
+              quantization: 'GGML (ftype 2008)',
+              arch: 'multilingual',
+              official_tier: 'large-v3-turbo',
+            },
+          ],
+          asr_fallback_model_ref: 'local:turbo-1',
+        };
+      },
+    });
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(AsrConfigModule, { props: { host: 'workbench' } });
+    await flushPromises();
+
+    // Header owns the single ready badge; download button is tucked away inside details.
+    expect(wrapper.find('[data-testid="whisper-cli-ready-badge"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="download-whisper-cli-btn"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="whisper-cli-version"]').text()).toBe('v1.7.4');
+
+    // Duplicate name and raw ftype are normalized.
+    expect(wrapper.get('[data-testid="configured-model-row-turbo-1"]').text()).toContain('Q5_0');
+    expect(wrapper.get('[data-testid="asr-fallback-select"]').text()).not.toContain(
+      'large-v3-turbo · large-v3-turbo',
+    );
+    expect(wrapper.get('[data-testid="asr-fallback-status-badge"]').text()).toContain(
+      useI18n().t('asr.routing.configuredBadge'),
+    );
+
+    // Without any probe model installed, the 3-point switch is disabled even when CLI is ready.
+    expect(
+      (wrapper.get('[data-testid="asr-auto-pre-detect-switch"]').element as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+
+    // Lock-language checkbox and help button are removed.
+    expect(wrapper.find('[data-testid="toggle-lock-lang-help-btn"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid^="rule-lock-"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('shows background model download banner, button badge, and clears cleanly on cancel', async () => {
+    setActivePinia(createPinia());
+    const base = createMockApiClient();
+    setApiClient({
+      ...base,
+      cancelAssetDownload: async () => true,
+    });
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    configStore.activeDownloads = {
+      'ggml-small-q5_1': {
+        assetId: 'ggml-small-q5_1',
+        phase: 'downloading',
+        downloadedBytes: 95_000_000,
+        totalBytes: 190_085_487,
+        error: null,
+      },
+    };
+
+    const wrapper = mount(AsrConfigModule, { props: { host: 'workbench' } });
+    await flushPromises();
+
+    expect(wrapper.findAll('.btn-accent')).toHaveLength(0);
+    expect(wrapper.get('[data-testid="open-download-models-badge"]').text()).toBe('1');
+    const banner = wrapper.get('[data-testid="asr-background-downloads-banner"]');
+    expect(banner.text()).toContain('50%');
+
+    await wrapper.get('[data-testid="asr-bg-cancel-ggml-small-q5_1"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="asr-background-downloads-banner"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="open-download-models-badge"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('shows header download pill in ModelsEnginesView and switches to ASR tab on click', async () => {
+    setActivePinia(createPinia());
+    setApiClient(createMockApiClient());
+    const configStore = useConfigStore();
+    const appStore = useAppStore();
+    await configStore.loadAll();
+    appStore.activeModelsTab = 'engines';
+
+    configStore.activeDownloads = {
+      'ggml-small-q5_1': {
+        assetId: 'ggml-small-q5_1',
+        phase: 'downloading',
+        downloadedBytes: 40_000_000,
+        totalBytes: 100_000_000,
+        error: null,
+      },
+    };
+
+    const wrapper = mount(ModelsEnginesView);
+    await flushPromises();
+
+    const pill = wrapper.get('[data-testid="models-header-download-pill"]');
+    expect(pill.text()).toContain('40%');
+
+    await pill.trigger('click');
+    await flushPromises();
+    expect(appStore.activeModelsTab).toBe('asr');
+    wrapper.unmount();
+  });
+
+  it('DownloadWhisperModelsModal renders hardware list, functional tabs, flat Turbo, and no official wording', async () => {
+    setApiClient(createMockApiClient());
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const wrapper = mount(AsrConfigModule, { props: { host: 'workbench' } });
+    await flushPromises();
+    await wrapper.get('[data-testid="open-download-models-btn"]').trigger('click');
+    await flushPromises();
+
+    const modal = wrapper.get('[data-testid="download-whisper-models-modal"]');
+    expect(modal.text()).not.toMatch(/官方|official/i);
+    expect(modal.find('[data-testid="download-models-archive"]').exists()).toBe(false);
+    expect(modal.find('[data-testid="large-v3-inline-quant"]').exists()).toBe(true);
+    expect(modal.find('[data-testid="download-models-row-ggml-large-v3-turbo-q8_0"]').exists()).toBe(
+      true,
+    );
+    expect(modal.get('[data-testid="download-models-hardware-strip"]').text()).toContain(
+      'Apple M2 Pro',
+    );
+
+    // Switch to language-specific tab and inspect Japanese specialist first.
+    await modal.get('[data-testid="download-tab-language"]').trigger('click');
+    await flushPromises();
+    await modal.get('[data-testid="lang-rec-chip-ja"]').trigger('click');
+    await flushPromises();
+    expect(modal.find('[data-testid="lang-rec-row-ggml-kotoba-whisper-v2.0-q5_0"]').exists()).toBe(
+      true,
+    );
+    // Simulate a failed download on the language-specific tab: progress bar must NOT persist.
+    configStore.activeDownloads['ggml-kotoba-whisper-v2.0-q5_0'] = {
+      assetId: 'ggml-kotoba-whisper-v2.0-q5_0',
+      phase: 'failed',
+      downloadedBytes: 0,
+      totalBytes: 537_819_875,
+      error: 'download_integrity_failed',
+    };
+    await flushPromises();
+    expect(modal.find('[data-testid="download-models-progress-ggml-kotoba-whisper-v2.0-q5_0"]').exists()).toBe(false);
+    expect(modal.find('[data-testid="download-models-retry-ggml-kotoba-whisper-v2.0-q5_0"]').exists()).toBe(true);
+    expect(modal.find('[data-testid="download-models-error-ggml-kotoba-whisper-v2.0-q5_0"]').exists()).toBe(true);
+
+    // Closing the modal clears failed entries so reopening starts clean.
+    await modal.get('[data-testid="download-models-close"]').trigger('click');
+    await flushPromises();
+    expect(configStore.activeDownloads['ggml-kotoba-whisper-v2.0-q5_0']).toBeUndefined();
+    wrapper.unmount();
+  });
+
+  it('StorageDirModal locks target when opened from model download and SettingsView exposes network test', async () => {
+    setApiClient(createMockApiClient());
+    const configStore = useConfigStore();
+    await configStore.loadAll();
+
+    const asr = mount(AsrConfigModule, { props: { host: 'workbench' } });
+    await flushPromises();
+    await asr.get('[data-testid="change-cli-dir-btn"]').trigger('click');
+    await flushPromises();
+    expect(asr.find('[data-testid="storage-dir-target-switch"]').exists()).toBe(false);
+    expect(asr.get('[data-testid="storage-dir-modal"]').text()).toContain(
+      useI18n().t('asr.modal.storage.titleCli'),
+    );
+    asr.unmount();
+
+    const settings = mount(SettingsView);
+    await flushPromises();
+    expect(settings.find('[data-testid="settings-network-section"]').exists()).toBe(true);
+    expect(settings.findAll('.btn-accent')).toHaveLength(1);
+    await settings.get('[data-testid="settings-test-network-btn"]').trigger('click');
+    await flushPromises();
+    expect(settings.get('[data-testid="settings-network-test-results"]').text()).toContain(
+      'Hugging Face',
+    );
+    settings.unmount();
   });
 
   it('AsrConfigModule keeps local options disabled and cloud usable when whisper-cli is missing', async () => {

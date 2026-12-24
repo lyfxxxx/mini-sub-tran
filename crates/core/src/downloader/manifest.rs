@@ -63,6 +63,12 @@ pub struct AssetEntry {
     /// `true` when the entry can be downloaded as the dedicated AUTO language probe.
     #[serde(default)]
     pub probe_candidate: bool,
+    /// Functional category for model entries: `general` | `language_specific`.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Languages this model is recommended for (`zh`, `en`, `ja`, `other`, …).
+    #[serde(default)]
+    pub recommended_languages: Vec<String>,
     /// Localized display titles keyed by locale (`zh-CN`, `en-US`, …).
     #[serde(default)]
     pub display_titles: BTreeMap<String, String>,
@@ -230,6 +236,14 @@ pub fn validate_manifest_entries(assets: &[AssetEntry]) -> CoreResult<()> {
             if parse_version_triplet(min).is_none() {
                 return Err(CoreError::Storage(format!(
                     "manifest asset '{}' has an unparsable min_whisper_cli_version '{min}'",
+                    entry.id
+                )));
+            }
+        }
+        if let Some(category) = entry.category.as_deref() {
+            if !matches!(category, "general" | "language_specific") {
+                return Err(CoreError::Storage(format!(
+                    "manifest asset '{}' has invalid category '{category}' (expected 'general' or 'language_specific')",
                     entry.id
                 )));
             }
@@ -405,6 +419,8 @@ mod tests {
             params_label: None,
             min_whisper_cli_version: None,
             probe_candidate: false,
+            category: None,
+            recommended_languages: Vec::new(),
             display_titles: BTreeMap::new(),
             descriptions: BTreeMap::new(),
         }
@@ -639,10 +655,19 @@ mod tests {
             .assets
             .iter()
             .find(|e| e.id == "ggml-base-q5_1")
-            .expect("fast tier base model must stay in the catalog");
+            .expect("dedicated probe base model must stay in the catalog");
         assert_eq!(base.slot.as_deref(), Some("fast"));
-        assert!(base.featured, "ggml-base-q5_1 must stay visible");
+        assert!(!base.featured, "ggml-base-q5_1 is probe-only and hidden from the download list");
         assert!(base.probe_candidate, "ggml-base-q5_1 must stay the probe");
+
+        let small = manifest
+            .assets
+            .iter()
+            .find(|e| e.id == "ggml-small-q5_1")
+            .expect("fast tier small model must be in the catalog");
+        assert_eq!(small.slot.as_deref(), Some("fast"));
+        assert!(small.featured, "ggml-small-q5_1 must be visible in the download list");
+        assert!(!small.probe_candidate, "ggml-small-q5_1 is a transcription model, not the probe");
 
         let medium = manifest
             .assets
@@ -660,9 +685,10 @@ mod tests {
             .expect("turbo model must stay in the catalog");
         assert_eq!(turbo.slot.as_deref(), Some("balanced"));
         assert!(
-            !turbo.featured,
-            "turbo is an alternate, not a headline pick"
+            turbo.featured,
+            "turbo is shown directly in the flat general multilingual list"
         );
+        assert_eq!(turbo.category.as_deref(), Some("general"));
 
         for id in ["ggml-large-v3-q5_0", "ggml-large-v3"] {
             let flagship = manifest

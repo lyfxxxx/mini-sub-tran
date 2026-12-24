@@ -44,7 +44,7 @@ async function configureAsrInWizard(wrapper: Awaited<ReturnType<typeof mount>>):
   await flushPromises();
   await wrapper.get('[data-testid="wizard-download-models-tile"]').trigger('click');
   await flushPromises();
-  await wrapper.get('[data-testid="download-models-btn-ggml-base-q5_1"]').trigger('click');
+  await wrapper.get('[data-testid="download-models-btn-ggml-small-q5_1"]').trigger('click');
   await flushPromises();
   await flushPromises();
 }

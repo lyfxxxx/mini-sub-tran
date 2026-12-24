@@ -12,7 +12,9 @@ import { formatBytes } from '@/utils/format';
 const props = defineProps<{
   open: boolean;
   /** Which directory the modal should edit first. */
-  initialTarget?: 'model' | 'cli';
+  initialTarget?: 'model' | 'cli' | 'probe';
+  /** When true, hides the model/engine switcher and scopes the modal strictly to `initialTarget`. */
+  lockTarget?: boolean;
 }>();
 const emit = defineEmits<{ close: []; applied: [] }>();
 
@@ -20,7 +22,7 @@ const { t, translateCoreError } = useI18n();
 const configStore = useConfigStore();
 
 const titleId = 'storage-dir-title';
-const target = ref<'model' | 'cli'>('model');
+const target = ref<'model' | 'cli' | 'probe'>('model');
 const candidate = ref('');
 const migrate = ref(true);
 const checking = ref(false);
@@ -33,11 +35,41 @@ const targetOptions = computed(() => [
   { id: 'cli', label: t('asr.modal.storage.targetCli') },
 ]);
 
-const currentDir = computed(() =>
-  target.value === 'model'
-    ? (configStore.engineStatus?.effective_model_download_dir ?? '')
-    : (configStore.engineStatus?.effective_whisper_cli_dir ?? ''),
-);
+const currentDir = computed(() => {
+  if (target.value === 'model') {
+    return configStore.engineStatus?.effective_model_download_dir ?? '';
+  }
+  if (target.value === 'probe') {
+    return configStore.engineStatus?.effective_probe_download_dir ?? '';
+  }
+  return configStore.engineStatus?.effective_whisper_cli_dir ?? '';
+});
+
+const modalTitle = computed(() => {
+  if (props.lockTarget) {
+    if (target.value === 'model') {
+      return t('asr.modal.storage.titleModel');
+    }
+    if (target.value === 'probe') {
+      return t('asr.modal.storage.titleProbe');
+    }
+    return t('asr.modal.storage.titleCli');
+  }
+  return t('asr.modal.storage.title');
+});
+
+const migrateLabel = computed(() => {
+  if (props.lockTarget) {
+    if (target.value === 'model') {
+      return t('asr.modal.storage.migrateModel');
+    }
+    if (target.value === 'probe') {
+      return t('asr.modal.storage.migrateProbe');
+    }
+    return t('asr.modal.storage.migrateCli');
+  }
+  return t('asr.modal.storage.migrate');
+});
 
 function resetState(): void {
   target.value = props.initialTarget ?? 'model';
@@ -54,10 +86,7 @@ watch(
   (isOpen) => {
     if (isOpen) {
       resetState();
-      candidate.value =
-        target.value === 'model'
-          ? (configStore.engineStatus?.effective_model_download_dir ?? '')
-          : (configStore.engineStatus?.effective_whisper_cli_dir ?? '');
+      candidate.value = currentDir.value;
     }
   },
   { immediate: true },
@@ -70,7 +99,12 @@ watch(target, () => {
 
 async function pickDirectory(): Promise<void> {
   if (isMockRuntime()) {
-    candidate.value = target.value === 'model' ? '/mock/models-custom' : '/mock/whisper-custom';
+    candidate.value =
+      target.value === 'model'
+        ? '/mock/models-custom'
+        : target.value === 'probe'
+          ? '/mock/probe-custom'
+          : '/mock/whisper-custom';
     return;
   }
   try {
@@ -157,7 +191,7 @@ useEscapeToClose(
         <div class="flex items-start justify-between gap-3">
           <div class="min-w-0">
             <h2 :id="titleId" class="text-sm font-semibold text-ink">
-              {{ t('asr.modal.storage.title') }}
+              {{ modalTitle }}
             </h2>
             <p class="text-xs text-ink-secondary mt-1 leading-relaxed">
               {{ t('asr.modal.storage.desc') }}
@@ -175,7 +209,9 @@ useEscapeToClose(
         </div>
 
         <SegmentedControl
+          v-if="!lockTarget"
           v-model="target"
+          data-testid="storage-dir-target-switch"
           :options="targetOptions"
           :aria-label="t('asr.modal.storage.targetLabel')"
         />
@@ -235,7 +271,7 @@ useEscapeToClose(
             type="checkbox"
             class="mt-0.5 accent-[var(--accent)]"
           />
-          <span>{{ t('asr.modal.storage.migrate') }}</span>
+          <span>{{ migrateLabel }}</span>
         </label>
 
         <div

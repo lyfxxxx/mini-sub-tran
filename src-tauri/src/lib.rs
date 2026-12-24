@@ -53,6 +53,8 @@ pub fn build_specta_builder() -> Builder<Wry> {
             commands::assets::list_downloadable_assets,
             commands::assets::download_asset,
             commands::assets::pause_asset_download,
+            commands::assets::cancel_asset_download,
+            commands::assets::test_network_connectivity,
             commands::assets::detect_network_region,
             commands::assets::import_local_asset,
             commands::assets::list_system_fonts,
