@@ -1443,7 +1443,8 @@ mod tests {
             // Lower-case the whole string: on a case-preserving FS at least one segment will
             // differ in case from the canonical form (skip when the tempdir is already lower).
             let lower = real_model.to_string_lossy().to_lowercase();
-            if lower == real_model.to_string_lossy() {
+            // Skip when the tempdir is already lower-case or the filesystem is case-sensitive.
+            if lower == real_model.to_string_lossy() || !Path::new(&lower).is_file() {
                 return;
             }
             lower
