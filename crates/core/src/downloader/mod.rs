@@ -14,4 +14,6 @@ pub use region::{
     probe_network_region, region_from_signals, NetworkRegion, NetworkRegionDto, CN_GITHUB_MIRROR,
     CN_HF_MIRROR,
 };
-pub use transfer::{file_sha256_matches_sync, probe_url_head, HeadProbeResult, ResumableDownloader};
+pub use transfer::{
+    file_sha256_matches_sync, probe_url_head, HeadProbeResult, ResumableDownloader,
+};

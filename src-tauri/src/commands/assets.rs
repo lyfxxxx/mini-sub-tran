@@ -189,8 +189,7 @@ pub(crate) fn classify_binary_source(
     let norm_resolved = normalize_path_for_compare(resolved_path);
     let norm_assets = normalize_path_for_compare(assets_dir);
     if !norm_assets.is_empty()
-        && (norm_resolved == norm_assets
-            || norm_resolved.starts_with(&format!("{norm_assets}/")))
+        && (norm_resolved == norm_assets || norm_resolved.starts_with(&format!("{norm_assets}/")))
     {
         return Some(BinarySource::Managed);
     }
@@ -258,12 +257,13 @@ pub(crate) async fn engine_status_impl(
                     )
                 } else {
                     let probe_opt = ffprobe_path.as_deref();
-                    let (caps, fp_ver) = tokio::join!(inspect_ffmpeg_capabilities(ff_path), async {
-                        match probe_opt {
-                            Some(p) => detect_ffprobe_version(p).await,
-                            None => None,
-                        }
-                    });
+                    let (caps, fp_ver) =
+                        tokio::join!(inspect_ffmpeg_capabilities(ff_path), async {
+                            match probe_opt {
+                                Some(p) => detect_ffprobe_version(p).await,
+                                None => None,
+                            }
+                        });
                     let entry = crate::state::CachedFfmpegProbe {
                         ffmpeg_path: ff_path.to_path_buf(),
                         ffprobe_path: ffprobe_path.clone(),
@@ -426,9 +426,8 @@ async fn detect_whisper_cli_version(bin: Option<&str>) -> Option<String> {
 fn parse_whisper_cli_version_output(text: &str) -> Option<String> {
     let pick_triplet = |line: &str| {
         line.split_whitespace().find_map(|token| {
-            let trimmed = token.trim_matches(|ch: char| {
-                matches!(ch, ',' | ';' | ':' | '(' | ')' | '[' | ']')
-            });
+            let trimmed = token
+                .trim_matches(|ch: char| matches!(ch, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
             if trimmed.matches('.').count() < 2 {
                 return None;
             }
@@ -592,13 +591,19 @@ fn dest_path_for(
 }
 
 /// Resolves the target file path and expected size for either a normal catalog asset or `probe:<id>`.
-pub(crate) fn resolve_dest_for_asset_id(state: &AppState, asset_id: &str) -> Option<(PathBuf, u64)> {
+pub(crate) fn resolve_dest_for_asset_id(
+    state: &AppState,
+    asset_id: &str,
+) -> Option<(PathBuf, u64)> {
     let clean = asset_id.trim();
     if let Some(raw_id) = clean.strip_prefix("probe:") {
         let entry = catalog_entry(&state.assets_dir, raw_id)?;
         let settings = state.db.load_settings().ok()?;
         let probe_dir = effective_probe_dir(&settings, &state.assets_dir);
-        return Some((probe_dir.join(model_storage_filename(&entry)), entry.size_bytes));
+        return Some((
+            probe_dir.join(model_storage_filename(&entry)),
+            entry.size_bytes,
+        ));
     }
     let entry = catalog_entry(&state.assets_dir, clean)?;
     let dest = dest_path_for(state, entry.kind, &entry).ok()?;
@@ -956,11 +961,10 @@ pub async fn download_asset(
     if kind == AssetKind::WhisperModel && dest.is_file() {
         let dest_check = dest.clone();
         let sha_check = sha256.clone();
-        let already_valid = tokio::task::spawn_blocking(move || {
-            file_sha256_matches_sync(&dest_check, &sha_check)
-        })
-        .await
-        .unwrap_or(false);
+        let already_valid =
+            tokio::task::spawn_blocking(move || file_sha256_matches_sync(&dest_check, &sha_check))
+                .await
+                .unwrap_or(false);
         if already_valid {
             let dest_str = dest.to_string_lossy().into_owned();
             persist_downloaded_asset_settings(&state.db, kind, &asset_id, &file_name, &dest_str)
@@ -1813,7 +1817,9 @@ mod tests {
     #[test]
     fn parse_whisper_cli_version_output_ignores_bare_integers() {
         assert_eq!(
-            parse_whisper_cli_version_output("ggml_cuda_init: found 1 CUDA devices:\nDevice 0: RTX 4070"),
+            parse_whisper_cli_version_output(
+                "ggml_cuda_init: found 1 CUDA devices:\nDevice 0: RTX 4070"
+            ),
             None
         );
         assert_eq!(

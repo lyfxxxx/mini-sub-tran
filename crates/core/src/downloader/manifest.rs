@@ -657,7 +657,10 @@ mod tests {
             .find(|e| e.id == "ggml-base-q5_1")
             .expect("dedicated probe base model must stay in the catalog");
         assert_eq!(base.slot.as_deref(), Some("fast"));
-        assert!(!base.featured, "ggml-base-q5_1 is probe-only and hidden from the download list");
+        assert!(
+            !base.featured,
+            "ggml-base-q5_1 is probe-only and hidden from the download list"
+        );
         assert!(base.probe_candidate, "ggml-base-q5_1 must stay the probe");
 
         let small = manifest
@@ -666,8 +669,14 @@ mod tests {
             .find(|e| e.id == "ggml-small-q5_1")
             .expect("fast tier small model must be in the catalog");
         assert_eq!(small.slot.as_deref(), Some("fast"));
-        assert!(small.featured, "ggml-small-q5_1 must be visible in the download list");
-        assert!(!small.probe_candidate, "ggml-small-q5_1 is a transcription model, not the probe");
+        assert!(
+            small.featured,
+            "ggml-small-q5_1 must be visible in the download list"
+        );
+        assert!(
+            !small.probe_candidate,
+            "ggml-small-q5_1 is a transcription model, not the probe"
+        );
 
         let medium = manifest
             .assets

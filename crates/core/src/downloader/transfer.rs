@@ -81,7 +81,9 @@ pub async fn probe_url_head(url: &str, proxy: Option<&str>) -> HeadProbeResult {
                 reachable: false,
                 latency_ms: None,
                 status_code: None,
-                error: Some(sanitize_secret_text(&format!("http client init failed: {err}"))),
+                error: Some(sanitize_secret_text(&format!(
+                    "http client init failed: {err}"
+                ))),
             };
         }
     };
@@ -111,7 +113,10 @@ pub async fn probe_url_head(url: &str, proxy: Option<&str>) -> HeadProbeResult {
             reachable: false,
             latency_ms: None,
             status_code: None,
-            error: Some(sanitize_download_error(&format_error_chain(&err), clean_proxy)),
+            error: Some(sanitize_download_error(
+                &format_error_chain(&err),
+                clean_proxy,
+            )),
         },
     }
 }

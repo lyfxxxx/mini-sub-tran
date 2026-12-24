@@ -14,11 +14,10 @@ pub use lid::{
 pub use local::LocalWhisperEngine;
 pub use resolve::{
     effective_models_dir, effective_probe_dir, effective_whisper_cli_dir, fallback_model_ref,
-    find_model_by_name,
-    infer_model_name_from_file, local_engine_available, normalize_route_lang_key,
-    probe_candidate_models, resolve_active_cloud_provider, resolve_asr_for_step,
-    resolve_whisper_assets, resolve_whisper_assets_with_settings, EffectiveAsrSelection,
-    PreLidOutcome, ResolvedWhisperAssets,
+    find_model_by_name, infer_model_name_from_file, local_engine_available,
+    normalize_route_lang_key, probe_candidate_models, resolve_active_cloud_provider,
+    resolve_asr_for_step, resolve_whisper_assets, resolve_whisper_assets_with_settings,
+    EffectiveAsrSelection, PreLidOutcome, ResolvedWhisperAssets,
 };
 pub use trait_def::{noop_progress, AsrEngine, AsrOutput, ProgressCallback, TimestampGranularity};
 

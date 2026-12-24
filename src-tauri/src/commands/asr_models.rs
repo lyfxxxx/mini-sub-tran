@@ -6,8 +6,7 @@ use super::assets::{engine_status_impl, EngineStatusDto};
 use crate::state::AppState;
 use mini_sub_core::{
     available_space_for, detect_hardware_profile, effective_models_dir, effective_probe_dir,
-    effective_whisper_cli_dir,
-    inspect_ggml_header, load_effective_manifest,
+    effective_whisper_cli_dir, inspect_ggml_header, load_effective_manifest,
     refresh_remote_manifest as refresh_manifest_remote, validate_path_segment, AppSettings,
     AssetKind, ConfiguredLocalModel, CoreError, CoreErrorPayload, GgmlHeaderInfo,
     HardwareProfileDto, MirrorConfig, ResumableDownloader, DEFAULT_REMOTE_MANIFEST_URL,
@@ -1590,14 +1589,10 @@ mod tests {
         db_of(&state).save_settings(&settings).unwrap();
 
         let new_probe_dir = tmp.path().join("custom-probe");
-        let status = update_storage_dir_impl(
-            &state,
-            "probe",
-            &new_probe_dir.to_string_lossy(),
-            true,
-        )
-        .await
-        .unwrap();
+        let status =
+            update_storage_dir_impl(&state, "probe", &new_probe_dir.to_string_lossy(), true)
+                .await
+                .unwrap();
 
         let expected_file = new_probe_dir.join("ggml-base-q5_1.bin");
         assert!(expected_file.is_file());
